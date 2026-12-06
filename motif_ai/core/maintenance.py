@@ -206,13 +206,21 @@ def mark_merged(old: StateNode, child_id: str) -> StateNode:
 # The daemon
 # ---------------------------------------------------------------------------
 
-class MaintenanceDaemon:
-    """The one maintenance thread of the process, for every agent of every workflow.
+_STORE_INTERVAL = 2.0       # how long a daemon with only stores to look after sleeps (a commit wakes it)
+_DRAIN_BATCHES = 8          # batches written for one store before the next store, or a yield
 
-    Agents register themselves when they first use memory; the daemon holds them weakly, so it
-    never keeps a workflow alive.  Every ``interval`` seconds it asks each registered agent to
-    maintain itself if it has had enough new turns.  The thread is a daemon thread and exits
-    when no agent is registered; it starts again when one registers.
+
+class MaintenanceDaemon:
+    """The one background thread of the process, for every agent of every workflow.
+
+    It does two kinds of work.  It writes the queued commits of the stores that have handed
+    their writing over to it (``MemoryStore.attach_daemon``), a commit waking it at once; and it
+    maintains the agents: every ``interval`` seconds it asks each registered agent to maintain
+    itself if it has had enough new turns.  Each pass writes first, then maintains, then writes
+    what maintenance queued.
+
+    Agents and stores are held weakly, so the daemon never keeps a workflow alive.  The thread
+    is a daemon thread and exits when nothing is registered; it starts again when something is.
     """
 
     _instance: Optional["MaintenanceDaemon"] = None
@@ -227,23 +235,37 @@ class MaintenanceDaemon:
 
     def __init__(self) -> None:
         self._memories: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._stores: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._guard = threading.Lock()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.passes = 0
 
+    def _ensure_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._run, name="motif-maintenance", daemon=True)
+            self._thread.start()
+        self._wake.set()            # the thread may be sleeping for longer than the newcomer wants
+
     def register(self, memory: Any) -> None:
         with self._guard:
             self._memories.add(memory)
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run, name="motif-maintenance", daemon=True)
-                self._thread.start()
-            self._wake.set()        # the thread may be sleeping for longer than this agent wants
+            self._ensure_thread()
 
     def unregister(self, memory: Any) -> None:
         with self._guard:
             self._memories.discard(memory)
+
+    def register_store(self, store: Any) -> None:
+        """Take over writing the queue of ``store``."""
+        with self._guard:
+            self._stores.add(store)
+            self._ensure_thread()
+
+    def unregister_store(self, store: Any) -> None:
+        with self._guard:
+            self._stores.discard(store)
 
     def wake(self) -> None:
         """Look now instead of waiting for the interval."""
@@ -253,22 +275,44 @@ class MaintenanceDaemon:
         with self._guard:
             return list(self._memories)
 
+    def stores(self) -> List[Any]:
+        with self._guard:
+            return list(self._stores)
+
+    def _write(self) -> bool:
+        """Write queued commits, a few batches per store at a time, yielding in between so the
+        agents' own threads run.  Returns whether anything is still queued."""
+        backlog = False
+        for store in self.stores():
+            try:
+                if store.drain(_DRAIN_BATCHES):
+                    backlog = True
+            except Exception:
+                logger.exception("Memory write failed")
+            time.sleep(0)
+        return backlog
+
     def _run(self) -> None:
         while True:
-            memories = self.registered()
-            if not memories:
+            memories, stores = self.registered(), self.stores()
+            if not memories and not stores:
                 with self._guard:
-                    if not self._memories:     # nobody registered meanwhile
+                    if not self._memories and not self._stores:   # nobody registered meanwhile
                         self._thread = None
                         return
                 continue
-            interval = min(m.config.maintenance.interval for m in memories)
+            if self._write():                  # more to write: no waiting
+                continue
+            interval = min((m.config.maintenance.interval for m in memories),
+                           default=_STORE_INTERVAL)
             self._wake.wait(interval)
             self._wake.clear()
+            self._write()
             for memory in self.registered():
                 try:
                     memory.maintain_if_due()
                 except Exception:
                     logger.exception("Memory maintenance failed")
                 time.sleep(0)                   # let the agents' own threads run between agents
+            self._write()                       # what maintenance queued
             self.passes += 1

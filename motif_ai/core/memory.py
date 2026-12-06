@@ -1059,7 +1059,11 @@ class MemoryStore:
         self._error: Optional[BaseException] = None
         self._closed = False
         self._queue: "queue.Queue[Any]" = queue.Queue()
-        self._thread = threading.Thread(
+        # Who writes the queue: this store's own thread, until a daemon takes it over
+        # (attach_daemon); then the daemon, and flush() and close() on the caller's thread.
+        self._daemon: Any = None
+        self._drain_lock = threading.Lock()      # one writer at a time, so batches stay in order
+        self._thread: Optional[threading.Thread] = threading.Thread(
             target=self._write_loop, name="motif-memory-writer", daemon=True
         )
         self._thread.start()
@@ -1249,32 +1253,87 @@ class MemoryStore:
                 self._pending[(snapshot.workflow_id, snapshot.node_id)] = snapshot
             self._submitted += 1
             self._queue.put((node_copies, message_copies))
+            daemon = self._daemon
+        if daemon is not None:
+            daemon.wake()                    # after the put, so the daemon cannot miss it
 
     def _write_loop(self) -> None:
         while True:
             item = self._queue.get()
             if item is _STOP:
                 return
-            nodes, messages = item
-            error: Optional[BaseException] = None
-            try:
-                self.backend.write(nodes, messages)
-                if messages and self._embedder is not None:
-                    self._submit_embedding(messages)
-            except Exception as exc:
-                error = exc
-            with self._lock:
-                if error is None:
-                    for node in nodes:
-                        key = (node.workflow_id, node.node_id)
-                        if self._pending.get(key) is node:
-                            del self._pending[key]
-                elif self._error is None:
-                    # Failed nodes stay in _pending, so reads still see them.
-                    self._error = error
-                self._completed += 1
-                self._written.notify_all()
-                self._trim_journal()
+            self._apply(item)
+
+    def _apply(self, item: Any) -> None:
+        """Write one queued batch.  A failure is kept for the next flush() or close()."""
+        nodes, messages = item
+        error: Optional[BaseException] = None
+        try:
+            self.backend.write(nodes, messages)
+            if messages and self._embedder is not None:
+                self._submit_embedding(messages)
+        except Exception as exc:
+            error = exc
+        with self._lock:
+            if error is None:
+                for node in nodes:
+                    key = (node.workflow_id, node.node_id)
+                    if self._pending.get(key) is node:
+                        del self._pending[key]
+            elif self._error is None:
+                # Failed nodes stay in _pending, so reads still see them.
+                self._error = error
+            self._completed += 1
+            self._written.notify_all()
+            self._trim_journal()
+
+    def drain(self, max_batches: Optional[int] = None) -> int:
+        """Write queued batches on the calling thread, oldest first; returns how many are left.
+
+        Used by the maintenance daemon, and by :meth:`flush` and :meth:`close` once the daemon
+        has taken over from the store's own writer thread.  Only one thread writes at a time.
+        """
+        if self._thread is not None:
+            return self._queue.qsize()       # the store's own thread does this
+        done = 0
+        with self._drain_lock:
+            while max_batches is None or done < max_batches:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not _STOP:
+                    self._apply(item)
+                done += 1
+        return self._queue.qsize()
+
+    def attach_daemon(self, daemon: Any) -> None:
+        """Let the maintenance daemon write the queue, in place of this store's own thread.
+
+        Everything already queued is written first.  The daemon is woken by every commit.
+        A store whose backend keeps its own state (AgentOS) is left as it is.
+        """
+        if getattr(self.backend, "owns_maintenance", False):
+            return
+        with self._lock:
+            if self._closed or self._daemon is not None:
+                return
+        thread = self._thread
+        if thread is not None:
+            self._queue.put(_STOP)
+            thread.join()                    # everything queued before the stop is written
+        with self._lock:
+            if self._closed:
+                return
+            self._thread = None
+            self._daemon = daemon
+        daemon.register_store(self)
+
+    def flush(self, timeout: Optional[float] = None) -> None:
+        """Block until everything committed before this call has been written."""
+        if self._thread is None:
+            self.drain()                     # no writer thread: do the writing here
+        self._wait_written(timeout)
 
     def _replay_journal(self) -> None:
         """Write the batches of the journal that the database does not hold, then empty it."""
@@ -1303,8 +1362,7 @@ class MemoryStore:
                 and self._error is None and journal.size() > _JOURNAL_TRIM_BYTES:
             journal.reset()
 
-    def flush(self, timeout: Optional[float] = None) -> None:
-        """Block until everything committed before this call has been written."""
+    def _wait_written(self, timeout: Optional[float]) -> None:
         with self._lock:
             target = self._submitted
             if not self._written.wait_for(lambda: self._completed >= target, timeout):
@@ -1319,8 +1377,16 @@ class MemoryStore:
             if self._closed:
                 return
             self._closed = True
-            self._queue.put(_STOP)
-        self._thread.join()
+            daemon, self._daemon = self._daemon, None
+            thread = self._thread
+            if thread is not None:
+                self._queue.put(_STOP)
+        if thread is not None:
+            thread.join()
+        else:
+            self.drain()                     # the daemon's share, if it has not got to it
+        if daemon is not None:
+            daemon.unregister_store(self)
         if self._embed_thread is not None:
             # Stop after the current message; the rest is embedded on reopening.
             self._stopping.set()

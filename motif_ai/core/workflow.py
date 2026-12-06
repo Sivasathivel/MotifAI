@@ -52,6 +52,7 @@ from motif_ai.core.agent_memory import (
     PreparedTurn,
     WorkflowGraph,
 )
+from motif_ai.core.maintenance import MaintenanceDaemon
 from motif_ai.core.state_protocol import parse_recall_request
 from motif_ai.core.streaming import StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
@@ -294,6 +295,7 @@ class Workflow:
                 config = self.memory_config
                 if config.store is not None:
                     self._memory_store = config.store
+                    config.store.attach_daemon(MaintenanceDaemon.instance())
                 else:
                     store = MemoryStore(
                         ":memory:",
@@ -303,6 +305,7 @@ class Workflow:
                     )
                     self._memory_store = store
                     self._owns_memory_store = True
+                    store.attach_daemon(MaintenanceDaemon.instance())
                     # Released when the workflow is garbage-collected; the store also
                     # registers itself to be flushed at exit.
                     weakref.finalize(self, _close_quietly, store)
