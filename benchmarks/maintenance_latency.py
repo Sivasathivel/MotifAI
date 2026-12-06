@@ -1,15 +1,20 @@
 """Does the background compactor slow ``send()`` down?  Uses a dummy model, so it needs no key.
 
     python3 benchmarks/maintenance_latency.py [turns] [pause_ms]
+    python3 benchmarks/maintenance_latency.py durability [turns] [repeats]
 
 Compares ``send()`` latency with maintenance off and on, back to back and with a pause between
 calls (as a real model call leaves).  Each configuration runs several times, interleaved, and the
-medians are compared; the aim is a difference within the noise of the machine.
+medians are compared; the aim is a difference within the noise of the machine.  The ``durability``
+form compares memory only, a durable store (journal, file database) and a durable store that
+flushes the disk on every turn.
 """
 
 import json
+import os
 import statistics
 import sys
+import tempfile
 import time
 
 from motif_ai import AgentNode, CustomLLM, MaintenanceConfig, MemoryConfig, Workflow
@@ -21,13 +26,19 @@ def reply(prompt, context=None, **kw):
     return "Answer. <motif_state>" + json.dumps(state) + "</motif_state>"
 
 
-def run(maintenance, turns, pause):
+def run(maintenance, turns, pause, durable=False, fsync="never"):
     class W(Workflow):
         def __init__(self):
-            super().__init__("bench", memory=MemoryConfig(maintenance=maintenance))
+            super().__init__("bench", memory=MemoryConfig(
+                maintenance=maintenance, durable=durable, fsync=fsync))
             self.agent = AgentNode(self, "A", role="r", llm=CustomLLM(reply))
 
-    wf = W()
+    with tempfile.TemporaryDirectory() as folder:       # a new history for every run
+        os.environ["MOTIF_AI_DATA_DIR"] = folder
+        return _measure(W(), turns, pause)
+
+
+def _measure(wf, turns, pause):
     wf.send("A", "warm up")
     samples = []
     for i in range(turns):
@@ -41,7 +52,26 @@ def run(maintenance, turns, pause):
     return samples, live
 
 
+def durability(turns, reps=3):
+    """The cost of a durable store (journal, file database) against memory only, back to back."""
+    on = MaintenanceConfig(interval=0.01, min_new_turns=1)
+    medians = {"memory": [], "durable": [], "durable, fsync each turn": []}
+    for _ in range(reps):
+        for label, kwargs in (("memory", {}), ("durable", {"durable": True}),
+                              ("durable, fsync each turn", {"durable": True, "fsync": "commit"})):
+            samples, _ = run(on, turns, 0.0, **kwargs)
+            medians[label].append(statistics.median(samples) * 1000)
+    base = statistics.median(medians["memory"])
+    for label, values in medians.items():
+        m = statistics.median(values)
+        print(f"{label:26s}: send() median {m:5.2f} ms ({m - base:+.2f} ms)")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "durability":
+        durability(int(sys.argv[2]) if len(sys.argv) > 2 else 200,
+                   int(sys.argv[3]) if len(sys.argv) > 3 else 3)
+        return
     turns = int(sys.argv[1]) if len(sys.argv) > 1 else 200
     pause = (float(sys.argv[2]) if len(sys.argv) > 2 else 50) / 1000
     off = MaintenanceConfig(enabled=False)

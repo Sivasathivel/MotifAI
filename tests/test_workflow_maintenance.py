@@ -41,7 +41,7 @@ def make(plan=None, maintenance=MANUAL, agents=("A",), **cfg):
 
     class W(Workflow):
         def __init__(self):
-            super().__init__("wf", memory=MemoryConfig(min_similarity=None, maintenance=maintenance, **cfg))
+            super().__init__("wf", memory=MemoryConfig(durable=False, min_similarity=None, maintenance=maintenance, **cfg))
             for name in agents:
                 setattr(self, name, AgentNode(self, name, role=f"role {name}", llm=CustomLLM(reply_for(name))))
 
@@ -419,7 +419,7 @@ def test_a_node_whose_block_is_still_arriving_is_not_touched():
 
     class W(Workflow):
         def __init__(self):
-            super().__init__("wf", memory=MemoryConfig(min_similarity=None, maintenance=MANUAL))
+            super().__init__("wf", memory=MemoryConfig(durable=False, min_similarity=None, maintenance=MANUAL))
             self.agent = AgentNode(self, "A", role="r", llm=llm)
     wf = W()
     gate.set()
@@ -615,7 +615,7 @@ def test_the_daemon_does_not_keep_a_workflow_alive():
 def test_a_daemon_with_nobody_to_look_after_ends_its_thread_and_restarts_when_needed():
     class Fake:
         def __init__(self):
-            self.config = MemoryConfig(maintenance=MaintenanceConfig(interval=0.02))
+            self.config = MemoryConfig(durable=False, maintenance=MaintenanceConfig(interval=0.02))
             self.calls = 0
 
         def maintain_if_due(self):
@@ -637,7 +637,7 @@ def test_a_daemon_with_nobody_to_look_after_ends_its_thread_and_restarts_when_ne
 def test_a_failing_agent_does_not_stop_the_daemon():
     class Broken:
         def __init__(self):
-            self.config = MemoryConfig(maintenance=MaintenanceConfig(interval=0.02))
+            self.config = MemoryConfig(durable=False, maintenance=MaintenanceConfig(interval=0.02))
 
         def maintain_if_due(self):
             raise RuntimeError("bug")
@@ -858,7 +858,7 @@ def test_a_fold_into_a_node_whose_block_is_still_arriving_keeps_what_was_folded(
 
     class W(Workflow):
         def __init__(self):
-            super().__init__("wf", memory=MemoryConfig(min_similarity=None, maintenance=MANUAL, hot_node_cap=1))
+            super().__init__("wf", memory=MemoryConfig(durable=False, min_similarity=None, maintenance=MANUAL, hot_node_cap=1))
             self.agent = AgentNode(self, "A", role="r", llm=llm)
     wf = eager(W())
     gate.set()

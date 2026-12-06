@@ -42,7 +42,7 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 import apsw
 
@@ -351,6 +351,9 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE INDEX IF NOT EXISTS nodes_by_turn
     ON nodes (workflow_id, agent_id, conversation_id, turn_start);
+-- the newest conversation of an agent, found when it resumes
+CREATE INDEX IF NOT EXISTS messages_by_agent ON messages (workflow_id, agent_id, seq);
+CREATE INDEX IF NOT EXISTS nodes_by_agent ON nodes (workflow_id, agent_id, seq);
 
 -- one row per write of a state variable or belief
 CREATE TABLE IF NOT EXISTS state_entries (
@@ -537,6 +540,46 @@ class SQLiteBackend:
                         for dst_agent, dst, kind in edges
                     ],
                 )
+
+    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int) -> Optional[dict]:
+        """What an agent needs to carry on its newest conversation, or ``None`` if it has none.
+
+        ``conversation_id``; ``next_turn``; ``live`` (the latest version of each node of that
+        conversation that has not been merged, oldest first); ``exchanges`` (the last
+        ``raw_turns`` turns as ``(user, assistant)`` text, with ``None`` for a missing reply).
+        """
+        rows = self._read(
+            "SELECT conversation_id FROM (SELECT seq, conversation_id FROM messages "
+            "WHERE workflow_id = ?1 AND agent_id = ?2 UNION ALL SELECT seq, conversation_id "
+            "FROM nodes WHERE workflow_id = ?1 AND agent_id = ?2) ORDER BY seq DESC LIMIT 1",
+            (workflow_id, agent_id))
+        if not rows:
+            return None
+        conversation = rows[0][0]
+        turns = self._read(
+            "SELECT MAX(t) FROM (SELECT MAX(turn) AS t FROM messages WHERE workflow_id = ?1 "
+            "AND agent_id = ?2 AND conversation_id = ?3 AND role != 'conversation_start' "
+            "UNION ALL SELECT MAX(turn_end) FROM nodes WHERE workflow_id = ?1 "
+            "AND agent_id = ?2 AND conversation_id = ?3)", (workflow_id, agent_id, conversation))
+        last = turns[0][0]
+        live = [StateNode.from_json(r[0]) for r in self._read(
+            "SELECT payload FROM nodes n WHERE workflow_id = ?1 AND agent_id = ?2 "
+            "AND conversation_id = ?3 AND status != 'merged' AND version = "
+            "(SELECT MAX(version) FROM nodes m WHERE m.workflow_id = n.workflow_id "
+            "AND m.node_id = n.node_id) ORDER BY turn_end, seq",
+            (workflow_id, agent_id, conversation))]
+        exchanges: List[Tuple[Optional[str], Optional[str]]] = []
+        if raw_turns > 0 and last is not None:
+            by_turn: Dict[int, List[Optional[str]]] = {}
+            for turn, role, content in self._read(
+                    "SELECT turn, role, content FROM messages WHERE workflow_id = ? AND "
+                    "agent_id = ? AND conversation_id = ? AND turn > ? AND "
+                    "role IN ('user', 'assistant') ORDER BY seq",
+                    (workflow_id, agent_id, conversation, last - raw_turns)):
+                by_turn.setdefault(turn, [None, None])[0 if role == "user" else 1] = content
+            exchanges = [tuple(v) for _, v in sorted(by_turn.items())]  # type: ignore[misc]
+        return {"conversation_id": conversation, "next_turn": 0 if last is None else last + 1,
+                "live": live, "exchanges": exchanges}
 
     def set_relevance(self, rows: Sequence[tuple]) -> None:
         """Store derived relevance: ``(workflow_id, agent_id, node_id, relevance,
@@ -985,7 +1028,8 @@ class MemoryStore:
         :class:`RetryPolicy` for AgentOS services.  Default: no retries.
     journal:
         Keep a journal (``<db_path>.motif-journal``) so that a commit survives a crash: see
-        :mod:`motif_ai.core.journal`.  Needs a database file and the SQLite backend.
+        :mod:`motif_ai.core.journal`.  Needs a database file and the SQLite backend: ``True``
+        raises without them, ``"auto"`` keeps a journal only where one can be used.
     fsync:
         ``"never"`` (default): a commit survives a crash of the process, not a loss of power.
         ``"commit"``: a commit is on disk before :meth:`commit` returns (a disk flush each).
@@ -999,7 +1043,7 @@ class MemoryStore:
         require_vectors: bool = True,
         vector_timeout: Optional[float] = DEFAULT_VECTOR_TIMEOUT,
         retry: Optional[RetryPolicy] = None,
-        journal: bool = False,
+        journal: Union[bool, str] = False,
         fsync: str = "never",
     ) -> None:
         created_backend = backend is None
@@ -1012,9 +1056,11 @@ class MemoryStore:
                     journal and fsync == "commit") else "NORMAL")
         self.backend: MemoryBackend = backend
         self._journal: Optional[Journal] = None
+        usable = created_backend and isinstance(backend, SQLiteBackend) and db_path != ":memory:"
+        if journal == "auto" and not usable:
+            journal = False             # AgentOS, a custom backend or memory: they keep their own
         if journal:
-            if not (created_backend and isinstance(backend, SQLiteBackend)) \
-                    or db_path == ":memory:":
+            if not usable:
                 if created_backend:
                     self.backend.close()
                 raise MemoryStoreError(
@@ -1334,6 +1380,20 @@ class MemoryStore:
         if self._thread is None:
             self.drain()                     # no writer thread: do the writing here
         self._wait_written(timeout)
+
+    @property
+    def durable(self) -> bool:
+        """Whether a commit that has returned survives a crash of the process."""
+        return self._journal is not None
+
+    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int) -> Optional[dict]:
+        """The newest conversation of an agent, as stored (see :meth:`SQLiteBackend.resume_info`);
+        ``None`` if it has none or the backend cannot say (AgentOS keeps its own state)."""
+        info = getattr(self.backend, "resume_info", None)
+        if info is None:
+            return None
+        self.flush()
+        return info(workflow_id, agent_id, raw_turns)
 
     def _replay_journal(self) -> None:
         """Write the batches of the journal that the database does not hold, then empty it."""

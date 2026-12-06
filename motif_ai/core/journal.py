@@ -37,6 +37,10 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
     import msvcrt
 
+class MemoryInUseError(MemoryStoreError):
+    """The memory file belongs to another store, in this process or another."""
+
+
 FSYNC_POLICIES = ("never", "commit")
 JOURNAL_VERSION = 1
 _HEADER = b"MOTIFJ" + bytes([JOURNAL_VERSION]) + b"\n"
@@ -79,7 +83,7 @@ class Journal:
                 os.lseek(self._fd, 0, os.SEEK_SET)
                 msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise MemoryStoreError(
+            raise MemoryInUseError(
                 f"The memory journal {self.path!r} is in use by another process or store; "
                 "a memory file belongs to one at a time."
             ) from exc

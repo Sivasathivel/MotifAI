@@ -236,7 +236,9 @@ class MaintenanceDaemon:
     def __init__(self) -> None:
         self._memories: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._stores: "weakref.WeakSet[Any]" = weakref.WeakSet()
-        self._guard = threading.Lock()
+        # Re-entrant: the garbage collector can run a workflow's finalizer (which closes its store
+        # and so unregisters it) on this thread while it holds the lock, inside a weak-set walk.
+        self._guard = threading.RLock()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.passes = 0

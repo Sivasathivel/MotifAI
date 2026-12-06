@@ -52,6 +52,8 @@ from motif_ai.core.agent_memory import (
     PreparedTurn,
     WorkflowGraph,
 )
+from motif_ai.core.datadir import workflow_db_path
+from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
 from motif_ai.core.state_protocol import parse_recall_request
 from motif_ai.core.streaming import StreamedReply
@@ -59,7 +61,12 @@ from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import Belief, BeliefState
 from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
 from motif_ai.core.llm import Message
-from motif_ai.core.exceptions import AgentNotFoundError, AgentRegistrationError, WorkflowError
+from motif_ai.core.exceptions import (
+    AgentNotFoundError,
+    AgentRegistrationError,
+    MemoryStoreError,
+    WorkflowError,
+)
 from motif_ai.core.observability import (
     ObservabilityHook,
     AgentCallStart,
@@ -297,12 +304,21 @@ class Workflow:
                     self._memory_store = config.store
                     config.store.attach_daemon(MaintenanceDaemon.instance())
                 else:
-                    store = MemoryStore(
-                        ":memory:",
-                        require_vectors=config.require_vectors,
-                        vector_timeout=config.vector_timeout,
-                        retry=config.retry,
-                    )
+                    try:
+                        store = MemoryStore(
+                            workflow_db_path(self.name) if config.durable else ":memory:",
+                            require_vectors=config.require_vectors,
+                            vector_timeout=config.vector_timeout,
+                            retry=config.retry,
+                            journal="auto" if config.durable else False,
+                            fsync=config.fsync,
+                        )
+                    except MemoryInUseError as exc:
+                        raise MemoryStoreError(
+                            f"The memory of workflow {self.name!r} is already open (in this "
+                            "process or another). Close that workflow first, give this one "
+                            "another name, or use MemoryConfig(durable=False) for memory that "
+                            "ends with the process.") from exc
                     self._memory_store = store
                     self._owns_memory_store = True
                     store.attach_daemon(MaintenanceDaemon.instance())

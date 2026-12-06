@@ -281,3 +281,48 @@ def test_a_workflow_store_is_written_by_the_daemon():
     assert len(writer_threads()) == before
     assert [m.role for m in wf.get_history("A")][:2] == ["user", "assistant"]
     wf.close_sync()
+
+
+def test_a_store_can_be_unregistered_by_the_thread_that_is_walking_the_registry(daemon):
+    """The garbage collector can close a store (a workflow's finalizer) while the daemon
+    walks its weak set; that must not deadlock on the registry's own lock."""
+    store = store_on(daemon)
+    result = []
+
+    def walk():
+        with daemon._guard:                  # as inside stores() / registered()
+            daemon.unregister_store(store)
+            result.append("done")
+
+    thread = threading.Thread(target=walk, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert result == ["done"]
+    store.close()
+
+
+def test_closing_many_workflows_by_garbage_collection_never_hangs():
+    import gc
+    from motif_ai import AgentNode, CustomLLM, MemoryConfig, Workflow
+
+    def build(i):
+        class W(Workflow):
+            def __init__(self):
+                super().__init__(f"gc-{i}", memory=MemoryConfig(require_vectors=False))
+                self.n = AgentNode(self, "A", role="r",
+                                   llm=CustomLLM(lambda prompt, context=None, **k: "hi"))
+        wf = W()
+        wf.send("A", "hello")
+
+    done = threading.Event()
+
+    def run():
+        for i in range(40):
+            build(i)                         # dropped without close(): the finalizer closes it
+            if i % 5 == 0:
+                gc.collect()
+        done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert done.wait(60), "workflows closed by the garbage collector deadlocked"

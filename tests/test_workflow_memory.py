@@ -54,13 +54,15 @@ class Script:
         return "\n".join(m.content or "" for m in self.calls[call])
 
 
-def make(script=None, agents=("A",), **kwargs):
+def make(script=None, agents=("A",), durable=False, **kwargs):
     script = script or Script()
     # These tests are about the turn itself; maintenance (on by default) has its own tests and
     # would make the stored nodes depend on timing.
     config = kwargs.setdefault("memory", MemoryConfig())
     if isinstance(config, MemoryConfig) and config.maintenance == MaintenanceConfig():
         kwargs["memory"] = dataclasses.replace(config, maintenance=MaintenanceConfig(enabled=False))
+    if isinstance(kwargs["memory"], MemoryConfig) and durable is False:
+        kwargs["memory"] = dataclasses.replace(kwargs["memory"], durable=False)
 
     class W(Workflow):
         def __init__(self):

@@ -109,6 +109,19 @@ class MemoryConfig:
         Retries of AgentOS calls.  Default: none.
     store:
         Share an existing store instead of creating one.  The workflow does not close it.
+    durable:
+        Keep the workflow's memory in a file that survives a crash and a restart (default).  The
+        SDK chooses the place (one file per workflow name; a workflow name is open in one place at
+        a time), and each commit is journaled before it returns.  ``False``: memory lives in
+        memory and ends with the process.  Not used when AgentOS holds the state, or with ``store``.
+    fsync:
+        ``"never"`` (default): a turn survives a crash of the process, not a loss of power.
+        ``"commit"``: a turn is on disk before ``send()`` goes on (a disk flush each).
+    resume:
+        Carry on the agent's newest stored conversation when it first needs memory, as if the
+        process had never stopped.  ``None`` (default): on for the durable store the SDK creates,
+        off for ``store`` you pass.  ``clear_history()`` starts a new conversation that is
+        resumed in its turn.
     """
 
     token_budget: int = 1500
@@ -126,8 +139,17 @@ class MemoryConfig:
     maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     store: Optional[MemoryStore] = None
+    durable: bool = True
+    fsync: str = "never"
+    resume: Optional[bool] = None
+
+    @property
+    def resumes(self) -> bool:
+        return self.resume if self.resume is not None else (self.durable and self.store is None)
 
     def __post_init__(self) -> None:
+        if self.fsync not in ("never", "commit"):
+            raise ValueError('fsync must be "never" or "commit"')
         if self.token_budget < 0 or self.raw_turns < 0:
             raise ValueError("token_budget and raw_turns must not be negative")
         if self.hot_node_cap < 1:
@@ -281,6 +303,8 @@ class AgentMemory:
         self._passes = 0
         self._persisted: Dict[str, Tuple[float, Optional[int], int]] = {}
         self._registered = False                 # with the maintenance daemon
+        self._resume_lock = threading.Lock()
+        self._resumed = not config.resumes       # the newest stored conversation has been taken up
         self._maintenance_closed = False
         self._merging = False                    # nodes leaving the hot set are merged, not dropped
         self._marks: List[StateNode] = []        # folded nodes, as `merged`, not yet written
@@ -335,6 +359,48 @@ class AgentMemory:
         """Start over.  Stored nodes and messages stay; they are no longer hot."""
         with self._lock:
             self._reset()
+            conversation_id = self.conversation_id
+        if self.config.resumes:
+            # So that a restart carries on this conversation, not the one before it.
+            store = self._get_store()
+            if store.durable:
+                self._commit([], [MessageRecord(
+                    self.workflow_id, self.agent_id, conversation_id, 0, "conversation_start", None)])
+        self._resumed = True
+
+    def _ensure_resumed(self, store: MemoryStore) -> None:
+        """Take up the newest stored conversation of this agent, once, before it first needs it.
+
+        Runs after maintenance has been registered, so the nodes beyond the hot set are folded
+        as in a running process.  The unwritten folds of a crashed run are not lost: nothing was
+        deleted, and they are made again.
+        """
+        if self._resumed:
+            return
+        with self._resume_lock:
+            if self._resumed:
+                return
+            try:
+                info = store.resume_info(self.workflow_id, self.agent_id, self.config.raw_turns)
+            except Exception as exc:               # a store that cannot say starts empty
+                logger.warning("Memory of agent %r could not be resumed: %s", self.agent_id, exc)
+                info = None
+            if info is not None:
+                with self._lock:
+                    self._reset()
+                    self.conversation_id = info["conversation_id"]
+                    self.turn = info["next_turn"]
+                    for node in info["live"]:
+                        self._adopt(node)
+                    for user, assistant in info["exchanges"]:
+                        if user is not None and assistant is not None:
+                            self.recent.append((
+                                Message(role="user", content=user),
+                                Message(role="assistant", content=strip_control_blocks(assistant))))
+                    self.messages_recorded = 2 * len(self.recent)
+                logger.info("Resumed the conversation of agent %r at turn %d (%d notes).",
+                            self.agent_id, self.turn, len(info["live"]))
+            self._resumed = True
 
     # ------------------------------------------------------------------
     # Before the call
@@ -343,6 +409,7 @@ class AgentMemory:
     def prepare(self, user_input: str, base_prompt: str) -> PreparedTurn:
         store = self._get_store()  # raises if the store cannot start: a configuration error
         self._register_for_maintenance(store)
+        self._ensure_resumed(store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
         with self._foreground():
             return self._prepare(store, user_input, base_prompt)
@@ -757,7 +824,9 @@ class AgentMemory:
     def remember(self, key: str, value: Any, pin: bool = True) -> StateNode:
         """Record a value as a new node, pinned by default."""
         json.dumps(value)  # fail here, not on the writer thread
-        self._register_for_maintenance(self._get_store())
+        store = self._get_store()
+        self._register_for_maintenance(store)
+        self._ensure_resumed(store)
         self.wait_pending()
         with self._lock:
             conversation_id, turn, parent = self.conversation_id, self.turn, self.head
@@ -969,10 +1038,12 @@ class AgentMemory:
 
     def history(self) -> List[Message]:
         """This conversation's user and assistant messages, from the stored record."""
+        store = self._get_store()
+        self._ensure_resumed(store)
         self.wait_pending()
         with self._lock:
             conversation_id = self.conversation_id
-        records = self._get_store().get_messages(
+        records = store.get_messages(
             self.workflow_id, self.agent_id, conversation_id=conversation_id)
         return [
             Message(role=m.role,

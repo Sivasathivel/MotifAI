@@ -91,7 +91,7 @@ def make(llm=None, memory_config=None, observability=None, **kwargs):
 
     class W(Workflow):
         def __init__(self):
-            super().__init__("wf", memory=memory_config or MemoryConfig(min_similarity=None),
+            super().__init__("wf", memory=memory_config or MemoryConfig(durable=False, min_similarity=None),
                              observability=observability, **kwargs)
             self.agent = AgentNode(self, "A", role="role of A", llm=llm)
 
@@ -151,7 +151,7 @@ def test_the_next_call_waits_for_the_block_and_then_uses_it():
 
 def test_the_wait_has_a_limit(caplog):
     gate = threading.Event()
-    wf, llm = make(StreamLLM(gate=gate), memory_config=MemoryConfig(block_wait_timeout=0.2))
+    wf, llm = make(StreamLLM(gate=gate), memory_config=MemoryConfig(durable=False, block_wait_timeout=0.2))
     wf.send("A", "first")
     start = time.monotonic()
     with caplog.at_level(logging.WARNING):
@@ -202,7 +202,7 @@ def test_a_failure_before_any_text_is_raised_and_nothing_is_recorded():
 
 
 def test_early_return_can_be_switched_off():
-    config = MemoryConfig(early_return=False, min_similarity=None)
+    config = MemoryConfig(durable=False, early_return=False, min_similarity=None)
     wf, llm = make(StreamLLM(), memory_config=config)
     wf.send("A", "hello")                                    # the ordinary whole-reply path
     assert not wf.agent_states["A"].memory._pending
@@ -302,7 +302,7 @@ def recall_reply(query, answer="Priya signs off."):
 
 def planted_workflow(llm, **config):
     """A workflow in which an old fact is stored but not in the hot notes."""
-    wf, _ = make(llm, memory_config=MemoryConfig(min_similarity=None, hot_node_cap=1, **config))
+    wf, _ = make(llm, memory_config=MemoryConfig(durable=False, min_similarity=None, hot_node_cap=1, **config))
     return wf
 
 
@@ -343,7 +343,7 @@ def test_a_second_request_for_notes_is_ignored():
 
 
 def test_the_failsafe_can_be_switched_off():
-    config = MemoryConfig(min_similarity=None, protocol=StateProtocolConfig(recall=False))
+    config = MemoryConfig(durable=False, min_similarity=None, protocol=StateProtocolConfig(recall=False))
     wf, llm = make(StreamLLM(lambda n, m: "<motif_recall>x</motif_recall>Answer." + block(summary="s")),
                    memory_config=config)
     assert wf.send("A", "hi").content == "Answer."
