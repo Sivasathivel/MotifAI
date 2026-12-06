@@ -48,6 +48,7 @@ import apsw
 
 from motif_ai.core.embedding import Embedder, default_embedder
 from motif_ai.core.exceptions import MemoryStoreError
+from motif_ai.core.journal import Journal
 
 logger = logging.getLogger(__name__)
 
@@ -428,6 +429,7 @@ _MESSAGE_COLUMNS = (
 
 _MAX_QUERY_TERMS = 32
 _BUSY_TIMEOUT_MS = 5000
+_JOURNAL_TRIM_BYTES = 1 << 20     # empty the journal when the writer is idle and it is this big
 
 # Words too common to say anything about which memory is relevant.
 _STOPWORDS = frozenset(
@@ -465,14 +467,14 @@ class SQLiteBackend:
     shared connection.
     """
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(self, db_path: str = ":memory:", synchronous: str = "NORMAL") -> None:
         self.db_path = db_path
         self._write_lock = threading.RLock()
         try:
             self._writer = self._connect(db_path)
             if db_path != ":memory:":
                 self._writer.execute("PRAGMA journal_mode=WAL")
-                self._writer.execute("PRAGMA synchronous=NORMAL")
+                self._writer.execute(f"PRAGMA synchronous={synchronous}")
             with self._writer:
                 self._writer.execute(_SCHEMA)
             if db_path == ":memory:":
@@ -949,7 +951,9 @@ class MemoryStore:
     may not be searchable yet.
 
     A failed background write is raised by the next :meth:`flush` or
-    :meth:`close`.  Queued writes are lost if the process crashes.
+    :meth:`close`.  Queued writes are lost if the process crashes, unless the store keeps a
+    journal (``journal=True``): then every commit is appended to a journal file before it returns
+    and a batch the database lacks is written from it when the store is opened again.
 
     Messages are embedded on a second background thread after they are written.
     Messages left without a vector (a crash, an embedding failure or a change
@@ -979,6 +983,12 @@ class MemoryStore:
         Seconds :meth:`search` waits for vector results; ``None`` for no limit.
     retry:
         :class:`RetryPolicy` for AgentOS services.  Default: no retries.
+    journal:
+        Keep a journal (``<db_path>.motif-journal``) so that a commit survives a crash: see
+        :mod:`motif_ai.core.journal`.  Needs a database file and the SQLite backend.
+    fsync:
+        ``"never"`` (default): a commit survives a crash of the process, not a loss of power.
+        ``"commit"``: a commit is on disk before :meth:`commit` returns (a disk flush each).
     """
 
     def __init__(
@@ -989,6 +999,8 @@ class MemoryStore:
         require_vectors: bool = True,
         vector_timeout: Optional[float] = DEFAULT_VECTOR_TIMEOUT,
         retry: Optional[RetryPolicy] = None,
+        journal: bool = False,
+        fsync: str = "never",
     ) -> None:
         created_backend = backend is None
         if backend is None:
@@ -996,8 +1008,26 @@ class MemoryStore:
 
             backend = backend_from_env(retry)  # None unless deployed in AgentOS
             if backend is None:
-                backend = SQLiteBackend(db_path)
+                backend = SQLiteBackend(db_path, synchronous="FULL" if (
+                    journal and fsync == "commit") else "NORMAL")
         self.backend: MemoryBackend = backend
+        self._journal: Optional[Journal] = None
+        if journal:
+            if not (created_backend and isinstance(backend, SQLiteBackend)) \
+                    or db_path == ":memory:":
+                if created_backend:
+                    self.backend.close()
+                raise MemoryStoreError(
+                    "A journal needs a database file on the SQLite backend (not ':memory:', "
+                    "a custom backend or AgentOS, which keep their own state).")
+            try:
+                self._journal = Journal(db_path + ".motif-journal", fsync)
+                self._replay_journal()
+            except BaseException:
+                if self._journal is not None:
+                    self._journal.close()
+                self.backend.close()
+                raise
         self.vector_timeout = vector_timeout
         self._warned: Dict[str, Tuple[float, int]] = {}
         self._owned_embedder: Any = None  # an AgentOS embedder channel this store opened
@@ -1011,6 +1041,8 @@ class MemoryStore:
                 self._owned_embedder = embedder
             self._embedder = self._start_vectors(embedder, require_vectors)
         except BaseException:
+            if self._journal is not None:
+                self._journal.close()
             if created_backend:
                 self.backend.close()
             if self._owned_embedder is not None:
@@ -1207,6 +1239,12 @@ class MemoryStore:
             # Snapshot, so later changes by the caller do not leak into the write.
             node_copies = [node.copy() for node in nodes]
             message_copies = [MessageRecord(**asdict(m)) for m in messages]
+            if self._journal is not None:
+                # Before anything is queued: a commit that returns is in the journal.
+                self._journal.append({
+                    "nodes": [asdict(n) for n in node_copies],
+                    "messages": [asdict(m) for m in message_copies],
+                })
             for snapshot in node_copies:
                 self._pending[(snapshot.workflow_id, snapshot.node_id)] = snapshot
             self._submitted += 1
@@ -1236,6 +1274,34 @@ class MemoryStore:
                     self._error = error
                 self._completed += 1
                 self._written.notify_all()
+                self._trim_journal()
+
+    def _replay_journal(self) -> None:
+        """Write the batches of the journal that the database does not hold, then empty it."""
+        assert self._journal is not None
+        applied = self.backend.max_seq()
+        replayed = 0
+        for record in self._journal.read():
+            nodes = [StateNode(**d) for d in record.get("nodes", [])]
+            messages = [MessageRecord(**d) for d in record.get("messages", [])]
+            top = max([n.seq for n in nodes] + [m.seq for m in messages], default=0)
+            if top <= applied:
+                continue                    # the database already has this batch
+            self.backend.write(nodes, messages)
+            applied = top
+            replayed += 1
+        if replayed:
+            logger.warning("Memory: wrote %d batch(es) from the journal after an unclean stop.",
+                           replayed)
+        self._journal.reset()
+
+    def _trim_journal(self) -> None:
+        """Empty the journal once the database holds everything in it (writer idle).
+        The caller holds ``self._lock``, so no commit is half way in."""
+        journal = self._journal      # called with self._lock held
+        if journal is not None and self._completed == self._submitted \
+                and self._error is None and journal.size() > _JOURNAL_TRIM_BYTES:
+            journal.reset()
 
     def flush(self, timeout: Optional[float] = None) -> None:
         """Block until everything committed before this call has been written."""
@@ -1261,6 +1327,10 @@ class MemoryStore:
             self._embed_queue.put(_STOP)
             self._embed_thread.join(timeout=10)
         atexit.unregister(self.close)
+        if self._journal is not None:
+            if self._error is None:
+                self._journal.reset()       # the database holds everything
+            self._journal.close()
         self.backend.close()
         if self._owned_embedder is not None:
             self._owned_embedder.close()
