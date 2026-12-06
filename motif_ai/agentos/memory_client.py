@@ -92,6 +92,10 @@ class GrpcMemoryBackend:
     be reached within the timeout or speaks another API version.  Thread-safe.
     """
 
+    # AgentOS holds the state, so it also decays and merges it: the SDK's maintenance
+    # daemon leaves agents that use this backend alone.
+    owns_maintenance = True
+
     def __init__(
         self,
         url: str,

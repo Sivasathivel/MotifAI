@@ -42,3 +42,10 @@ packages/*/dist/
 
 # generator environment for scripts/generate_agentos_proto.sh
 .proto-venv/
+
+# Local models and their caches (large; never commit)
+models/
+*.gguf
+*.safetensors
+*.mlx
+.cache/huggingface/

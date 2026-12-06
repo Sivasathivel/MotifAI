@@ -19,7 +19,8 @@ from motif_ai.core.memory import (
     VectorBackend,
     strip_control_blocks,
 )
-from motif_ai.core.agent_memory import MemoryConfig
+from motif_ai.core.agent_memory import MemoryConfig, WorkflowGraph
+from motif_ai.core.maintenance import MaintenanceConfig
 from motif_ai.core.state_protocol import (
     StateProtocolConfig,
     add_state_instruction,
@@ -84,6 +85,8 @@ __all__ = [
     "SearchHit",
     "strip_control_blocks",
     "MemoryConfig",
+    "WorkflowGraph",
+    "MaintenanceConfig",
     "RetryPolicy",
     "StateProtocolConfig",
     "add_state_instruction",

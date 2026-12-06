@@ -203,3 +203,23 @@ def test_workflow_retry_setting_reaches_agentos(agentos, plaintext, monkeypatch)
     wf, _ = _workflow()                                   # default: no retries
     with pytest.raises(MemoryStoreError, match="UNAVAILABLE"):
         wf.send("A", "hello")
+
+
+def test_the_sdks_maintenance_leaves_state_held_by_agentos_alone(agentos, plaintext, monkeypatch):
+    from motif_ai import MaintenanceConfig
+    from motif_ai.core.maintenance import MaintenanceDaemon
+    state = StateService()
+    port, _ = agentos(state=state)
+    monkeypatch.setenv("MOTIF_AGENTOS_STATE_DB_BACKEND", f"grpc://127.0.0.1:{port}")
+    monkeypatch.setattr(memory, "default_embedder", FakeEmbedder)
+    wf, _ = _workflow(memory=MemoryConfig(
+        min_similarity=None, maintenance=MaintenanceConfig(interval=0.05, min_new_turns=1)))
+    for i in range(30):
+        wf.send("A", f"message {i}")
+    agent_memory = wf.agent_states["A"].memory
+    assert agent_memory not in MaintenanceDaemon.instance().registered()
+    assert wf.run_maintenance() == {"A": {"skipped": "the state service maintains its own state"}}
+    assert len(agent_memory.graph) == 30                  # nothing was merged
+    wf.memory_store.flush()
+    assert not [n for n in state.backend.node_rows("wf", "A") if n.status == "merged"]
+    wf.close_sync()

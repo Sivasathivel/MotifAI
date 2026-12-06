@@ -1,8 +1,9 @@
 # Agent memory: graph-based agent state
 
-Status: approved. Phases 1, 1b, 2, 3 and 4 and the AgentOS backend selection are implemented.
-`Workflow` uses memory by default (`memory=None` turns it off), returns replies early and can
-stream them. Decay and merging, and cross-agent references, are not built. Each later phase needs a check-in before it starts. Language scope: English.
+Status: approved. Phases 1, 1b, 2, 3, 4 and 5 and the AgentOS backend selection are implemented.
+`Workflow` uses memory by default (`memory=None` turns it off), returns replies early, can
+stream them, and keeps its memory tidy with one background daemon. Cross-agent references are
+not built. Each later phase needs a check-in before it starts. Language scope: English.
 
 ## Problem
 
@@ -260,6 +261,9 @@ This depends on the model recognising what is missing; the recall test measures 
 
 ## Decay and merge
 
+> The merge trigger, merge target, summary merge and graph scope below are superseded by
+> "Revised design (phase 5b, implemented)". Merging happens when a node leaves the hot set.
+
 - Beliefs decay per turn by their own factor. Retrieval or reference boosts a node.
 - Relevance (best surviving belief confidence, recency, access) is computed lazily at read time
   and persisted by the worker.
@@ -272,6 +276,170 @@ This depends on the model recognising what is missing; the recall test measures 
 - Hot nodes beyond the cap are evicted to cold.
 - A daemon thread does this. Each merge is one transaction; merged parents resolve through
   `merged_into`. `run_maintenance()` runs it synchronously.
+
+### As implemented (phase 5)
+
+Code: `motif_ai/core/maintenance.py` (pure functions and `MaintenanceDaemon`), `AgentMemory`
+(`maintain`, `maintain_if_due`), `Workflow.run_maintenance()`, `MaintenanceConfig`. On by default.
+
+- **One daemon for the process.** A single daemon thread (`motif-maintenance`) looks after every
+  agent of every workflow. Agents register when they first use memory; the daemon holds them
+  weakly, wakes every `interval` seconds (2 by default), and asks each agent to maintain itself if
+  it has had `min_new_turns` (3) new turns. It ends its thread when nobody is registered and starts
+  again when someone is. A failing agent does not stop it. `Workflow.run_maintenance()` runs a pass
+  now, on the calling thread. `Workflow.close()` takes the workflow's agents off the daemon.
+- **Never with AgentOS.** If the state is held by AgentOS (a backend with `owns_maintenance`, as
+  `GrpcMemoryBackend` has), the SDK does not maintain it: AgentOS owns the state and decays and
+  merges it. `run_maintenance()` then reports "skipped".
+- **Decay is counted in the agent's own turns, never in time.** A belief's effective confidence is
+  `confidence x decay^(turns since it was written)`. Each belief and variable carries an
+  `updated_turn` (stamped when committed). Pinned values and state variables do not decay.
+- **Relevance** of a node is the larger of its best surviving belief and its recency
+  (`0.9^(turns since it ended or was last retrieved)`). Retrieving a node counts as using it.
+  Pinned values do not keep a node relevant: a merge carries them whole. The values are also
+  written to a small table (`node_relevance`) updated in place, now and then and only where changed,
+  because it is derived data and nothing reads it while the app runs.
+- **Hot nodes** are the newest node plus the `hot_node_cap` most relevant; the rest are marked
+  `cold` in storage (a new node version). Beliefs that have faded below the threshold are no longer
+  shown in the notes.
+- **Merge.** A node below the threshold (0.2) that has a child, and is not the newest node or a node
+  whose state block is still arriving, is merged into its strongest child: the oldest first, so a
+  chain folds into one rolling "archive" node just behind the recent ones. In one transaction the
+  child gets a new version holding what the old node held, and the old node gets a new version
+  marked `merged` with `merged_into` set. Carried: every state variable that still has a value (the
+  latest write wins, by the entry's own `updated_seq`; it stays pinned if the latest write was
+  pinned; a removal consumes the value it removed) and every belief still at or above the threshold,
+  with its own decay and write turn. The child's topic and intent win; the summaries are joined and,
+  over `summary_chars` (600), the oldest text is dropped (or a `summarizer` you supply is used, on
+  the daemon thread). Parents are spliced, turn ranges extended. A leaf never merges. Nothing is
+  deleted: the merged node and every raw message stay stored.
+- **Search after a merge.** A node that has absorbed others covers many turns, so a search hit now
+  carries the messages that matched (`SearchHit.messages`), and a retrieved note quotes those, not
+  the first message of the node's range.
+- **Replay** is unchanged: `replay(up_to_seq=n)` gives exactly the graph as it was at `n`; later
+  merges are new versions. `replay()` lists merged nodes too (status `merged`).
+- **Latency comes second only to facts.** Maintenance never runs inside a send. The time-critical
+  parts of a send mark themselves busy; the daemon does not start a pass while one is busy and,
+  inside a pass, waits for a busy send before each merge or write (up to 0.25 s), unless the agent
+  is far behind (10 x `min_new_turns`), when it goes on so that an agent called back to back is
+  still maintained. A merge holds the agent's lock for a moment (compute, queue the write, update the
+  graph), so a send never sees a half-applied merge.
+- **What it does not do.** It does not reduce what is sent per call (already bounded by the budget
+  and hot cap). It maintains only the current conversation of each agent; older conversations stay
+  as stored. The graph of live nodes ends up about the age horizon long (about 15 turns at the
+  default decay and threshold) plus the archive.
+
+### Revised design (phase 5b, implemented)
+
+This revision **supersedes** the hot set, the merge trigger, the merge target, the summary merge and
+the graph scope described above (the bullets "Relevance", "Hot nodes", "Merge" and the summary part
+of "Search after a merge" no longer apply; relevance is still computed and stored, and no longer
+decides anything). Everything else in "As implemented (phase 5)" stays (one process-wide
+daemon, decay counted in agent turns, never maintaining AgentOS-held state, latency yielding,
+nothing deleted, raw messages untouched).
+
+**Principles**
+
+- Nodes are append-only. Maintenance never changes, merges or deletes the raw conversation (the
+  source of truth in SQLite/APSW); it only works on the agent state graph.
+- Maintenance is compaction in the background, off the send path. It never calls an LLM.
+- The aim of the hot set is to have the agent's recent state ready for the next turn.
+
+**Hot set.** Each agent keeps `hot_node_cap` (default 3) hot nodes, the newest included. The cap
+may be lower. Everything older is cold.
+
+**Merge rule.** A node is merged only when it leaves the hot set, not when its relevance falls
+below a threshold:
+
+1. A new node arrives and pushes the oldest node of the agent's branch out of the hot set.
+2. Before it goes cold, that node is merged into its child, which is the oldest of the remaining
+   hot nodes. That child is the only node rewritten, and always gets a new version (append-only):
+   the old node is stored again as `merged` with `merged_into`; the child is stored again with what
+   the old node held.
+3. The newest node, and any node whose state block is still arriving, is never touched.
+4. Per-turn work is therefore constant (one merge per departing node), with no batch scans.
+
+Relevance and decay still decide what is carried (beliefs below the threshold are not carried into a
+merge; pinned values and state variables always are, with the latest write winning) and which
+nodes retrieval ranks first. They no longer decide when a merge happens.
+
+**Summaries, without a separate summariser.** The model already receives the current node, whose
+summary covers the conversation up to that turn, and returns the next node. The state instruction
+asks it for a rolling summary: the previous summary updated with what is new. A merge therefore
+keeps the child's summary and does not concatenate or truncate. Where the child is provisional (its
+summary is only an excerpt of the reply), the merge falls back to joining the two summaries.
+`MaintenanceConfig.summarizer` is no longer needed. The summary length is limited by
+`StateProtocolConfig.max_summary_chars` for the model's reply, not by the merge. Nothing here
+calls an LLM beyond the turn that is being made anyway.
+
+**Skip an unchanged state (deferred).** A later optimisation: if the state a model returns does
+not differ from the agent's current node, no node is appended. It is not part of this phase. Every
+turn appends a node. The open point to settle then: how a skipped turn's messages stay linked to a
+node (extend the head node's `turn_end`, or keep a turn-to-node pointer).
+
+**Graph scope.** The default is **one graph per workflow**, shared by all its agents, because state
+that has to be passed by reference between agents lives in one graph. A workflow can be configured
+to keep **one graph per agent**. In both cases each node carries its agent, and each agent has its
+own hot set (`hot_node_cap` per agent) and its own branch, so the merge rule is applied per agent.
+Cross-agent references (below) point to nodes of the shared graph.
+
+**Faded beliefs.** A belief left out of the notes is not deleted: the pre-merge node version
+(`merged`) and the raw messages remain stored, and search and the recall failsafe find the raw text.
+Open question: whether retrieving that text should also restore the belief.
+
+**As built**
+
+- `hot_node_cap` (default 3, at least 1) counts the newest node. **The foreground folds, the
+  daemon writes.** When a new node pushes the oldest hot node out, the foreground folds it into the
+  next one **in memory only** (a pure function of two small nodes, no storage access), so the notes
+  always show exactly the hot nodes and what they absorbed, whether or not the daemon has run. The
+  folded node is queued as a `merged` version and the node that absorbed it as a new version.
+- The daemon writes the queue in one transaction per pass: each folded node as a new version marked
+  `merged` (`merged_into` set), and each node that absorbed others as a new version. Storage lags the
+  notes by at most a pass; nodes are append-only, replay at any earlier point is unchanged, and a
+  workflow's `close()` writes what is left. `current_state` and search read nodes that are all
+  already stored, so they are right in the meantime; a search that hits a folded node that is not yet
+  written treats it as already in the notes.
+- The newest node and a node whose state block is still arriving are never rewritten in storage. If
+  a node that absorbed others is then replaced by its final version (early return), the final version
+  is folded again with what it had absorbed, so nothing is lost.
+- Maintenance never reads or changes the raw messages and never calls a model. Without maintenance
+  (disabled, or state held by AgentOS) the oldest hot node simply leaves the notes and stays stored
+  and searchable. A node that is beyond the hot set in storage for any other reason (a manual
+  `run_maintenance()` with maintenance disabled) is folded by the daemon pass in one batch, with the
+  same result (tested).
+- A pass is due once `min_new_turns` (now: folded nodes waiting to be written, default 1) are
+  waiting. `summarizer` and `max_merges_per_pass` are gone; `summary_chars` (1200) is used only when
+  the child is provisional.
+- Retrieval keeps working over folded nodes: a node that is already in the notes shows only its
+  summary, so what the user said that matched is quoted again from the stored messages, unless it is
+  in the raw turns sent anyway.
+- The state instruction asks for a rolling summary; if the model leaves the summary out, the
+  previous one is kept.
+- The graph scope is `MemoryConfig.graph` (`"workflow"` default, or `"agent"`); `Workflow.memory_graph()`
+  returns a `WorkflowGraph` (nodes of its agents, lookup by id). Each agent keeps its own branch and
+  hot set. Search is still the agent's own: searching other agents' nodes needs the storage and
+  gRPC search interface to take a set of agents, and belongs with cross-agent references (phase 6,
+  the last phase of this feature). There is no per-agent override of `graph` yet (also phase 6).
+- The daemon is woken when an agent registers, so a short `interval` is honoured at once (a long one
+  had kept a thread asleep).
+
+**Measured (phase 5b, local, dummy model; `benchmarks/maintenance_latency.py`).** `send()` median,
+maintenance off against on, 3 interleaved runs each: back to back +0.12 ms (8.22 against 8.34 ms),
+with a 30 ms pause -0.31 ms (noise). Live nodes at the end: 151 off, 3 on. Two costs found on the
+way and removed: a backlog of folded nodes made the retrieval search wider (now bounded by the hot
+cap), and a sleeping daemon ignored a new agent's shorter interval. The fact-loss gate with a
+real model was not re-run for 5b: a 3B and a 4B local model (MLX, 4-bit) were tried on an 8 GB
+machine; the 3B one echoed the reminder instead of answering, and the 4B one answered but stalled
+under memory pressure. The randomised tests (16 conversations, folding as they go and in a batch)
+stand in for it until a hosted model or a larger machine is used.
+
+**Open points**
+
+1. Retrieving a faded belief's message does not restore the belief (decided).
+2. A per-agent override of the graph setting, and search across the agents of a shared graph: phase 6,
+   the last phase of this feature.
+3. Skipping an unchanged state (deferred).
 
 ## Cross-agent references
 
@@ -309,8 +477,8 @@ Code: `motif_ai/core/agent_memory.py` (`MemoryConfig`, `AgentMemory`) and `Workf
   example a missing model) is reported at the first send. The default embedder is loaded once per
   process and shared. A store the workflow made is closed by `close()`, or when the workflow is
   garbage-collected.
-- **Per agent:** a conversation id, a turn counter, the newest node, hot nodes (the newest plus up
-  to `hot_node_cap` earlier ones, by recency until phase 5 adds relevance), the current variables, and the
+- **Per agent:** a conversation id, a turn counter, the newest node, hot nodes (at most
+  `hot_node_cap`, the newest included; see "Revised design (phase 5b)"), the current variables, and the
   last `raw_turns` exchanges. All agents of a workflow share one store.
 - **The call** receives: the agent's prompt, the memory section, the state instruction (passed for
   this call only; `agent.system_prompt` is never changed), then the recent turns and the new input.
@@ -355,7 +523,7 @@ baseline; latency benchmarks; replay equality; concurrency; malformed blocks; ex
 2. **State protocol** (done): prompt instruction, parsing and stripping, fallback.
 3. **Integration** (done): context builder in `send()` / `send_async()`, pre-retrieval, `get_history()`.
 4. **Streaming** (done): `Workflow.stream()`, `LLMPool` support, early return, recall failsafe.
-5. **Maintenance:** decay, merge, daemon thread.
+5. **Maintenance** (done): decay, merge, daemon thread.
 6. **Refs and evaluation:** cross-agent refs; recall, token and latency benchmarks.
 
 ## Measured in phase 1b
@@ -565,6 +733,34 @@ that the user said it earlier. gpt-4.1-mini, correct answers:
 - The reminder is now longer (the state block and recall sentences), adding to the fixed cost of
   about 200 tokens per call that appears from the first turn.
 
+## Measured in phase 5
+
+OpenAI models, synthetic conversations; small samples (direction, not precision). The scripts were
+one-offs and are not in the repository.
+
+**No fact is lost.** The gate: six facts told in the first six turns, then 40 filler turns (enough
+for the nodes holding the facts to be folded into the archive), then six plain questions and six
+"earlier I told you..." questions, with maintenance off and on, two trials each, on gpt-4.1-mini
+and gpt-4o-mini. Run twice (the second time after the latency changes). Correct answers out of 48 per
+model (maintenance off, on): first run gpt-4.1-mini 22, 24 and gpt-4o-mini 22, 24; second run
+gpt-4.1-mini 24, 24 and gpt-4o-mini 21, 23. With maintenance on the score was never lower than
+with it off. At the end 12 to 17 of 46 nodes had been merged away. The likely reason it is
+sometimes better: 46 near-identical filler nodes crowd the search results and push a fact's node
+out of the few retrieved; after merging there are fewer look-alikes. Randomised tests (12
+conversations of 20 to 50 turns, with random pinned, unpinned and removed variables and beliefs)
+check after every pass that the state is unchanged, no turn is orphaned, the in-memory graph
+equals storage, there is no cycle, every merged node leads to a live node, and every user message
+is still found by search.
+
+**Latency.** The SDK's own cost per `send()` with an instant model and the real embedder, 400 turns:
+median 8.9 ms with maintenance off and 9.1 ms with the daemon waking every 10 ms (a pass on nearly
+every turn); p95 and p99 the same. A first version, before maintenance learned to yield to sends,
+doubled it (17.4 ms median) because the daemon's writes contended with the foreground search on the
+single in-memory connection. In a non-stop burst that forces passes (far behind) the cost is about
++1 ms median, +1 to +3 ms at the 95th percentile. With a real model, 3 matched pairs of 46 turns and
+a 1 s pause: `send()` mean 1.94 s off, 1.98 s on; median 1.36 s off, 1.32 s on. The tail differs
+between runs (API stalls), so the real-model comparison shows no change rather than a precise number.
+
 ## Known limits
 
 - Search does not wait for pending writes or embeddings.
@@ -585,8 +781,13 @@ that the user said it earlier. gpt-4.1-mini, correct answers:
   the failsafe off.
 - Calls to the same agent with no pause between them wait for the previous state block (see
   "Measured in phase 4")
-- Hot nodes beyond the cap are only dropped from the in-memory set; their stored status is not
-  changed to `cold` until phase 5.
+- Maintenance covers the current conversation of each agent in the running process. It does not
+  look at older conversations, and it does nothing for state held by AgentOS. A merge keeps the
+  child's rolling summary, so a fact is in the notes only if the model kept it in its summary or in
+  a belief or variable; a merge also leaves faded beliefs out. The raw messages stay stored and
+  searchable, and a retrieved note quotes the messages that matched.
+- Merging never deletes anything, so the store (in memory) keeps growing with the conversation; the
+  live graph, and what is sent, do not.
 - A value set only in a state block or through the API is found by keyword, not by vector.
 - One `MemoryStore` per database file. Queued writes are lost on a crash.
 - Linux support is not complete: `sqlite-vec` and `onnxruntime` publish no musl (Alpine) packages

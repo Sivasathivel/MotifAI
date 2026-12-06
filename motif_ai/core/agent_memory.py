@@ -23,6 +23,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field, replace
 import time
+from contextlib import contextmanager
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from motif_ai.core.llm import Message
@@ -33,6 +34,15 @@ from motif_ai.core.memory import (
     RetryPolicy,
     StateNode,
     strip_control_blocks,
+)
+from motif_ai.core.maintenance import (
+    MaintenanceConfig,
+    MaintenanceDaemon,
+    beliefs_of,
+    effective_confidence,
+    mark_merged,
+    merge_into_child,
+    relevance,
 )
 from motif_ai.core.state_protocol import (
     ParsedReply,
@@ -48,6 +58,7 @@ logger = logging.getLogger(__name__)
 _LINE_CHARS = 600      # one rendered node
 _EXCERPT_CHARS = 160   # what the user said, shown for a retrieved node
 _PINNED_CHARS = 1500   # pinned values are shown whole, up to this length
+_RECENT_FOLDS = 16     # folded, unwritten nodes that retrieval treats as already in the notes
 
 
 @dataclass(frozen=True)
@@ -58,7 +69,13 @@ class MemoryConfig:
         Largest memory section, in tokens (estimated as characters / 4).  Pinned
         variables are always included, even over the budget (a warning is logged).
     hot_node_cap:
-        Older nodes kept in memory next to the newest one.
+        Hot nodes per agent, the newest included (at least 1).  They are the agent's recent state,
+        shown in the notes of the next call.  When a node leaves the hot set it is merged into
+        the oldest hot node (see ``maintenance``).
+    graph:
+        ``"workflow"`` (default): the agents of a workflow share one state graph, so that state
+        can be passed between them by reference.  ``"agent"``: one graph per agent.  Each agent
+        has its own branch and its own hot set either way; search is always the agent's own.
     raw_turns:
         Most recent user/assistant exchanges sent verbatim.
     pre_retrieval, retrieval_limit:
@@ -84,6 +101,10 @@ class MemoryConfig:
     block_wait_timeout:
         Seconds a call waits for the previous state block (also ``get_history`` and
         ``remember``); after that it carries on with the provisional node.
+    maintenance:
+        :class:`~motif_ai.core.maintenance.MaintenanceConfig`: decay of beliefs, and merging of
+        nodes that leave the hot set, run by one daemon thread for all agents.  On by default;
+        never runs when AgentOS holds the state.
     retry:
         Retries of AgentOS calls.  Default: none.
     store:
@@ -92,6 +113,7 @@ class MemoryConfig:
 
     token_budget: int = 1500
     hot_node_cap: int = 3
+    graph: str = "workflow"
     raw_turns: int = 2
     pre_retrieval: bool = True
     retrieval_limit: int = 3
@@ -101,12 +123,17 @@ class MemoryConfig:
     protocol: StateProtocolConfig = field(default_factory=StateProtocolConfig)
     require_vectors: bool = True
     vector_timeout: Optional[float] = DEFAULT_VECTOR_TIMEOUT
+    maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     store: Optional[MemoryStore] = None
 
     def __post_init__(self) -> None:
-        if self.token_budget < 0 or self.hot_node_cap < 0 or self.raw_turns < 0:
-            raise ValueError("token_budget, hot_node_cap and raw_turns must not be negative")
+        if self.token_budget < 0 or self.raw_turns < 0:
+            raise ValueError("token_budget and raw_turns must not be negative")
+        if self.hot_node_cap < 1:
+            raise ValueError("hot_node_cap must be at least 1")
+        if self.graph not in ("workflow", "agent"):
+            raise ValueError('graph must be "workflow" or "agent"')
         if self.retrieval_limit < 0:
             raise ValueError("retrieval_limit must not be negative")
 
@@ -123,8 +150,13 @@ def _show(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _node_line(node: StateNode, pinned_keys) -> str:
-    """One line for a node: topic, summary, and the state and beliefs it holds."""
+def _node_line(node: StateNode, pinned_keys, now_turn: Optional[int] = None,
+               maintenance: Optional[MaintenanceConfig] = None) -> str:
+    """One line for a node: topic, summary, and the state and beliefs it holds.
+
+    With ``now_turn`` the beliefs are shown at their decayed confidence, and those that have
+    faded below the threshold are left out.
+    """
     head = f"[{node.topic}] " if node.topic else ""
     line = f"- {head}{node.summary or '(no summary)'}"
     bits = [
@@ -132,15 +164,17 @@ def _node_line(node: StateNode, pinned_keys) -> str:
         for key, entry in node.state_variables.items()
         if entry.get("value") is not None and key not in pinned_keys
     ]
-    for key, entry in node.beliefs.get("level1", {}).items():
-        if entry.get("value") is not None:
-            confidence = entry.get("confidence", 1.0)
-            bits.append(f"believes {key}={_show(entry['value'])}"
-                        + (f" ({confidence:.1f})" if confidence < 1.0 else ""))
-    for agent, entries in node.beliefs.get("level2", {}).items():
-        for key, entry in entries.items():
-            if entry.get("value") is not None:
-                bits.append(f"{agent} believes {key}={_show(entry['value'])}")
+    for level, agent, key, entry, decay in beliefs_of(node):
+        if entry.get("value") is None:
+            continue
+        confidence = float(entry.get("confidence", 1.0))
+        if now_turn is not None and maintenance is not None:
+            confidence = effective_confidence(node, entry, decay, now_turn, maintenance)
+            if confidence < maintenance.threshold:
+                continue
+        who = f"{agent} believes" if level == "level2" else "believes"
+        bits.append(f"{who} {key}={_show(entry['value'])}"
+                    + (f" ({confidence:.1f})" if confidence < 0.95 else ""))
     if bits:
         line += " | " + "; ".join(bits)
     return line if len(line) <= _LINE_CHARS else line[: _LINE_CHARS - 1] + "…"
@@ -174,6 +208,52 @@ class PendingTurn:
     usable: bool = False
 
 
+class WorkflowGraph:
+    """The agents that share one state graph.
+
+    With ``MemoryConfig.graph == "workflow"`` (the default) all agents of a workflow are in one
+    :class:`WorkflowGraph`, so a node of one agent can be found, by id, from another (state passed
+    by reference).  With ``"agent"`` each agent has a graph of its own.  Each agent keeps its own
+    branch and hot set in both cases.  This holds no nodes itself: the nodes of an agent live in
+    its :class:`AgentMemory`, and everything is stored in the one store.
+    """
+
+    def __init__(self, workflow_id: str, scope: str = "workflow") -> None:
+        self.workflow_id = workflow_id
+        self.scope = scope
+        self._members: Dict[str, "AgentMemory"] = {}
+        self._lock = threading.Lock()
+
+    def join(self, memory: "AgentMemory") -> None:
+        with self._lock:
+            if self.scope == "agent" and self._members and memory.agent_id not in self._members:
+                raise ValueError("a per-agent graph has one agent")
+            self._members[memory.agent_id] = memory
+
+    def agents(self) -> List[str]:
+        with self._lock:
+            return list(self._members)
+
+    def nodes(self, agent_id: Optional[str] = None) -> List[StateNode]:
+        """The live (not merged) nodes of the graph, oldest first; one agent's if named."""
+        with self._lock:
+            members = [self._members[agent_id]] if agent_id is not None else list(self._members.values())
+        found: List[StateNode] = []
+        for memory in members:
+            found.extend(memory.live_nodes())
+        return sorted(found, key=lambda n: (n.turn_end, n.seq))
+
+    def get(self, node_id: str) -> Optional[StateNode]:
+        """A live node of any agent in this graph, by id (``None`` if merged away or unknown)."""
+        with self._lock:
+            members = list(self._members.values())
+        for memory in members:
+            node = memory.live_node(node_id)
+            if node is not None:
+                return node
+        return None
+
+
 class AgentMemory:
     """Memory of one agent: its newest node, its hot nodes and its recent turns."""
 
@@ -183,9 +263,12 @@ class AgentMemory:
         agent_id: str,
         get_store: Callable[[], MemoryStore],
         config: MemoryConfig,
+        graph: Optional[WorkflowGraph] = None,
     ) -> None:
         self.workflow_id = workflow_id
         self.agent_id = agent_id
+        self.shared_graph = graph if graph is not None else WorkflowGraph(workflow_id, "agent")
+        self.shared_graph.join(self)
         self._get_store = get_store
         self.config = config
         self._lock = threading.Lock()
@@ -193,9 +276,26 @@ class AgentMemory:
         self._warned_commit = False
         self._store_had_data: Optional[bool] = None
         self._pending: List[PendingTurn] = []
+        self._maintain_lock = threading.Lock()   # one maintenance pass at a time
+        self._busy = 0                           # sends in their time-critical parts
+        self._passes = 0
+        self._persisted: Dict[str, Tuple[float, Optional[int], int]] = {}
+        self._registered = False                 # with the maintenance daemon
+        self._maintenance_closed = False
+        self._merging = False                    # nodes leaving the hot set are merged, not dropped
+        self._marks: List[StateNode] = []        # folded nodes, as `merged`, not yet written
+        self._dirty: Set[str] = set()            # live nodes that hold folded content not yet written
+        self._absorbed: Dict[str, List[StateNode]] = {}   # node id -> nodes folded into it
         self._reset()
 
     def _reset(self) -> None:
+        self.graph: Dict[str, StateNode] = {}            # live (not merged) nodes of this conversation
+        self.children: Dict[str, Set[str]] = {}
+        self._accessed: Dict[str, Tuple[int, int]] = {}  # node id -> (last turn retrieved, times)
+        self._stored_status: Dict[str, str] = {}         # node id -> status as last written
+        self._marks = []
+        self._dirty = set()
+        self._absorbed = {}
         self.conversation_id = uuid.uuid4().hex
         self.turn = 0
         self.nodes_created = 0
@@ -204,6 +304,32 @@ class AgentMemory:
         self.hot: List[StateNode] = []           # oldest first, newest last
         self.variables: Dict[str, Dict[str, Any]] = {}
         self.recent: Deque[Tuple[Message, Message]] = deque(maxlen=self.config.raw_turns)
+
+    @contextmanager
+    def _foreground(self):
+        """Mark the time-critical part of a send, so that maintenance waits for it."""
+        with self._lock:
+            self._busy += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._busy -= 1
+
+    def _wait_until_idle(self, limit: float = 0.25) -> None:
+        """Called by maintenance before it takes a lock or writes: let a send finish first."""
+        deadline = time.monotonic() + limit
+        while self._busy and time.monotonic() < deadline:
+            time.sleep(0.002)
+
+    def live_nodes(self) -> List[StateNode]:
+        """This conversation's nodes that have not been merged, oldest first."""
+        with self._lock:
+            return sorted(self.graph.values(), key=lambda n: (n.turn_end, n.seq))
+
+    def live_node(self, node_id: str) -> Optional[StateNode]:
+        with self._lock:
+            return self.graph.get(node_id)
 
     def new_conversation(self) -> None:
         """Start over.  Stored nodes and messages stay; they are no longer hot."""
@@ -216,7 +342,12 @@ class AgentMemory:
 
     def prepare(self, user_input: str, base_prompt: str) -> PreparedTurn:
         store = self._get_store()  # raises if the store cannot start: a configuration error
+        self._register_for_maintenance(store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
+        with self._foreground():
+            return self._prepare(store, user_input, base_prompt)
+
+    def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str) -> PreparedTurn:
         with self._lock:
             turn = self.turn
             self.turn += 1
@@ -230,11 +361,14 @@ class AgentMemory:
                 self._store_had_data = not store.is_empty
             search_worthwhile = self._store_had_data or self.nodes_created > len(hot)
         shown = {node.node_id for node in hot}
+        with self._lock:
+            # nodes folded into a hot node but not yet written (the newest few: bounded work)
+            shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
         retrieved: List[str] = []
         if self.config.pre_retrieval and search_worthwhile and not store.is_empty:
-            retrieved, found = self._retrieve(store, user_input, shown)
+            retrieved, found = self._retrieve(store, user_input, shown, turn)
             shown |= found
-        memory_text = self._render(hot, variables, retrieved, head)
+        memory_text = self._render(hot, variables, retrieved, head, turn)
         prompt = f"{base_prompt}\n\n{memory_text}" if memory_text and base_prompt else (
             memory_text or base_prompt)
         prompt = add_state_instruction(prompt, self.config.protocol)
@@ -252,7 +386,7 @@ class AgentMemory:
         return PreparedTurn(turn, conversation_id, user_input, prompt, context, shown)
 
     def _retrieve(
-        self, store: MemoryStore, query: str, exclude: Set[str]
+        self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
     ) -> Tuple[List[str], Set[str]]:
         """Lines for older nodes relevant to ``query``, and their ids.  Never raises."""
         if self.config.retrieval_limit == 0:
@@ -260,27 +394,44 @@ class AgentMemory:
         try:
             hits = store.search(
                 self.workflow_id, self.agent_id, query,
-                limit=self.config.retrieval_limit + len(exclude),
+                limit=self.config.retrieval_limit + min(len(exclude), self.config.hot_node_cap + 2),
                 min_similarity=self.config.min_similarity)
             lines: List[str] = []
             ids: Set[str] = set()
             for hit in hits:
                 node = hit.node
-                if node.node_id in exclude or len(lines) >= self.config.retrieval_limit:
+                if len(lines) >= self.config.retrieval_limit:
                     continue
-                line = _node_line(node, ())
-                # The user's own words are what the search matched on, and the model's
-                # summary may have left a detail out.
-                said = [
-                    m.content for m in store.backend.get_messages(
-                        self.workflow_id, self.agent_id, node.conversation_id,
-                        node.turn_start, node.turn_end)
-                    if m.role == "user" and m.content
-                ]
-                if said:
-                    line += f' | the user said: "{_show(said[0], _EXCERPT_CHARS)}"'
+                # A node that is already in the notes shows only its summary, which cannot hold
+                # everything the user said (and a node that has absorbed others covers many turns).
+                # So what the user said is quoted again, from the stored messages, unless it is in
+                # the raw turns sent anyway.
+                shown = node.node_id in exclude
+                if shown:
+                    said = [m.content for m in hit.messages if m.role == "user" and m.content
+                            and m.turn < turn - self.config.raw_turns]
+                    if not said:
+                        continue
+                    line = f"- [{node.topic}] earlier in this conversation" if node.topic \
+                        else "- earlier in this conversation"
+                else:
+                    line = _node_line(node, (), turn, self.config.maintenance)
+                    # The user's own words are what the search matched on, and the model's
+                    # summary may have left a detail out.  A node that has absorbed others covers
+                    # many turns, so quote the messages that matched, not the first of its range.
+                    said = [m.content for m in hit.messages if m.role == "user" and m.content]
+                    if not said and node.turn_start == node.turn_end:
+                        said = [
+                            m.content for m in store.backend.get_messages(
+                                self.workflow_id, self.agent_id, node.conversation_id,
+                                node.turn_start, node.turn_end)
+                            if m.role == "user" and m.content
+                        ]
+                for words in said[:2]:
+                    line += f' | the user said: "{_show(words, _EXCERPT_CHARS)}"'
                 lines.append(line)
                 ids.add(node.node_id)
+            self._note_access(ids, turn)
             return lines, ids
         except Exception as exc:  # memory must never fail a turn
             logger.warning("Memory search failed; continuing without it (%s)", exc)
@@ -297,7 +448,7 @@ class AgentMemory:
         lines: List[str] = []
         ids: Set[str] = set()
         if query:
-            lines, ids = self._retrieve(self._get_store(), query, prepared.shown_ids)
+            lines, ids = self._retrieve(self._get_store(), query, prepared.shown_ids, prepared.turn)
         if lines:
             note = ("Notes you asked for (from earlier in this conversation):\n" + "\n".join(lines)
                     + "\nAnswer the user now. Do not ask for notes again.")
@@ -313,6 +464,7 @@ class AgentMemory:
         variables: Dict[str, Dict[str, Any]],
         retrieved: List[str],
         head: Optional[StateNode],
+        now_turn: Optional[int] = None,
     ) -> str:
         """The memory section, within the token budget.
 
@@ -343,7 +495,7 @@ class AgentMemory:
 
         recent_lines: List[str] = []
         for node in reversed(hot):  # newest first
-            line = _node_line(node, pinned)
+            line = _node_line(node, pinned, now_turn, self.config.maintenance)
             if used + estimate_tokens(line) > budget:
                 break
             recent_lines.append(line)
@@ -379,6 +531,16 @@ class AgentMemory:
 
         Never raises.
         """
+        with self._foreground():
+            return self._finish(prepared, response, call_id, transcript)
+
+    def _finish(
+        self,
+        prepared: PreparedTurn,
+        response: Message,
+        call_id: Optional[str],
+        transcript: Optional[List[Message]],
+    ) -> StateNode:
         raw = response.content
         parsed = parse_reply(raw, self.config.protocol)
         if parsed.problems:
@@ -429,6 +591,12 @@ class AgentMemory:
         The node is provisional (an excerpt of the visible reply); :meth:`complete_early`
         replaces it with the model's own node.  Never raises.
         """
+        with self._foreground():
+            return self._begin_early(prepared, visible_text, call_id)
+
+    def _begin_early(
+        self, prepared: PreparedTurn, visible_text: str, call_id: Optional[str]
+    ) -> PendingTurn:
         text = visible_text.strip()
         with self._lock:
             current = prepared.conversation_id == self.conversation_id
@@ -461,37 +629,8 @@ class AgentMemory:
         """The whole reply has arrived: store it and the model's own node.  Never raises."""
         node = pending.node
         try:
-            prepared = pending.prepared
-            parsed = parse_reply(raw, self.config.protocol)
-            if error is not None:
-                logger.warning("The reply to agent %r was cut short (%s)", self.agent_id, error)
-            if parsed.problems:
-                logger.debug("State block of agent %r, turn %d: %s",
-                             self.agent_id, prepared.turn, "; ".join(parsed.problems))
-            nodes: List[StateNode] = []
-            if parsed.delta is not None:
-                final = node_from_reply(
-                    parsed, workflow_id=self.workflow_id, agent_id=self.agent_id,
-                    conversation_id=prepared.conversation_id, turn_start=prepared.turn,
-                    parent=pending.parent, known_variables=pending.known,
-                    config=self.config.protocol)
-                final.node_id = node.node_id  # a new version of the same node
-                nodes.append(final)
-                node = final
-                pending.usable = True
-            self._commit(nodes, [MessageRecord(
-                self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
-                "assistant", raw, call_id=pending.call_id)])
-            with self._lock:
-                if pending.current and prepared.conversation_id == self.conversation_id and nodes:
-                    self.hot = [node if n.node_id == node.node_id else n for n in self.hot]
-                    if self.head is not None and self.head.node_id == node.node_id:
-                        self.head = node
-                    for key, entry in node.state_variables.items():
-                        if entry.get("value") is None:
-                            self.variables.pop(key, None)
-                        else:
-                            self.variables[key] = dict(entry)
+            with self._foreground():
+                node = self._complete(pending, raw, error)
         except Exception:  # never leave a caller waiting
             logger.exception("Completing the state of agent %r failed", self.agent_id)
         finally:
@@ -499,6 +638,48 @@ class AgentMemory:
                 if pending in self._pending:
                     self._pending.remove(pending)
             pending.done.set()
+        return node
+
+    def _complete(
+        self, pending: PendingTurn, raw: str, error: Optional[BaseException]
+    ) -> StateNode:
+        node = pending.node
+        prepared = pending.prepared
+        parsed = parse_reply(raw, self.config.protocol)
+        if error is not None:
+            logger.warning("The reply to agent %r was cut short (%s)", self.agent_id, error)
+        if parsed.problems:
+            logger.debug("State block of agent %r, turn %d: %s",
+                         self.agent_id, prepared.turn, "; ".join(parsed.problems))
+        nodes: List[StateNode] = []
+        if parsed.delta is not None:
+            final = node_from_reply(
+                parsed, workflow_id=self.workflow_id, agent_id=self.agent_id,
+                conversation_id=prepared.conversation_id, turn_start=prepared.turn,
+                parent=pending.parent, known_variables=pending.known,
+                config=self.config.protocol)
+            final.node_id = node.node_id  # a new version of the same node
+            with self._lock:              # keep what was folded into the provisional node
+                final = self._refold(final)
+                self._dirty.discard(final.node_id)    # it is written just below
+            nodes.append(final)
+            node = final
+            pending.usable = True
+        self._commit(nodes, [MessageRecord(
+            self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
+            "assistant", raw, call_id=pending.call_id)])
+        with self._lock:
+            if pending.current and prepared.conversation_id == self.conversation_id and nodes:
+                self.hot = [node if n.node_id == node.node_id else n for n in self.hot]
+                if node.node_id in self.graph:
+                    self.graph[node.node_id] = node
+                if self.head is not None and self.head.node_id == node.node_id:
+                    self.head = node
+                for key, entry in node.state_variables.items():
+                    if entry.get("value") is None:
+                        self.variables.pop(key, None)
+                    else:
+                        self.variables[key] = dict(entry)
         return node
 
     def wait_pending(self, timeout: Optional[float] = None) -> bool:
@@ -531,17 +712,52 @@ class AgentMemory:
         """Make ``node`` the newest node.  The caller holds the lock."""
         self.head = node
         self.nodes_created += 1
+        self.graph[node.node_id] = node
+        for parent in node.parent_node_ids:
+            self.children.setdefault(parent, set()).add(node.node_id)
+        self._stored_status[node.node_id] = node.status
         self.hot.append(node)
-        del self.hot[: max(0, len(self.hot) - (self.config.hot_node_cap + 1))]
+        # A node that leaves the hot set is folded into the oldest node that stays, here and now,
+        # in memory only (a cheap pure function, no write), so the notes always show the hot
+        # nodes and what they absorbed.  The daemon writes the result to storage later.  Without
+        # maintenance (disabled, or state held by AgentOS) the oldest hot node simply leaves the
+        # notes and stays stored and searchable.
+        while len(self.hot) > self.config.hot_node_cap:
+            if self._merging:
+                self._fold_oldest()
+            else:
+                self.hot.pop(0)
         for key, entry in node.state_variables.items():
             if entry.get("value") is None:
                 self.variables.pop(key, None)
             else:
                 self.variables[key] = dict(entry)
 
+    def _fold_oldest(self) -> None:
+        """Fold the oldest hot node into the next one, in memory.  The caller holds the lock."""
+        old, target = self.hot[0], self.hot[1]
+        merged = merge_into_child(old, target, self.turn, self.config.maintenance)
+        self._absorbed.setdefault(target.node_id, []).append(old)
+        self._absorbed.pop(old.node_id, None)             # what it absorbed is inside it now
+        self._marks.append(mark_merged(old, target.node_id))
+        self._dirty.discard(old.node_id)
+        self._dirty.add(target.node_id)
+        self._apply_fold([old], merged)
+
+    def _refold(self, node: StateNode) -> StateNode:
+        """``node`` (the final version of a turn) with what was folded into its provisional one.
+
+        The caller holds the lock.
+        """
+        merged = node
+        for absorbed in self._absorbed.get(node.node_id, ()):
+            merged = merge_into_child(absorbed, merged, self.turn, self.config.maintenance)
+        return merged
+
     def remember(self, key: str, value: Any, pin: bool = True) -> StateNode:
         """Record a value as a new node, pinned by default."""
         json.dumps(value)  # fail here, not on the writer thread
+        self._register_for_maintenance(self._get_store())
         self.wait_pending()
         with self._lock:
             conversation_id, turn, parent = self.conversation_id, self.turn, self.head
@@ -559,6 +775,188 @@ class AgentMemory:
             if conversation_id == self.conversation_id:
                 self._adopt(node)
         return node
+
+    # ------------------------------------------------------------------
+    # Maintenance: decay, relevance and merging, run by the daemon
+    # ------------------------------------------------------------------
+
+    def _relevance(self, node: StateNode, now_turn: int) -> float:
+        accessed = self._accessed.get(node.node_id)
+        return relevance(node, now_turn, accessed[0] if accessed else None, self.config.maintenance)
+
+    def _note_access(self, ids: Set[str], turn: int) -> None:
+        """Retrieving a node counts as using it, which keeps it from fading."""
+        if ids:
+            with self._lock:
+                for node_id in ids:
+                    _, count = self._accessed.get(node_id, (turn, 0))
+                    self._accessed[node_id] = (turn, count + 1)
+
+    def _register_for_maintenance(self, store: MemoryStore) -> None:
+        if self._registered or self._maintenance_closed or not self.config.maintenance.enabled:
+            return
+        self._registered = True
+        if getattr(store.backend, "owns_maintenance", False):
+            return  # the state service (AgentOS) maintains its own state
+        self._merging = True
+        MaintenanceDaemon.instance().register(self)
+
+    def stop_maintenance(self) -> None:
+        """Take this agent off the daemon; a pass that is running finishes first."""
+        self._maintenance_closed = True
+        MaintenanceDaemon.instance().unregister(self)
+        with self._maintain_lock:
+            try:                                   # leave storage as the notes were
+                self._persist_folds(self._get_store())
+            except Exception as exc:
+                logger.debug("Folds could not be written at close: %s", exc)
+
+    def maintain_if_due(self) -> None:
+        """Called by the daemon: run a pass if enough turns have gone by.  Never blocks a send."""
+        config = self.config.maintenance
+        if self._maintenance_closed or not config.enabled:
+            return
+        with self._lock:
+            # nodes folded in memory and waiting to be written, and any left over beyond the cap
+            behind = len(self._marks) + max(0, len(self.graph) - self.config.hot_node_cap)
+            # Normally a pass waits until no send is in its critical part.  An agent that is
+            # called back to back would never get one, so when far behind it goes ahead
+            # (each step still lets a running send finish first).
+            due = (behind >= config.min_new_turns and not self._busy) \
+                or behind >= 10 * config.min_new_turns
+        if due and self._maintain_lock.acquire(blocking=False):
+            try:
+                self._maintain(self._get_store(), config)
+            finally:
+                self._maintain_lock.release()
+
+    def maintain(self) -> Dict[str, Any]:
+        """Run one maintenance pass now and say what it did (``Workflow.run_maintenance``)."""
+        self.wait_pending()
+        store = self._get_store()
+        if getattr(store.backend, "owns_maintenance", False):
+            return {"skipped": "the state service maintains its own state"}
+        with self._maintain_lock:
+            return self._maintain(store, self.config.maintenance)
+
+    def _maintain(self, store: MemoryStore, config: MaintenanceConfig) -> Dict[str, Any]:
+        """Write the folds to storage (and fold any node that is still beyond the hot set)."""
+        result: Dict[str, Any] = {"merged": 0, "hot": 0}
+        try:
+            self._wait_until_idle()                            # a send in its critical part goes first
+            result["merged"] = self._persist_folds(store) + self._fold_departed(store, config)
+            with self._lock:
+                result["hot"] = len(self.hot)
+            self._wait_until_idle()
+            self._persist_relevance(store, self.turn)
+        except Exception as exc:  # maintenance is optional; a failed pass changes nothing it did not finish
+            logger.debug("Memory maintenance of agent %r stopped: %s", self.agent_id, exc)
+        return result
+
+    def persist_folds(self) -> int:
+        """Write the folds that are only in memory so far; returns how many nodes were folded."""
+        with self._maintain_lock:
+            return self._persist_folds(self._get_store())
+
+    def _persist_folds(self, store: MemoryStore) -> int:
+        """One transaction: the folded nodes as ``merged``, and the nodes that absorbed them.
+
+        The foreground has already folded them in memory (so the notes are right at once); this
+        only makes storage agree.  A node whose state block is still arriving is left for the
+        next pass.  Nodes are append-only: each is written as a new version.
+        """
+        with self._lock:
+            if not self._marks and not self._dirty:
+                return 0
+            pending_ids = {p.node.node_id for p in self._pending}
+            marks = list(self._marks)
+            dirty = [self.graph[i] for i in self._dirty if i in self.graph and i not in pending_ids]
+            try:
+                store.commit(nodes=marks + dirty)              # one transaction
+            except Exception as exc:
+                logger.debug("A merge could not be stored: %s", exc)
+                return 0
+            self._marks = []
+            self._dirty -= {n.node_id for n in dirty}
+        return len(marks)
+
+    def _fold_departed(self, store: MemoryStore, config: MaintenanceConfig) -> int:
+        """One transaction: every node older than the hot set is merged into its oldest node.
+
+        The nodes are folded oldest first, so a chain collapses into the one node that stays;
+        only that node gets a new version (with what the others held), and each folded node gets
+        a new version marked ``merged``.  Nothing is deleted.  The newest node and a node whose
+        state block is still arriving are never rewritten.
+        """
+        with self._lock:
+            now = self.turn
+            ordered = sorted(self.graph.values(), key=lambda n: (n.turn_end, n.seq))
+            cap = self.config.hot_node_cap
+            if len(ordered) <= cap:
+                return 0
+            departed, keep = ordered[:-cap], ordered[-cap:]
+            target = keep[0]
+            pending_ids = {p.node.node_id for p in self._pending}
+            if target.node_id in pending_ids or any(n.node_id in pending_ids for n in departed):
+                return 0                                       # try again when the block has arrived
+            merged = departed[0]                               # each step folds into the next node
+            for following in departed[1:] + [target]:
+                merged = merge_into_child(merged, following, now, config)
+            marked = [mark_merged(old, target.node_id) for old in departed]
+            try:
+                store.commit(nodes=marked + [merged])          # one transaction
+            except Exception as exc:
+                logger.debug("A merge could not be stored: %s", exc)
+                return 0
+            self._apply_fold(departed, merged)
+            self._dirty.discard(merged.node_id)                # it was written with the merge
+            for old in departed:
+                self._absorbed.pop(old.node_id, None)
+                self._dirty.discard(old.node_id)
+        return len(departed)
+
+    def _apply_fold(self, departed: List[StateNode], merged: StateNode) -> None:
+        """Bring the in-memory graph in line with a merge that has been committed."""
+        child_id = merged.node_id
+        gone = {n.node_id for n in departed}
+        for old in departed:
+            self.graph.pop(old.node_id, None)
+            self.children.pop(old.node_id, None)
+            self._stored_status.pop(old.node_id, None)
+            if old.node_id in self._accessed:
+                turn, count = self._accessed.pop(old.node_id)
+                other = self._accessed.get(child_id, (turn, 0))
+                self._accessed[child_id] = (max(turn, other[0]), count + other[1])
+        self.graph[child_id] = merged
+        for parent in merged.parent_node_ids:
+            if parent in self.children:
+                self.children[parent] -= gone
+            if parent in self.graph:
+                self.children.setdefault(parent, set()).add(child_id)
+        for kids in self.children.values():
+            kids -= gone
+        if self.head is not None and self.head.node_id == child_id:
+            self.head = merged
+        self.hot = [merged if n.node_id == child_id else n for n in self.hot
+                    if n.node_id not in gone]
+        self._stored_status[child_id] = merged.status
+
+    def _persist_relevance(self, store: MemoryStore, now: int) -> None:
+        backend = store.backend
+        self._passes += 1
+        if not hasattr(backend, "set_relevance") or self._passes % 5 != 1:
+            return  # derived data that nothing reads while the app runs: write it now and then
+        with self._lock:
+            rows, wanted = [], {}
+            for node in self.graph.values():
+                turn, count = self._accessed.get(node.node_id, (None, 0))
+                score = round(self._relevance(node, now), 2)
+                wanted[node.node_id] = (score, turn, count)
+                if self._persisted.get(node.node_id) != wanted[node.node_id]:
+                    rows.append((self.workflow_id, self.agent_id, node.node_id, score, turn, count))
+        if rows:                                               # only what has changed
+            backend.set_relevance(rows)
+            self._persisted.update({r[2]: wanted[r[2]] for r in rows})
 
     # ------------------------------------------------------------------
     # Reading

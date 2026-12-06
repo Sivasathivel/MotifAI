@@ -45,7 +45,13 @@ import tracemalloc
 import weakref
 from typing import Any, AsyncIterator, Dict, Generator, List, Optional
 
-from motif_ai.core.agent_memory import DEFAULT_MEMORY, AgentMemory, MemoryConfig, PreparedTurn
+from motif_ai.core.agent_memory import (
+    DEFAULT_MEMORY,
+    AgentMemory,
+    MemoryConfig,
+    PreparedTurn,
+    WorkflowGraph,
+)
 from motif_ai.core.state_protocol import parse_recall_request
 from motif_ai.core.streaming import StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
@@ -192,6 +198,8 @@ class Workflow:
     ) -> None:
         self.name = name
         self.memory_config: Optional[MemoryConfig] = memory
+        self._shared_graph = WorkflowGraph(name, "workflow")
+        self._agent_graphs: Dict[str, WorkflowGraph] = {}
         self._memory_store: Optional[MemoryStore] = None
         self._owns_memory_store = False
         self._memory_store_lock = threading.Lock()
@@ -262,8 +270,12 @@ class Workflow:
             raise AgentRegistrationError(agent.name, self.name)
         state = AgentState(agent)
         if self.memory_config is not None:
+            if self.memory_config.graph == "workflow":
+                graph = self._shared_graph
+            else:
+                graph = self._agent_graphs[agent.name] = WorkflowGraph(self.name, "agent")
             state.memory = AgentMemory(self.name, agent.name, self._get_memory_store,
-                                       self.memory_config)
+                                       self.memory_config, graph)
         self.agent_states[agent.name] = state
 
     # ------------------------------------------------------------------
@@ -315,6 +327,38 @@ class Workflow:
             raise WorkflowError(
                 f"Workflow '{self.name}' was created with memory=None; nothing to remember into.")
         return state.memory.remember(key, value, pin)
+
+    def memory_graph(self, agent_name: Optional[str] = None) -> WorkflowGraph:
+        """The state graph an agent is in (``MemoryConfig.graph``).
+
+        With ``graph="workflow"`` (the default) this is the one graph all agents share, whatever
+        the name; with ``"agent"`` each agent has its own, and a name is required.
+        """
+        if self.memory_config is None:
+            raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+        if self.memory_config.graph == "workflow":
+            return self._shared_graph
+        if agent_name is None or agent_name not in self._agent_graphs:
+            raise WorkflowError("Name an agent: this workflow keeps one state graph per agent.")
+        return self._agent_graphs[agent_name]
+
+    def run_maintenance(self, agent_name: Optional[str] = None) -> Dict[str, Any]:
+        """Run memory maintenance now, for one agent or all, and return what each pass did.
+
+        Maintenance (decay of beliefs, merging nodes that left the hot set) normally runs on its own,
+        on one background thread for all agents of all workflows.  This runs it on the calling
+        thread, for example before a snapshot or in a test.  It does nothing for agents whose
+        state is held by AgentOS.
+        """
+        names = [agent_name] if agent_name else list(self.agent_states)
+        report: Dict[str, Any] = {}
+        for name in names:
+            state = self._get_agent_state(name)
+            if state.memory is not None:
+                report[name] = state.memory.maintain()
+        if self._memory_store is not None:
+            self._memory_store.flush()
+        return report
 
     def get_memory_state(self, agent_name: str) -> Dict[str, Any]:
         """The latest state variables and beliefs of an agent, from the memory store."""
@@ -806,6 +850,7 @@ class Workflow:
         for agent_state in self.agent_states.values():
             await agent_state.agent.close()
             if agent_state.memory is not None:
+                await asyncio.to_thread(agent_state.memory.stop_maintenance)
                 await asyncio.to_thread(agent_state.memory.wait_pending)
         if self._owns_memory_store and self._memory_store is not None:
             _close_quietly(self._memory_store)

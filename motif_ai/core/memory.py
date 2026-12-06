@@ -207,6 +207,9 @@ class SearchHit:
     score: float
     sources: Tuple[str, ...]
     similarity: Optional[float] = None  # best vector similarity of its messages, if any
+    # The messages that matched, best channel first (at most 5).  A node that has absorbed
+    # others through a merge covers many turns; these are the ones the search is about.
+    messages: List["MessageRecord"] = field(default_factory=list)
 
 
 _EMBEDDED_ROLES = ("user", "assistant")
@@ -391,6 +394,17 @@ CREATE TABLE IF NOT EXISTS edges (
     PRIMARY KEY (workflow_id, src_node_id, dst_node_id, kind)
 );
 
+-- Derived, not authored: updated in place by the maintenance daemon.
+CREATE TABLE IF NOT EXISTS node_relevance (
+    workflow_id    TEXT NOT NULL,
+    agent_id       TEXT NOT NULL,
+    node_id        TEXT NOT NULL,
+    relevance      REAL NOT NULL,
+    accessed_turn  INTEGER,
+    access_count   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (workflow_id, node_id)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
     USING fts5(content, content='messages', content_rowid='seq',
                tokenize='porter unicode61');
@@ -521,6 +535,24 @@ class SQLiteBackend:
                         for dst_agent, dst, kind in edges
                     ],
                 )
+
+    def set_relevance(self, rows: Sequence[tuple]) -> None:
+        """Store derived relevance: ``(workflow_id, agent_id, node_id, relevance,
+        accessed_turn, access_count)``.  Replaces earlier values, in one transaction."""
+        with self._write_lock, self._writer:
+            self._writer.executemany(
+                "INSERT INTO node_relevance VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT (workflow_id, node_id) DO UPDATE SET "
+                "relevance = excluded.relevance, accessed_turn = excluded.accessed_turn, "
+                "access_count = excluded.access_count",
+                list(rows))
+
+    def get_relevance(self, workflow_id: str, agent_id: str) -> Dict[str, tuple]:
+        """``node_id -> (relevance, accessed_turn, access_count)`` as last stored."""
+        rows = self._read(
+            "SELECT node_id, relevance, accessed_turn, access_count FROM node_relevance "
+            "WHERE workflow_id = ? AND agent_id = ?", (workflow_id, agent_id))
+        return {r[0]: (r[1], r[2], r[3]) for r in rows}
 
     @staticmethod
     def _new_entry_rows(node: StateNode) -> List[tuple]:
@@ -1170,6 +1202,7 @@ class MemoryStore:
                 self._versions[key] = node.version
                 for entry in node._entries():
                     entry.setdefault("updated_seq", node.seq)
+                    entry.setdefault("updated_turn", node.turn_end)  # for decay, counted in turns
 
             # Snapshot, so later changes by the caller do not leak into the write.
             node_copies = [node.copy() for node in nodes]
@@ -1374,6 +1407,7 @@ class MemoryStore:
             return None if node is None else node.node_id
 
         best_similarity: Dict[str, float] = {}
+        matched: Dict[str, List[MessageRecord]] = {}
 
         def ids_for_messages(messages: Sequence[MessageRecord]) -> List[str]:
             found = []
@@ -1383,6 +1417,9 @@ class MemoryStore:
                 if node_id is None:
                     continue
                 found.append(node_id)
+                bucket = matched.setdefault(node_id, [])
+                if len(bucket) < 5 and all(m.seq != other.seq for other in bucket):
+                    bucket.append(m)
                 if m.similarity is not None:
                     best_similarity[node_id] = max(best_similarity.get(node_id, -1.0),
                                                    m.similarity)
@@ -1414,6 +1451,7 @@ class MemoryStore:
                 score=score,
                 sources=tuple(name for name, ids in channels.items() if node_id in ids),
                 similarity=best_similarity.get(node_id),
+                messages=list(matched.get(node_id, [])),
             )
             for node_id, score in _rank_fusion([keyword, vector])
         ]

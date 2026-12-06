@@ -40,8 +40,8 @@ _INSTRUCTION = f"""\
 End every reply with one state block, after everything else:
 {OPEN_TAG}{{"topic": "", "intent": "", "summary": "", "beliefs": {{"level1": {{"key": {{"value": "", "confidence": 0.8}}}}, "level2": {{"agent": {{"key": {{"value": ""}}}}}}}}, "state_variables": {{"key": {{"value": "", "pinned": false}}}}}}{CLOSE_TAG}
 JSON only, no code fence. The user never sees the block; do not mention it.
-topic: a few words. intent: what the user is trying to achieve. summary: what matters for the next turn, in one or two sentences.
-Report only what changed this turn and leave out empty parts. Set "pinned": true for anything the user asks you to remember. A null value removes an entry."""
+topic: a few words. intent: what the user is trying to achieve. summary: a rolling summary: your previous summary updated with what is new this turn, keeping every fact the user gave, in a few sentences.
+Otherwise report only what changed this turn and leave out empty parts. Set "pinned": true for anything the user asks you to remember. A null value removes an entry."""
 # The recall failsafe: a model that notices its notes lack something it needs asks for it,
 # instead of telling the user it does not know.
 _RECALL = ("If you need something from earlier that your notes do not contain, begin your reply with "
@@ -386,7 +386,9 @@ def node_from_reply(
         node.topic = delta.topic
     if delta.intent is not None:
         node.intent = delta.intent
-    node.summary = delta.summary if delta.summary else parsed.text[: config.excerpt_chars].strip()
+    # The summary is a rolling one: if the model left it out, the previous one still stands.
+    node.summary = delta.summary or (parent.summary if parent is not None and parent.summary else
+                                     parsed.text[: config.excerpt_chars].strip())
 
     for key, (value, pinned) in delta.state_variables.items():
         was_pinned = bool(known.get(key, {}).get("pinned", False))

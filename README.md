@@ -329,6 +329,8 @@ MyWorkflow(memory=None)                                          # off: full his
 
 Replies come back as soon as the model has finished writing them; the state block that follows is stored a moment later. To show text as it is written, use `wf.stream("Analyst", "...")` (or `async for ... in wf.stream_async(...)`), which yields the reply without the state block. If the model finds its notes lack something you told it earlier, it asks the SDK to look it up and the call is repeated once; you never see this. Streaming needs a model that streams (an `LLM` with an endpoint).
 
+Memory tidies itself, like context compaction but in the background and without calling a model. Each agent keeps `hot_node_cap` hot nodes (3 by default, the newest included); when a node leaves the hot set it is merged into the oldest hot node, by a single background thread shared by all agents of all workflows. Nothing is deleted - the raw messages are never touched and every merged node stays stored - and it never runs inside a `send()`. The agents of a workflow share one state graph by default (`MemoryConfig(graph="agent")` gives each its own). Tune it with `MemoryConfig(maintenance=MaintenanceConfig(...))`, or call `wf.run_maintenance()`. It is not used when AgentOS holds the state.
+
 Memory kept by the SDK is ephemeral: it lasts while the application runs. Memory never makes a turn fail, except a store that cannot start at all (for example, a missing embedding model), which is reported on the first send.
 
 ### Running in AgentOS

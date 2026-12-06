@@ -1,6 +1,7 @@
 """Tests for agent memory inside a Workflow (phase 3)."""
 
 import asyncio
+import dataclasses
 import json
 import logging
 import threading
@@ -10,6 +11,7 @@ import pytest
 
 from motif_ai import (
     AgentNode,
+    MaintenanceConfig,
     CustomLLM,
     MemoryConfig,
     MemoryStore,
@@ -54,6 +56,11 @@ class Script:
 
 def make(script=None, agents=("A",), **kwargs):
     script = script or Script()
+    # These tests are about the turn itself; maintenance (on by default) has its own tests and
+    # would make the stored nodes depend on timing.
+    config = kwargs.setdefault("memory", MemoryConfig())
+    if isinstance(config, MemoryConfig) and config.maintenance == MaintenanceConfig():
+        kwargs["memory"] = dataclasses.replace(config, maintenance=MaintenanceConfig(enabled=False))
 
     class W(Workflow):
         def __init__(self):
@@ -157,7 +164,7 @@ def test_hot_nodes_are_capped():
     for i in range(10):
         wf.send("A", f"q{i}")
     system = script.system()
-    assert [f"summary {n}" in system for n in (6, 7, 8, 9)] == [False, True, True, True]
+    assert [f"summary {n}" in system for n in (6, 7, 8, 9)] == [False, False, True, True]   # the cap counts the newest
 
 
 def test_token_budget_limits_the_memory_section():
