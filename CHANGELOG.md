@@ -7,6 +7,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — dev branch
 
+### Agent memory and packaging
+
+#### Added
+- Agent memory storage layer (`motif_ai.core.memory`): `StateNode` graph with an `intent` field, raw messages, append-only versions, background writes, replay and `current_state()`
+- Hybrid search: FTS5 (porter stemming) plus `sqlite-vec` over embedded messages, with `require_vectors` and a time limit on vector search
+- `Embedder` interface (`motif_ai.core.embedding`) and the default `bge-small-en-v1.5` embedder
+- Companion package `motif-ai-model-bge-small` (`packages/`), required by `motif-ai`
+- `mcp` limited to `<2` (2.x is not yet supported)
+- `apsw` as the SQLite library, so memory does not depend on how Python's `sqlite3` was built
+- Agent memory in `Workflow` (on by default; `Workflow(..., memory=None)` turns it off): each agent sends the model a small context (memory notes within a token budget, the last turns, the input) instead of the full history; the state block is read and removed from replies; turns are stored with their raw messages; relevant older notes are retrieved before the call. `MemoryConfig`, `Workflow.remember()`, `Workflow.get_memory_state()`, `Workflow.memory_store`; `get_history()` now reads the stored record; `clear_history()` starts a new conversation. Memory managed by the SDK is ephemeral
+- Streaming and early return (phase 4): `LLM.stream_chat`, `LLMPool.stream_chat` (no restart after text has been sent), `AgentNode.stream_execute`, `Workflow.stream()` / `stream_async()`; with a streaming model `send()` returns when the state block starts and the block is stored when it has arrived (`MemoryConfig.early_return`, `block_wait_timeout`); `AgentStateStored` event; the recall failsafe (`StateProtocolConfig.recall`): a model that lacks notes asks with `<motif_recall>`, the SDK searches and repeats the call once. Measured with real models: `send()` returns about 17% faster than full history with a pause between turns; see the design document for the limits
+- State-block reminder: a short note after the user's input, part of the call only (`StateProtocolConfig.reminder`, `reminder_as`); measured with OpenAI models it raised usable blocks from 2-8 of 11 turns to 9-11 of 11. `benchmarks/state_protocol_compliance.py` measures compliance and recall with a real model
+- `RetryPolicy` for AgentOS calls (default: no retries); `MemoryStore.search(min_similarity=...)` and `SearchHit.similarity`; `MessageRecord.similarity` on vector results (also in the AgentOS service definition); `AgentNode.execute(system_prompt=...)` for a per-call prompt
+- State protocol (`motif_ai.core.state_protocol`): the instruction that asks a model to end each reply with a `<motif_state>` block, `parse_reply()` (strips the block, never raises), `node_from_reply()` (provisional node when the block is missing or broken) and `StateProtocolConfig` for the size limits and belief decay defaults; `StateNode.provisional`. Not yet used by `Workflow`
+- AgentOS integration (`motif_ai.agentos`): when `MOTIF_AGENTOS_STATE_DB_BACKEND` / `MOTIF_AGENTOS_EMBEDDER_BACKEND` are set, memory uses AgentOS gRPC services (`GrpcMemoryBackend`, `GrpcEmbedder`) instead of local SQLite and the bundled model. TLS by default, API key call credentials, service definitions in `motif_ai/agentos/v1/*.proto`, `scripts/generate_agentos_proto.sh`. New dependencies: `grpcio>=1.74`, `protobuf>=6.31.1`
+- `MemoryStoreError`; design spec in `docs/design/agent-memory.md`; `benchmarks/retrieval_eval.py`
+
+#### Changed (breaking)
+- `ChoreoError` renamed to `MotifError`; `CHOREO_*` environment variables renamed to `MOTIF_*`
+- OpenTelemetry, `sqlite-vec` and `fastembed` are installed by default; the `otel` and `tools` extras are gone
+
+#### Removed (breaking)
+- LangGraph, CrewAI and AutoGen conversion, to be distributed separately: the `motif_ai` CLI, `motif_ai.core.ast_parser`, templates, `ConversionError`, `examples/foo2.py`, the conversion tests, the `jinja2` dependency and the framework extras
+
+### Earlier unreleased entries (written before the removal above)
+
 ### Added
 - `CustomerOpsWorkflow` example: four-way routing, risk-lead escalation, QA review, and MCP-ready remote LLM support (`examples/customer_ops_url.py`)
 - Conversion guide section in README explaining subclass vs flat pattern with side-by-side code examples

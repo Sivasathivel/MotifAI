@@ -21,9 +21,9 @@ Run with no configuration::
 
 To run against a real LLM endpoint set environment variables and re-run::
 
-    export CHOREO_LLM_URL=https://api.openai.com/v1/responses
-    export CHOREO_API_TOKEN=sk-...
-    export CHOREO_LLM_MODEL=gpt-4o-mini
+    export MOTIF_LLM_URL=https://api.openai.com/v1/responses
+    export MOTIF_API_TOKEN=sk-...
+    export MOTIF_LLM_MODEL=gpt-4o-mini
     python examples/customer_ops_observability.py
 """
 
@@ -118,7 +118,7 @@ def _load_ndjson(path: Path) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    demo_mode = not os.getenv("CHOREO_LLM_URL", "").strip()
+    demo_mode = not os.getenv("MOTIF_LLM_URL", "").strip()
     log_path = Path(project_root) / "output" / "customer_ops_trace.ndjson"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -132,7 +132,7 @@ def main() -> None:
 
     _section("Setup")
     if demo_mode:
-        print("CHOREO_LLM_URL not set — running in demo mode (no network calls).")
+        print("MOTIF_LLM_URL not set — running in demo mode (no network calls).")
         wf = CustomerOpsWorkflow(demo_mode=True, observability=hook)
     else:
         print("Remote LLM mode — reading credentials from environment.")

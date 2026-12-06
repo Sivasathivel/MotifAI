@@ -36,23 +36,36 @@ first argument registers automatically.  The workflow exposes:
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import queue
+import threading
 import time
 import tracemalloc
-from typing import Any, Dict, List, Optional
+import weakref
+from typing import Any, AsyncIterator, Dict, Generator, List, Optional
 
+from motif_ai.core.agent_memory import DEFAULT_MEMORY, AgentMemory, MemoryConfig, PreparedTurn
+from motif_ai.core.state_protocol import parse_recall_request
+from motif_ai.core.streaming import StreamedReply
+from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import Belief, BeliefState
 from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
 from motif_ai.core.llm import Message
-from motif_ai.core.exceptions import AgentNotFoundError, AgentRegistrationError
+from motif_ai.core.exceptions import AgentNotFoundError, AgentRegistrationError, WorkflowError
 from motif_ai.core.observability import (
     ObservabilityHook,
     AgentCallStart,
     AgentCallEnd,
     AgentCallError,
+    AgentStateStored,
     new_trace_id,
     new_span_id,
     _safe_emit,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -71,8 +84,13 @@ class AgentState:
     agent:
         The :class:`~motif_ai.core.nodes.AgentNode` this state belongs to.
     history:
-        Ordered list of :class:`~motif_ai.core.llm.Message` objects
-        representing the full conversation for this agent.
+        Ordered list of :class:`~motif_ai.core.llm.Message` objects for this
+        agent.  With memory off it is the full conversation.  With memory on
+        (the default) it holds only the recent turns sent to the model; the
+        full record is in the memory store (see :meth:`Workflow.get_history`).
+    memory:
+        The agent's :class:`~motif_ai.core.agent_memory.AgentMemory`, or
+        ``None`` when the workflow runs with ``memory=None``.
     call_count:
         Number of times this agent has been invoked.
     total_latency:
@@ -86,6 +104,7 @@ class AgentState:
 
     def __init__(self, agent: AgentNode) -> None:
         self.agent = agent
+        self.memory: Optional[AgentMemory] = None
         self.history: List[Message] = []
         self.call_count: int = 0
         self.total_latency: float = 0.0
@@ -120,6 +139,16 @@ class Workflow:
     enable_profiling:
         When ``True``, wall-clock latency and memory delta are recorded for
         every agent call and exposed via :meth:`get_profile`.
+    observability:
+        Optional hook that receives call events.
+    memory:
+        A :class:`~motif_ai.core.agent_memory.MemoryConfig`.  On by default.
+        Each agent then sends the model a small context (its memory notes, the
+        last few turns and your input) instead of the whole conversation, and
+        every reply ends with a state block that the workflow reads and removes.
+        Pass ``memory=None`` to turn this off: the full history is sent, nothing
+        is added to the prompt and nothing is parsed.  Memory kept by the SDK is
+        ephemeral: it lasts while the application runs.
 
     Built-in state (available to all subclasses)
     --------------------------------------------
@@ -159,8 +188,13 @@ class Workflow:
         name: str,
         enable_profiling: bool = False,
         observability: Optional[ObservabilityHook] = None,
+        memory: Optional[MemoryConfig] = DEFAULT_MEMORY,
     ) -> None:
         self.name = name
+        self.memory_config: Optional[MemoryConfig] = memory
+        self._memory_store: Optional[MemoryStore] = None
+        self._owns_memory_store = False
+        self._memory_store_lock = threading.Lock()
         self.nodes: Dict[str, BaseNode] = {}
         self.root: Optional[BaseNode] = None
         self.state: Dict[str, Any] = {}
@@ -226,7 +260,68 @@ class Workflow:
         """
         if agent.name in self.agent_states:
             raise AgentRegistrationError(agent.name, self.name)
-        self.agent_states[agent.name] = AgentState(agent)
+        state = AgentState(agent)
+        if self.memory_config is not None:
+            state.memory = AgentMemory(self.name, agent.name, self._get_memory_store,
+                                       self.memory_config)
+        self.agent_states[agent.name] = state
+
+    # ------------------------------------------------------------------
+    # Memory store
+    # ------------------------------------------------------------------
+
+    def _get_memory_store(self) -> MemoryStore:
+        """The workflow's store, created on first use.
+
+        Created late so that building a workflow stays fast and a store that cannot
+        start (for example a missing embedding model) is reported where memory is first
+        needed.  Shared by all agents of the workflow.
+        """
+        with self._memory_store_lock:
+            if self._memory_store is None:
+                config = self.memory_config
+                if config.store is not None:
+                    self._memory_store = config.store
+                else:
+                    store = MemoryStore(
+                        ":memory:",
+                        require_vectors=config.require_vectors,
+                        vector_timeout=config.vector_timeout,
+                        retry=config.retry,
+                    )
+                    self._memory_store = store
+                    self._owns_memory_store = True
+                    # Released when the workflow is garbage-collected; the store also
+                    # registers itself to be flushed at exit.
+                    weakref.finalize(self, _close_quietly, store)
+            return self._memory_store
+
+    @property
+    def memory_store(self) -> MemoryStore:
+        """The :class:`~motif_ai.core.memory.MemoryStore` behind this workflow's memory
+        (created now if it does not exist yet).  Raises if memory is off."""
+        if self.memory_config is None:
+            raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+        return self._get_memory_store()
+
+    def remember(self, agent_name: str, key: str, value: Any, pin: bool = True) -> StateNode:
+        """Store a value in an agent's memory, pinned by default so it never fades.
+
+        The value is added as a new node (nodes are append-only) and is shown to the
+        agent in every following turn while pinned.
+        """
+        state = self._get_agent_state(agent_name)
+        if state.memory is None:
+            raise WorkflowError(
+                f"Workflow '{self.name}' was created with memory=None; nothing to remember into.")
+        return state.memory.remember(key, value, pin)
+
+    def get_memory_state(self, agent_name: str) -> Dict[str, Any]:
+        """The latest state variables and beliefs of an agent, from the memory store."""
+        state = self._get_agent_state(agent_name)
+        if state.memory is None:
+            raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+        return self._get_memory_store().current_state(self.name, agent_name)
 
     # ------------------------------------------------------------------
     # Messaging
@@ -262,13 +357,27 @@ class Workflow:
                 prompt_preview=user_input[:200],
             ))
 
-        state.history.append(Message(role="user", content=user_input))
-        context = state.history.copy()
+        prepared = None
+        if state.memory is not None:
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+            context = prepared.context
+        else:
+            state.history.append(Message(role="user", content=user_input))
+            context = state.history.copy()
 
         snap_before = tracemalloc.take_snapshot() if self.enable_profiling else None
         start = time.time()
+        early = False
         try:
-            response = state.agent.execute(context=context)
+            if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
+                response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start)
+                early = True
+            elif prepared is not None:
+                response = state.agent.execute(
+                    context=context, system_prompt=prepared.system_prompt)
+                response, prepared = self._recall_sync(state, prepared, response)
+            else:
+                response = state.agent.execute(context=context)
         except Exception as exc:
             latency = time.time() - start
             if self._observability:
@@ -291,7 +400,12 @@ class Workflow:
             snap_after = tracemalloc.take_snapshot()
             memory_used = sum(s.size_diff for s in snap_after.compare_to(snap_before, "lineno"))
 
+        if prepared is not None and not early:
+            # Reads the state block, stores the turn, and strips the block from the reply.
+            state.memory.finish(prepared, response, span_id)
         self._record(agent_name, state, response, latency, memory_used)
+        if prepared is not None:
+            state.history[:] = state.memory.window()
 
         # Attach call_id so callers can correlate the response to its span.
         response.call_id = span_id
@@ -335,13 +449,30 @@ class Workflow:
                 prompt_preview=user_input[:200],
             ))
 
-        state.history.append(Message(role="user", content=user_input))
-        context = state.history.copy()
+        prepared = None
+        transcript: List[Message] = []
+        if state.memory is not None:
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+            context = prepared.context
+        else:
+            state.history.append(Message(role="user", content=user_input))
+            context = state.history.copy()
 
         snap_before = tracemalloc.take_snapshot() if self.enable_profiling else None
         start = time.time()
+        early = False
         try:
-            response = await state.agent.execute_async(context=context)
+            if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
+                response = await self._stream_turn_async(
+                    state, agent_name, prepared, span_id, _parent_span_id, start)
+                early = True
+            elif prepared is not None:
+                response = await state.agent.execute_async(
+                    context=context, system_prompt=prepared.system_prompt,
+                    transcript=transcript)
+                response, prepared = await self._recall_async(state, prepared, response, transcript)
+            else:
+                response = await state.agent.execute_async(context=context)
         except Exception as exc:
             latency = time.time() - start
             if self._observability:
@@ -364,7 +495,11 @@ class Workflow:
             snap_after = tracemalloc.take_snapshot()
             memory_used = sum(s.size_diff for s in snap_after.compare_to(snap_before, "lineno"))
 
+        if prepared is not None and not early:
+            state.memory.finish(prepared, response, span_id, transcript)
         self._record(agent_name, state, response, latency, memory_used)
+        if prepared is not None:
+            state.history[:] = state.memory.window()
 
         response.call_id = span_id
 
@@ -380,6 +515,248 @@ class Workflow:
                 response_preview=(response.content or "")[:200],
             ))
 
+        return response
+
+    # ------------------------------------------------------------------
+    # Streaming, early return and the recall failsafe
+    # ------------------------------------------------------------------
+
+    def _open_reader(self, state: AgentState, prepared: PreparedTurn, detect_recall: bool,
+                     on_text=None) -> StreamedReply:
+        return StreamedReply(
+            state.agent.stream_execute(prepared.context, system_prompt=prepared.system_prompt),
+            detect_recall=detect_recall, on_text=on_text)
+
+    def _hand_over(self, state, agent_name, prepared, visible_text, reader, span_id,
+                   parent_span_id, start) -> Message:
+        """The visible reply is complete: store what is known, let the reader finish the
+        state block in the background, and return the reply."""
+        pending = state.memory.begin_early(prepared, visible_text, span_id)
+
+        def block_arrived(finished: StreamedReply) -> None:
+            state.memory.complete_early(pending, finished.raw, finished.error)
+            if self._observability:
+                _safe_emit(self._observability, AgentStateStored(
+                    trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                    workflow_name=self.name, agent_name=agent_name,
+                    latency_s=time.time() - start, usable=pending.usable,
+                    recalled=bool(prepared.recalls)))
+
+        reader.when_finished(block_arrived)
+        if not state.memory.config.early_return:
+            pending.done.wait()
+        return Message(role="assistant", content=visible_text.strip())
+
+    def _stream_turn(self, state, agent_name, prepared, span_id, parent_span_id, start) -> Message:
+        """One turn, read as a stream: return when the state block starts."""
+        reader = self._open_reader(state, prepared, state.memory.config.protocol.recall)
+        visible = reader.visible.result()
+        if visible.recall_query is not None:  # the failsafe: look it up and ask once more
+            prepared = state.memory.recall_turn(prepared, visible.recall_query)
+            reader = self._open_reader(state, prepared, False)
+            visible = reader.visible.result()
+        return self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
+                               parent_span_id, start)
+
+    async def _stream_turn_async(self, state, agent_name, prepared, span_id, parent_span_id,
+                                 start) -> Message:
+        reader = self._open_reader(state, prepared, state.memory.config.protocol.recall)
+        visible = await asyncio.wrap_future(reader.visible)
+        if visible.recall_query is not None:
+            prepared = state.memory.recall_turn(prepared, visible.recall_query)
+            reader = self._open_reader(state, prepared, False)
+            visible = await asyncio.wrap_future(reader.visible)
+        return self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
+                               parent_span_id, start)
+
+    def _recall_sync(self, state, prepared, response):
+        """If a complete reply is a request for notes, look them up and ask once more."""
+        if state.memory is None or parse_recall_request(
+                response.content, state.memory.config.protocol) is None:
+            return response, prepared
+        query = parse_recall_request(response.content, state.memory.config.protocol)
+        prepared = state.memory.recall_turn(prepared, query)
+        return state.agent.execute(
+            context=prepared.context, system_prompt=prepared.system_prompt), prepared
+
+    async def _recall_async(self, state, prepared, response, transcript):
+        query = parse_recall_request(response.content, state.memory.config.protocol)
+        if query is None:
+            return response, prepared
+        prepared = state.memory.recall_turn(prepared, query)
+        transcript.clear()
+        return await state.agent.execute_async(
+            context=prepared.context, system_prompt=prepared.system_prompt,
+            transcript=transcript), prepared
+
+    def stream(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str = "",
+    ) -> Generator[str, None, Message]:
+        """Like :meth:`send`, but yields the reply as it is written.
+
+        The state block is never shown.  The generator's return value (``StopIteration.value``,
+        or the result of ``yield from``) is the reply :class:`~motif_ai.core.llm.Message`.
+        A model that cannot stream yields the whole reply as one piece.  With memory on, the
+        state block is read after the visible reply is complete; see ``early_return``.
+        """
+        state = self._get_agent_state(agent_name)
+        if not state.agent.can_stream:
+            message = self.send(agent_name, user_input, _parent_span_id)
+            if message.content:
+                yield message.content
+            return message
+
+        span_id = new_span_id()
+        self._emit_start(agent_name, span_id, _parent_span_id, user_input)
+        start = time.time()
+        done = object()
+        reader = prepared = None
+        try:
+            if state.memory is None:
+                state.history.append(Message(role="user", content=user_input))
+                parts: List[str] = []
+                for piece in state.agent.stream_execute(state.history.copy()):
+                    parts.append(piece)
+                    yield piece
+                response = Message(role="assistant", content="".join(parts))
+            else:
+                prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+                pieces: "queue.Queue[Any]" = queue.Queue()
+                reader = self._open_reader(
+                    state, prepared, state.memory.config.protocol.recall, on_text=pieces.put)
+                reader.visible.add_done_callback(lambda _f: pieces.put(done))
+                while (piece := pieces.get()) is not done:
+                    yield piece
+                visible = reader.visible.result()
+                if visible.recall_query is not None:
+                    prepared = state.memory.recall_turn(prepared, visible.recall_query)
+                    pieces = queue.Queue()
+                    reader = self._open_reader(state, prepared, False, on_text=pieces.put)
+                    reader.visible.add_done_callback(lambda _f: pieces.put(done))
+                    while (piece := pieces.get()) is not done:
+                        yield piece
+                    visible = reader.visible.result()
+                response = self._hand_over(state, agent_name, prepared, visible.text, reader,
+                                           span_id, _parent_span_id, start)
+        except GeneratorExit:
+            # The caller stopped reading.  The turn is still stored, once the reply is in.
+            self._finish_in_background(state, agent_name, prepared, reader, span_id,
+                                       _parent_span_id, start)
+            raise
+        except Exception as exc:
+            self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
+            raise
+        return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
+
+    async def stream_async(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str = "",
+    ) -> AsyncIterator[str]:
+        """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
+        state = self._get_agent_state(agent_name)
+        if not state.agent.can_stream:
+            message = await self.send_async(agent_name, user_input, _parent_span_id)
+            if message.content:
+                yield message.content
+            return
+
+        span_id = new_span_id()
+        self._emit_start(agent_name, span_id, _parent_span_id, user_input)
+        start = time.time()
+        loop = asyncio.get_running_loop()
+        done = object()
+        reader = prepared = None
+
+        def open_reader(prepared, detect_recall):
+            pieces: "asyncio.Queue[Any]" = asyncio.Queue()
+            reader = self._open_reader(
+                state, prepared, detect_recall,
+                on_text=lambda text: loop.call_soon_threadsafe(pieces.put_nowait, text))
+            reader.visible.add_done_callback(
+                lambda _f: loop.call_soon_threadsafe(pieces.put_nowait, done))
+            return reader, pieces
+
+        try:
+            if state.memory is None:
+                state.history.append(Message(role="user", content=user_input))
+                parts: List[str] = []
+                stream = state.agent.stream_execute(state.history.copy())
+                while True:
+                    piece = await asyncio.to_thread(next, stream, done)
+                    if piece is done:
+                        break
+                    parts.append(piece)
+                    yield piece
+                response = Message(role="assistant", content="".join(parts))
+            else:
+                prepared = await asyncio.to_thread(
+                    state.memory.prepare, user_input, state.agent.system_prompt)
+                reader, pieces = open_reader(prepared, state.memory.config.protocol.recall)
+                while (piece := await pieces.get()) is not done:
+                    yield piece
+                visible = reader.visible.result()
+                if visible.recall_query is not None:
+                    prepared = state.memory.recall_turn(prepared, visible.recall_query)
+                    reader, pieces = open_reader(prepared, False)
+                    while (piece := await pieces.get()) is not done:
+                        yield piece
+                    visible = reader.visible.result()
+                response = self._hand_over(state, agent_name, prepared, visible.text, reader,
+                                           span_id, _parent_span_id, start)
+        except (GeneratorExit, asyncio.CancelledError):
+            self._finish_in_background(state, agent_name, prepared, reader, span_id,
+                                       _parent_span_id, start)
+            raise
+        except Exception as exc:
+            self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
+            raise
+        self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
+
+    def _finish_in_background(self, state, agent_name, prepared, reader, span_id,
+                              parent_span_id, start) -> None:
+        """A stream was abandoned: store the turn anyway when its reply has been read."""
+        if reader is None or prepared is None:
+            return
+
+        def store(visible_future) -> None:
+            try:
+                visible = visible_future.result()
+            except Exception:
+                return  # the call itself failed: nothing to store
+            self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
+                            parent_span_id, start)
+
+        reader.visible.add_done_callback(store)
+
+    def _emit_start(self, agent_name, span_id, parent_span_id, user_input) -> None:
+        if self._observability:
+            _safe_emit(self._observability, AgentCallStart(
+                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                workflow_name=self.name, agent_name=agent_name, prompt_preview=user_input[:200]))
+
+    def _emit_error(self, agent_name, span_id, parent_span_id, start, exc) -> None:
+        if self._observability:
+            _safe_emit(self._observability, AgentCallError(
+                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                workflow_name=self.name, agent_name=agent_name, latency_s=time.time() - start,
+                error_type=type(exc).__name__, error_message=str(exc)))
+
+    def _end_stream(self, state, agent_name, response, span_id, parent_span_id, start) -> Message:
+        latency = time.time() - start
+        self._record(agent_name, state, response, latency, 0.0)
+        if state.memory is not None:
+            state.history[:] = state.memory.window()
+        response.call_id = span_id
+        if self._observability:
+            _safe_emit(self._observability, AgentCallEnd(
+                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                workflow_name=self.name, agent_name=agent_name, latency_s=latency,
+                memory_bytes=0.0, response_preview=(response.content or "")[:200]))
         return response
 
     # ------------------------------------------------------------------
@@ -424,9 +801,14 @@ class Workflow:
     # ------------------------------------------------------------------
 
     async def close(self) -> None:
-        """Close all tool-client connections held by registered agents."""
+        """Close all tool-client connections held by registered agents, and the
+        memory store if this workflow created it."""
         for agent_state in self.agent_states.values():
             await agent_state.agent.close()
+            if agent_state.memory is not None:
+                await asyncio.to_thread(agent_state.memory.wait_pending)
+        if self._owns_memory_store and self._memory_store is not None:
+            _close_quietly(self._memory_store)
         if self.enable_profiling and tracemalloc.is_tracing():
             tracemalloc.stop()
 
@@ -448,12 +830,29 @@ class Workflow:
     # ------------------------------------------------------------------
 
     def get_history(self, agent_name: str) -> List[Message]:
-        """Return a copy of the conversation history for the named agent."""
-        return list(self._get_agent_state(agent_name).history)
+        """Return the conversation history of the named agent.
+
+        With memory on, this is the stored record of the current conversation
+        (user and assistant messages, without state blocks), not just the turns
+        sent to the model.  After a failed call nothing is recorded for that turn.
+        """
+        state = self._get_agent_state(agent_name)
+        if state.memory is not None:
+            return state.memory.history()
+        return list(state.history)
 
     def clear_history(self, agent_name: str) -> None:
-        """Clear the conversation history for the named agent."""
-        self._get_agent_state(agent_name).clear_history()
+        """Start the named agent's conversation over.
+
+        With memory on this begins a new conversation: the agent's notes, pinned
+        values and recent turns are dropped from its context.  Nothing is deleted
+        from the store (nodes are append-only), and older nodes can still be found
+        by search.
+        """
+        state = self._get_agent_state(agent_name)
+        state.clear_history()
+        if state.memory is not None:
+            state.memory.new_conversation()
 
     def dump(self) -> Dict[str, Any]:
         """Return a complete state snapshot for debugging, logging, or checkpointing.
@@ -483,9 +882,12 @@ class Workflow:
                 "call_count": s.call_count,
                 "total_latency_s": round(s.total_latency, 6),
                 "total_memory_bytes": s.total_memory,
-                "history_length": len(s.history),
+                "history_length": (
+                    s.memory.messages_recorded if s.memory is not None else len(s.history)),
                 "beliefs": s.belief.snapshot(),
             }
+            if s.memory is not None:
+                agents_snapshot[name]["memory"] = s.memory.summary()
         return {
             "workflow_name": self.name,
             "trace_id": self.trace_id,
@@ -542,3 +944,11 @@ class Workflow:
             agg["calls"] += 1
             agg["total_latency"] += latency
             agg["total_memory"] += memory_used
+
+
+def _close_quietly(store: MemoryStore) -> None:
+    """Close a store; a failure is logged, not raised (this runs from cleanup code)."""
+    try:
+        store.close()
+    except Exception as exc:
+        logger.warning("Closing the memory store failed: %s", exc)

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "motif-ai-model-bge-small"
+version = "0.1.0"
+description = "BAAI/bge-small-en-v1.5 (quantized ONNX) packaged for MotifAI agent memory."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+
+[tool.setuptools]
+packages = ["motif_ai_model_bge_small"]
+
+[tool.setuptools.package-data]
+"motif_ai_model_bge_small" = ["files/*"]

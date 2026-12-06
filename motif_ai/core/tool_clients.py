@@ -111,7 +111,7 @@ class MCPSSEClient(BaseToolClient):
     Used for type='mcp' with subtype='sse'. The url field should be the
     full SSE endpoint URL, e.g. http://localhost:8000/sse.
     Auth headers from config['credentials'] are forwarded with every request.
-    Requires the mcp package (pip install mcp).
+    Requires the mcp package (pip install 'mcp>=1.0,<2').
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
@@ -128,7 +128,7 @@ class MCPSSEClient(BaseToolClient):
         except ImportError as exc:
             raise ImportError(
                 "The 'mcp' package is required for MCP SSE tool support. "
-                "Install it with: pip install mcp"
+                "Install it with: pip install 'mcp>=1.0,<2'"
             ) from exc
 
         auth_headers = self._auth_headers()
@@ -189,7 +189,7 @@ class MCPStdioClient(BaseToolClient):
     The ``url`` field is treated as a shell command that launches the server,
     e.g. ``'uvx mcp-server-fetch'`` or ``'python my_server.py'``.
 
-    Requires the ``mcp`` package (``pip install mcp``).
+    Requires the ``mcp`` package (``pip install 'mcp>=1.0,<2'``).
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
@@ -204,15 +204,15 @@ class MCPStdioClient(BaseToolClient):
             return {}
         cred_type = str(creds.get("type", "")).lower()
         if cred_type == "bearer":
-            return {"CHOREO_BEARER_TOKEN": creds.get("token", "")}
+            return {"MOTIF_BEARER_TOKEN": creds.get("token", "")}
         if cred_type == "basic":
             return {
-                "CHOREO_BASIC_CREDENTIALS": (
+                "MOTIF_BASIC_CREDENTIALS": (
                     f"{creds.get('username', '')}:{creds.get('password', '')}"
                 )
             }
         if cred_type == "api_key":
-            return {"CHOREO_API_KEY": creds.get("api_key", "")}
+            return {"MOTIF_API_KEY": creds.get("api_key", "")}
         return {}
 
     async def connect(self) -> None:
@@ -224,7 +224,7 @@ class MCPStdioClient(BaseToolClient):
         except ImportError as exc:
             raise ImportError(
                 "The 'mcp' package is required for MCP stdio tool support. "
-                "Install it with: pip install mcp"
+                "Install it with: pip install 'mcp>=1.0,<2'"
             ) from exc
 
         parts = self.url.split()

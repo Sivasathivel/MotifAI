@@ -13,7 +13,7 @@ Three concrete node types are provided:
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.tool_clients import BaseToolClient, create_tool_client
@@ -211,9 +211,14 @@ class AgentNode(BaseNode):
     def execute(
         self,
         context: Optional[Union[str, List[Message]]] = None,
+        *,
+        system_prompt: Optional[str] = None,
         **kwargs: Any,
     ) -> Message:
         """Run the agent synchronously and return the assistant reply.
+
+        ``system_prompt`` replaces :attr:`system_prompt` for this call only; the
+        agent's own prompt is never changed.
 
         Conversation history is normally managed by the owning
         :class:`~motif_ai.core.workflow.Workflow`; ``context`` is filled
@@ -235,20 +240,65 @@ class AgentNode(BaseNode):
                 "Pass llm=... when constructing AgentNode."
             )
         messages: List[Message] = []
-        if self.system_prompt:
-            messages.append(Message(role="system", content=self.system_prompt))
+        prompt = self.system_prompt if system_prompt is None else system_prompt
+        if prompt:
+            messages.append(Message(role="system", content=prompt))
         if isinstance(context, str):
             messages.append(Message(role="user", content=context))
         elif context:
             messages.extend(context)
         return self.llm.chat(messages, **kwargs)
 
+    @property
+    def can_stream(self) -> bool:
+        """Whether a reply can be read as it is written: the model streams and no tools
+        are configured (tool-use calls wait for the whole reply)."""
+        return (self.llm is not None and bool(getattr(self.llm, "supports_streaming", False))
+                and not self.toolset)
+
+    def stream_execute(
+        self,
+        context: Optional[Union[str, List[Message]]] = None,
+        *,
+        system_prompt: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Iterator[str]:
+        """Like :meth:`execute`, but yields the reply as it is written.
+
+        A model without streaming yields the whole reply as one chunk.
+        """
+        if self.llm is None:
+            raise ValueError(
+                f"Agent '{self.name}' has no LLM configured. "
+                "Pass llm=... when constructing AgentNode."
+            )
+        messages: List[Message] = []
+        prompt = self.system_prompt if system_prompt is None else system_prompt
+        if prompt:
+            messages.append(Message(role="system", content=prompt))
+        if isinstance(context, str):
+            messages.append(Message(role="user", content=context))
+        elif context:
+            messages.extend(context)
+        stream_chat = getattr(self.llm, "stream_chat", None)
+        if stream_chat is None:
+            yield self.llm.chat(messages, **kwargs).content or ""
+            return
+        yield from stream_chat(messages, **kwargs)
+
     async def execute_async(
         self,
         context: Optional[Union[str, List[Message]]] = None,
+        *,
+        system_prompt: Optional[str] = None,
+        transcript: Optional[List[Message]] = None,
         **kwargs: Any,
     ) -> Message:
         """Run the agent asynchronously with a full tool-use loop.
+
+        ``system_prompt`` replaces :attr:`system_prompt` for this call only.  When
+        ``transcript`` is a list, the messages exchanged during the tool-use loop
+        (assistant tool requests and tool results) are appended to it.
 
         When no toolset is configured the behaviour is identical to
         :meth:`execute` but runs inside the event loop.  When a toolset is
@@ -265,8 +315,9 @@ class AgentNode(BaseNode):
                 "Pass llm=... when constructing AgentNode."
             )
         messages: List[Message] = []
-        if self.system_prompt:
-            messages.append(Message(role="system", content=self.system_prompt))
+        prompt = self.system_prompt if system_prompt is None else system_prompt
+        if prompt:
+            messages.append(Message(role="system", content=prompt))
         if isinstance(context, str):
             messages.append(Message(role="user", content=context))
         elif context:
@@ -282,12 +333,16 @@ class AgentNode(BaseNode):
             if not isinstance(response, ToolCallMessage):
                 return response
 
-            messages.append(Message(role="assistant", content=response.content))
+            requested = Message(role="assistant", content=response.content)
+            messages.append(requested)
+            if transcript is not None:
+                transcript.append(requested)
             for req in response.tool_calls:
                 result = await self.invoke_tool(req.tool_name, req.arguments)
-                messages.append(
-                    Message(role="tool", content=result, tool_call_id=req.tool_call_id)
-                )
+                answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
+                messages.append(answered)
+                if transcript is not None:
+                    transcript.append(answered)
 
         return Message(role="assistant", content="[Tool-use loop budget exhausted]")
 

@@ -3,13 +3,14 @@
 ## What this project is
 MotifAI (`pip install motif-ai`, `import motif_ai`) is a lightweight Python framework
 for multi-agent LLM workflows — MARL episode loop, cost-aware LLM pool, OTEL
-observability, and compile-to-any-runtime.
+observability, and graph-based agent memory (see docs/design/agent-memory.md).
 
 ## Package structure
 - `motif_ai/` — core package (was `choreo_mini/` before v0.3.0 rename)
 - `motif_ai/core/` — Workflow, AgentNode, Episode, LLM, LLMPool, hooks, belief state
 - `examples/` — runnable demos; `cusma_negotiation.py` is the headline demo
-- `tests/` — 272 tests, all must pass before any commit
+- `packages/motif-ai-model-bge-small/` — embedding model package; run its `fetch_model.py` and install it before `pip install -e ".[dev]"`
+- `tests/` — all tests must pass before any commit
 
 ## Run commands
 ```bash

@@ -1,14 +1,8 @@
-# Install the package in editable mode with all dev dependencies:
+# Install the package in editable mode with the development tools.
+# The embedding model package is built locally until it is published:
 #
+#   python packages/motif-ai-model-bge-small/fetch_model.py
+#   pip install ./packages/motif-ai-model-bge-small
 #   pip install -e ".[dev]"
 #
-# This installs motif-ai + pytest + langgraph (needed for conversion tests).
-#
-# Optional backend extras (install only what you need):
-#
-#   pip install -e ".[langgraph]"   # LangGraph + langchain-mcp-adapters
-#   pip install -e ".[crewai]"      # CrewAI + crewai-tools
-#   pip install -e ".[autogen]"     # AutoGen + autogen-ext
-#
-# Runtime dependencies are declared in pyproject.toml [project.dependencies]
-# and are installed automatically with any of the above commands.
+# Runtime dependencies are declared in pyproject.toml [project.dependencies].

@@ -39,6 +39,14 @@ jobs:
             && echo "exists=true" >> $GITHUB_OUTPUT \
             || echo "exists=false" >> $GITHUB_OUTPUT
 
+      - name: Require the embedding model package on PyPI
+        if: steps.pypi_check.outputs.exists == 'false'
+        run: |
+          curl -sSf -o /dev/null https://pypi.org/pypi/motif-ai-model-bge-small/json || {
+            echo "::error::motif-ai depends on motif-ai-model-bge-small, which is not on PyPI. Publish it first."
+            exit 1
+          }
+
       - name: Build distributions
         if: steps.pypi_check.outputs.exists == 'false'
         run: python -m build

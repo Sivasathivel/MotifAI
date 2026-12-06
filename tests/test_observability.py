@@ -523,14 +523,8 @@ class TestStdoutHook:
 
 class TestOTLPHook:
     def test_raises_import_error_when_otel_missing(self):
-        """When opentelemetry is not installed, OTLPHook must fail with a clear message."""
-        # Hide opentelemetry from sys.modules
-        saved = {k: v for k, v in sys.modules.items() if "opentelemetry" in k}
-        for k in list(sys.modules):
-            if "opentelemetry" in k:
-                del sys.modules[k]
-        try:
-            with pytest.raises(ImportError, match="otel"):
+        """When opentelemetry cannot be imported, OTLPHook must fail with a clear message."""
+        # A None entry in sys.modules makes importing that module fail.
+        with patch.dict(sys.modules, {"opentelemetry": None}):
+            with pytest.raises(ImportError, match="OpenTelemetry"):
                 OTLPHook("my-service")
-        finally:
-            sys.modules.update(saved)

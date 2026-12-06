@@ -1,21 +1,16 @@
 """Realistic customer-operations workflow backed by a remote LLM URL.
 
-This example is intentionally richer than ``foo2.py``: it includes service
-pre-processing, four-way routing, optional risk-lead escalation, QA review,
+It includes service pre-processing, four-way routing, optional risk-lead escalation, QA review,
 and looped batch handling.
 
-**Pattern**: ``CustomerOpsWorkflow`` subclasses ``Workflow`` so it can be
-converted to LangGraph, CrewAI, or AutoGen via the CLI::
-
-    motif_ai -f examples/customer_ops_url.py -b langgraph \\
-                -o output/customer_ops_langgraph.py
+**Pattern**: ``CustomerOpsWorkflow`` subclasses ``Workflow``.
 
 To run directly against a real OpenAI-compatible endpoint::
 
     python examples/customer_ops_url.py
 
-Set ``CHOREO_LLM_URL``, ``CHOREO_API_TOKEN``, and ``CHOREO_LLM_MODEL`` to
-skip the interactive prompts.  Leave ``CHOREO_LLM_URL`` empty to use the
+Set ``MOTIF_LLM_URL``, ``MOTIF_API_TOKEN``, and ``MOTIF_LLM_MODEL`` to
+skip the interactive prompts.  Leave ``MOTIF_LLM_URL`` empty to use the
 built-in demo handlers (no network calls required).
 """
 
@@ -403,8 +398,7 @@ class CustomerOpsWorkflow(Workflow):
     Agents and service nodes are wired in ``__init__``; the multi-case
     batch-processing loop lives in ``process_batch``.
 
-    This is the *subclass pattern* — it can be run directly **and** compiled
-    to LangGraph, CrewAI, or AutoGen with the CLI.
+    This is the *subclass pattern*: one ``Workflow`` subclass per domain.
     """
 
     def __init__(
@@ -527,22 +521,22 @@ class CustomerOpsWorkflow(Workflow):
 # ---------------------------------------------------------------------------
 
 def prompt_for_remote_config() -> RemoteLLMConfig:
-    endpoint = os.getenv("CHOREO_LLM_URL", "").strip()
+    endpoint = os.getenv("MOTIF_LLM_URL", "").strip()
     if not endpoint:
         endpoint = input("LLM URL (base URL, /responses, or /chat/completions URL)> ").strip()
 
-    api_token = os.getenv("CHOREO_API_TOKEN", "").strip()
+    api_token = os.getenv("MOTIF_API_TOKEN", "").strip()
     if not api_token:
         api_token = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_token:
         api_token = getpass("API token> ").strip()
 
-    model = os.getenv("CHOREO_LLM_MODEL", "").strip()
+    model = os.getenv("MOTIF_LLM_MODEL", "").strip()
     if not model:
         model = input(f"Model [{DEFAULT_MODEL}]> ").strip() or DEFAULT_MODEL
 
-    retry_count_raw = os.getenv("CHOREO_LLM_MAX_RETRIES", "2").strip()
-    retry_delay_raw = os.getenv("CHOREO_LLM_RETRY_BASE_DELAY", "1.0").strip()
+    retry_count_raw = os.getenv("MOTIF_LLM_MAX_RETRIES", "2").strip()
+    retry_delay_raw = os.getenv("MOTIF_LLM_RETRY_BASE_DELAY", "1.0").strip()
     try:
         max_retries = max(0, int(retry_count_raw))
     except ValueError:
@@ -572,9 +566,9 @@ def prompt_for_remote_config() -> RemoteLLMConfig:
 # ---------------------------------------------------------------------------
 
 def main():
-    demo_mode = not os.getenv("CHOREO_LLM_URL", "").strip()
+    demo_mode = not os.getenv("MOTIF_LLM_URL", "").strip()
     if demo_mode:
-        print("No CHOREO_LLM_URL set — running in demo mode (no network calls).")
+        print("No MOTIF_LLM_URL set — running in demo mode (no network calls).")
         wf = CustomerOpsWorkflow(demo_mode=True)
     else:
         client_config = prompt_for_remote_config()

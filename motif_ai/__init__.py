@@ -1,4 +1,4 @@
-"""MotifAI — Python-native LLM agent workflow orchestration."""
+"""MotifAI (formerly choreo-mini) — Python-native LLM agent workflow orchestration."""
 
 from motif_ai.core.belief import Belief, BeliefState
 from motif_ai.core.workflow import Workflow, AgentState
@@ -7,14 +7,34 @@ from motif_ai.core.llm import LLM, CustomLLM, Message, ToolSchema, ToolCallReque
 from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detector, max_rounds_terminator
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
+from motif_ai.core.embedding import Embedder, FastEmbedEmbedder
+from motif_ai.core.memory import (
+    MemoryBackend,
+    MemoryStore,
+    MessageRecord,
+    RetryPolicy,
+    SearchHit,
+    SQLiteBackend,
+    StateNode,
+    VectorBackend,
+    strip_control_blocks,
+)
+from motif_ai.core.agent_memory import MemoryConfig
+from motif_ai.core.state_protocol import (
+    StateProtocolConfig,
+    add_state_instruction,
+    node_from_reply,
+    parse_reply,
+    state_instruction,
+)
 from motif_ai.core.exceptions import (
-    ChoreoError,
+    MotifError,
     WorkflowError,
     AgentNotFoundError,
     AgentRegistrationError,
     EpisodeError,
     LLMError,
-    ConversionError,
+    MemoryStoreError,
 )
 from motif_ai.core.observability import (
     ObservabilityHook,
@@ -22,6 +42,7 @@ from motif_ai.core.observability import (
     AgentCallStart,
     AgentCallEnd,
     AgentCallError,
+    AgentStateStored,
     LLMRequestStart,
     LLMRequestEnd,
     LLMRetry,
@@ -55,6 +76,24 @@ __all__ = [
     # Belief
     "Belief",
     "BeliefState",
+    # Agent memory
+    "Embedder",
+    "FastEmbedEmbedder",
+    "MemoryBackend",
+    "VectorBackend",
+    "SearchHit",
+    "strip_control_blocks",
+    "MemoryConfig",
+    "RetryPolicy",
+    "StateProtocolConfig",
+    "add_state_instruction",
+    "node_from_reply",
+    "parse_reply",
+    "state_instruction",
+    "MemoryStore",
+    "MessageRecord",
+    "SQLiteBackend",
+    "StateNode",
     # Episode / MARL
     "Episode",
     "EpisodeStep",
@@ -66,19 +105,20 @@ __all__ = [
     # MCP server
     "WorkflowMCPServer",
     # Exceptions
-    "ChoreoError",
+    "MotifError",
     "WorkflowError",
     "AgentNotFoundError",
     "AgentRegistrationError",
     "EpisodeError",
     "LLMError",
-    "ConversionError",
+    "MemoryStoreError",
     # Observability
     "ObservabilityHook",
     "ObservabilityEvent",
     "AgentCallStart",
     "AgentCallEnd",
     "AgentCallError",
+    "AgentStateStored",
     "LLMRequestStart",
     "LLMRequestEnd",
     "LLMRetry",

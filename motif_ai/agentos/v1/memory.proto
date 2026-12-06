@@ -1,0 +1,166 @@
+// State service that AgentOS implements. The SDK calls it when
+// MOTIF_AGENTOS_STATE_DB_BACKEND is set; otherwise it uses its local SQLite backend.
+// The methods mirror the MemoryBackend and VectorBackend protocols in
+// motif_ai/core/memory.py. See docs/design/agent-memory.md.
+//
+// How AgentOS stores the data is its own business.
+syntax = "proto3";
+
+package motif_ai.agentos.v1;
+
+// One version of a node. The typed fields are for indexing and search; payload_json holds
+// the complete node (parents, beliefs, state variables, refs, ...) as StateNode.to_json().
+message Node {
+  string workflow_id = 1;
+  string agent_id = 2;
+  string node_id = 3;
+  int64 version = 4;
+  int64 seq = 5;
+  string status = 6;               // hot | cold | merged
+  string conversation_id = 7;
+  int64 turn_start = 8;
+  int64 turn_end = 9;
+  string topic = 10;
+  string intent = 11;
+  string summary = 12;
+  string state_text = 13;          // state and belief keys and values as plain text, for keyword search
+  string payload_json = 14;
+}
+
+// One raw conversation message, stored verbatim.
+message Message {
+  string workflow_id = 1;
+  string agent_id = 2;
+  string conversation_id = 3;
+  int64 turn = 4;
+  string role = 5;
+  optional string content = 6;
+  optional string call_id = 7;
+  optional string tool_call_id = 8;
+  double created_at = 9;
+  int64 seq = 10;
+  // Only on messages returned by VectorSearch: cosine similarity to the query vector
+  // (1.0 = identical). Lets the SDK drop weak matches.
+  optional double similarity = 11;
+}
+
+message Vector { repeated float values = 1; }
+
+message Capabilities {
+  string api_version = 1;          // "v1"
+  bool vectors = 2;                // true if EnableVectors / VectorSearch are supported
+}
+
+message DescribeRequest {}
+
+// Nodes and messages are written together, atomically. Sequence numbers and versions are
+// assigned by the SDK; a repeated write of the same (workflow_id, node_id, version) must be
+// harmless.
+message WriteRequest {
+  repeated Node nodes = 1;
+  repeated Message messages = 2;
+}
+message WriteResponse {}
+
+message MaxSeqRequest {}
+message MaxSeqResponse { int64 seq = 1; }
+
+message LatestVersionsRequest {}
+message NodeVersion {
+  string workflow_id = 1;
+  string node_id = 2;
+  int64 version = 3;
+}
+message LatestVersionsResponse { repeated NodeVersion versions = 1; }
+
+message GetNodeRequest {
+  string workflow_id = 1;
+  string node_id = 2;
+}
+message GetNodeResponse { optional Node node = 1; }
+
+// Used by NodeRows (every version) and LatestNodes (the latest version of each node).
+message NodesRequest {
+  string workflow_id = 1;
+  optional string agent_id = 2;
+  optional int64 up_to_seq = 3;
+}
+message NodesResponse { repeated Node nodes = 1; }
+
+message CurrentStateRequest {
+  string workflow_id = 1;
+  string agent_id = 2;
+  optional int64 up_to_seq = 3;
+}
+// {key: {"value": ..., "pinned": ..., "updated_seq": ...}} as JSON
+message CurrentStateResponse { string state_json = 1; }
+
+message NodeIdForTurnRequest {
+  string workflow_id = 1;
+  string agent_id = 2;
+  string conversation_id = 3;
+  int64 turn = 4;
+}
+message NodeIdForTurnResponse { optional string node_id = 1; }
+
+message GetMessagesRequest {
+  string workflow_id = 1;
+  string agent_id = 2;
+  optional string conversation_id = 3;
+  optional int64 turn_start = 4;
+  optional int64 turn_end = 5;
+}
+message MessagesResponse { repeated Message messages = 1; }
+
+// Keyword search. Results are best first.
+message SearchRequest {
+  string workflow_id = 1;
+  string agent_id = 2;
+  string query = 3;
+  int64 limit = 4;
+}
+
+message EnableVectorsRequest {
+  string model_id = 1;
+  string model_version = 2;
+  int64 dimension = 3;
+}
+message EnableVectorsResponse {}
+
+message UnembeddedMessagesRequest {}
+
+// One vector per chunk of the message. Vectors from different (model_id, model_version,
+// dimension) must never be mixed or compared.
+message AddEmbeddingsRequest {
+  Message message = 1;
+  repeated Vector vectors = 2;
+}
+message AddEmbeddingsResponse {}
+
+message VectorSearchRequest {
+  string workflow_id = 1;
+  string agent_id = 2;
+  Vector vector = 3;
+  int64 limit = 4;
+}
+
+service MemoryService {
+  rpc Describe(DescribeRequest) returns (Capabilities);
+  rpc Write(WriteRequest) returns (WriteResponse);
+  rpc MaxSeq(MaxSeqRequest) returns (MaxSeqResponse);
+  rpc LatestVersions(LatestVersionsRequest) returns (LatestVersionsResponse);
+  rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
+  rpc NodeRows(NodesRequest) returns (NodesResponse);
+  rpc LatestNodes(NodesRequest) returns (NodesResponse);
+  rpc CurrentState(CurrentStateRequest) returns (CurrentStateResponse);
+  rpc NodeIdForTurn(NodeIdForTurnRequest) returns (NodeIdForTurnResponse);
+  rpc GetMessages(GetMessagesRequest) returns (MessagesResponse);
+  rpc SearchNodes(SearchRequest) returns (NodesResponse);
+  rpc SearchMessages(SearchRequest) returns (MessagesResponse);
+
+  // Optional: only if Capabilities.vectors is true.
+  rpc EnableVectors(EnableVectorsRequest) returns (EnableVectorsResponse);
+  rpc UnembeddedMessages(UnembeddedMessagesRequest) returns (MessagesResponse);
+  rpc AddEmbeddings(AddEmbeddingsRequest) returns (AddEmbeddingsResponse);
+  rpc VectorSearch(VectorSearchRequest) returns (MessagesResponse);
+}

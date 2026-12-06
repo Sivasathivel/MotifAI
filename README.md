@@ -3,9 +3,11 @@
 [![CI](https://github.com/Sivasathivel/MotifAI/actions/workflows/ci.yml/badge.svg)](https://github.com/Sivasathivel/MotifAI/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/motif-ai)](https://pypi.org/project/motif-ai/)
 [![Python versions](https://img.shields.io/pypi/pyversions/motif-ai)](https://pypi.org/project/motif-ai/)
-[![License](https://img.shields.io/badge/license-Choreo--Mini--1.2-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-ELv2-blue)](LICENSE)
 
-**Lightweight Python framework for multi-agent LLM workflows** — MARL episode loop, cost-aware LLM pool routing, OTEL observability, and optional compile-to-any-runtime.
+**Python SDK for multi-agent LLM workflows** — MARL episode loop, cost-aware LLM pool routing, OTEL observability, and graph-based agent memory (storage layer; not yet wired into `Workflow`).
+
+> **Formerly `choreo-mini`.** Renamed to MotifAI in v0.3.0 — install with `pip install motif-ai` and `import motif_ai`.
 
 ---
 
@@ -13,7 +15,6 @@
 
 | Feature | LangGraph | CrewAI | AutoGen | **MotifAI** |
 |---------|-----------|--------|---------|-----------------|
-| Write once, compile to any runtime | ✗ | ✗ | ✗ | ✓ |
 | Epistemic belief state per agent | ✗ | ✗ | ✗ | ✓ |
 | MARL episode loop + custom termination | ✗ | ✗ | ✗ | ✓ |
 | Cost-aware LLM pool with fallback | ✗ | ✗ | ✗ | ✓ |
@@ -83,14 +84,13 @@ Each party stops for a **different reason**. No Nash equilibrium required.
 pip install motif-ai
 ```
 
-Optional extras:
+Requires Python 3.10 or newer (on macOS, Apple's built-in Python 3.9 is too old; use python.org or Homebrew).
+Runs natively on macOS, Linux and Windows without Docker. Vector search needs a recent macOS: tested on
+Apple Silicon with macOS 14 or newer; see the compatibility notes in `docs/design/agent-memory.md`.
 
-```bash
-pip install "motif-ai[otel]"      # OpenTelemetry export
-pip install "motif-ai[langgraph]" # compile to LangGraph
-pip install "motif-ai[crewai]"    # compile to CrewAI
-pip install "motif-ai[autogen]"   # compile to AutoGen
-```
+Everything is installed by default, including OpenTelemetry export and the embedding model used by agent memory. There are no optional extras apart from `dev`.
+
+Framework converters (LangGraph, CrewAI, AutoGen) are no longer part of motif-ai; they will be distributed separately.
 
 ---
 
@@ -287,37 +287,64 @@ from motif_ai import (
     AgentRegistrationError,  # duplicate agent added to a workflow
     EpisodeError,         # episode misuse (step after done, etc.)
     LLMError,             # HTTP / API failure with status code and attempt count
-    ConversionError,      # compile-time eval failure with in-scope variable dump
+    MemoryStoreError,     # agent memory could not be opened or written
 )
 ```
 
 ---
 
-## Compile to another runtime (optional)
+## Agent memory
 
-When you're ready to migrate, compile your `Workflow` subclass with the CLI:
-
-```bash
-motif_ai -f examples/my_workflow.py -b langgraph -o output/graph.py
-motif_ai -f examples/my_workflow.py -b crewai    -o output/crewai_crew.py
-motif_ai -f examples/my_workflow.py -b autogen   -o output/autogen_agents.py
-```
-
-Only the **subclass pattern** is a valid compilation target:
+An append-only graph of state nodes linked to raw messages, stored in SQLite, with combined FTS5 keyword search and `sqlite-vec` vector search over a bundled English embedding model. Design and phases: [docs/design/agent-memory.md](docs/design/agent-memory.md).
 
 ```python
-class TicketTriageWorkflow(Workflow):   # ← subclass: compiles ✓
-    def __init__(self):
-        super().__init__("triage")
-        self.classifier = AgentNode(self, "Classifier", role="...", llm=llm)
-        self.reviewer   = AgentNode(self, "Reviewer",   role="...", llm=llm)
+from motif_ai import MemoryStore, MessageRecord, StateNode
 
-    def process(self, ticket: str) -> str:
-        route = self.send("Classifier", ticket).content
-        return self.send("Reviewer", route).content
+with MemoryStore("agent_state.db") as store:
+    node = StateNode("wf", "USA", conversation_id="c1", intent="protect steel producers")
+    node.set_state("tariff_floor", 0.1, pinned=True)
+    store.commit(nodes=[node],
+                 messages=[MessageRecord("wf", "USA", "c1", 0, "user", "The steel duty is 10%.")])
+    store.wait_for_embeddings()
+    for hit in store.search("wf", "USA", "What tariff applies to metals?"):
+        print(hit.node.node_id, hit.sources)
+    print(store.current_state("wf", "USA"))
 ```
 
-A flat `wf = Workflow(...)` inside `main()` runs fine but cannot be compiled — use the subclass pattern from the start if you plan to migrate later.
+The database layer uses [APSW](https://pypi.org/project/apsw/), which brings its own SQLite with FTS5 and extension loading, so it does not depend on how your Python was built. If vector search cannot start, the store raises an error by default; pass `require_vectors=False` to use keyword search only.
+
+### Memory in a workflow
+
+Workflows use this memory by default. Instead of replaying the whole conversation, each agent sends the model a small context: its notes (within a token budget), the last two turns and your input. The model ends each reply with a state block, which the workflow reads and removes before returning the reply. Older notes that match your input are added when relevant, and pinned values are always included.
+
+```python
+wf = MyWorkflow()                        # memory is on
+wf.send("Analyst", "Our cloud budget cannot exceed 4,000 dollars.")
+wf.remember("Analyst", "budget", 4000)   # pinned: shown in every later turn
+wf.get_history("Analyst")                # the stored conversation, without state blocks
+
+MyWorkflow(memory=MemoryConfig(token_budget=800, raw_turns=4))   # tune it
+MyWorkflow(memory=None)                                          # off: full history, as before
+```
+
+Replies come back as soon as the model has finished writing them; the state block that follows is stored a moment later. To show text as it is written, use `wf.stream("Analyst", "...")` (or `async for ... in wf.stream_async(...)`), which yields the reply without the state block. If the model finds its notes lack something you told it earlier, it asks the SDK to look it up and the call is repeated once; you never see this. Streaming needs a model that streams (an `LLM` with an endpoint).
+
+Memory kept by the SDK is ephemeral: it lasts while the application runs. Memory never makes a turn fail, except a store that cannot start at all (for example, a missing embedding model), which is reported on the first send.
+
+### Running in AgentOS
+
+On its own, the SDK keeps memory in local SQLite and embeds with the bundled model. When AgentOS deploys an agent, it sets these environment variables and the SDK uses AgentOS services instead (over gRPC; no code changes):
+
+| Variable | Meaning |
+|---|---|
+| `MOTIF_AGENTOS_STATE_DB_BACKEND` | `grpcs://host:port` of the state service (`grpc://` is plaintext, development only) |
+| `MOTIF_AGENTOS_EMBEDDER_BACKEND` | `grpcs://host:port` of the embedder service |
+| `MOTIF_AGENTOS_API_KEY` | API key, sent with every call (TLS only) |
+| `MOTIF_AGENTOS_CA_FILE` | CA certificate file, if not in the system trust store |
+| `MOTIF_AGENTOS_ALLOW_INSECURE` | `1` to allow plaintext `grpc://` (never with an API key) |
+| `MOTIF_AGENTOS_TIMEOUT` | seconds per call (default 10) |
+
+An explicit `backend=` or `embedder=` always wins. A variable that is set but unusable raises `MemoryStoreError`; there is no silent fallback to SQLite. The service definitions are in [`motif_ai/agentos/v1/`](motif_ai/agentos/v1/).
 
 ---
 
@@ -345,10 +372,12 @@ What gets registered automatically:
 
 ```bash
 git clone https://github.com/Sivasathivel/MotifAI
-cd motif-ai
-python -m venv .venv && source .venv/bin/activate
+cd MotifAI
+python3 -m venv .venv && source .venv/bin/activate
+python packages/motif-ai-model-bge-small/fetch_model.py   # download the embedding model
+pip install ./packages/motif-ai-model-bge-small
 pip install -e ".[dev]"
-pytest          # 272 tests, all green
+pytest
 
 # Run the CUSMA negotiation demo (demo mode — no API key needed)
 python examples/cusma_negotiation.py
@@ -367,18 +396,17 @@ python examples/llm_pool_scheduling.py
 | `examples/llm_pool_scheduling.py` | Four routing policies — cost_first, priority, round_robin, reliability — with live fallback |
 | `examples/customer_ops_observability.py` | `CompositeHook` with custom `EventCounterHook` and NDJSON logging |
 | `examples/multi_agent_debate.py` | Proponent vs. Opponent in an `Episode` loop with `wf.dump()` snapshot |
-| `examples/customer_ops_url.py` | Four-agent customer-ops triage workflow, compile-ready subclass |
+| `examples/customer_ops_url.py` | Four-agent customer-ops triage workflow |
 
 ---
 
 ## Status
 
-- **Core runtime** (`Workflow`, `AgentNode`, `LLM`, `BeliefState`, `Episode`) — stable, **272 tests passing** across Python 3.10–3.13
+- **Core runtime** (`Workflow`, `AgentNode`, `LLM`, `BeliefState`, `Episode`) — stable
 - **LLMPool** — production-ready, 4 routing policies, stats, observability events
 - **Observability / OTEL** — full hook system, NDJSON, OTLP export, composite fan-out
 - **MCP client + server** — consume external MCP servers and expose workflows as MCP servers
-- **LangGraph backend** — most mature; supports branching, loop budgets, service node dispatch
-- **CrewAI / AutoGen backends** — structurally correct scaffolding; runtime fidelity in progress
+- **Agent memory** — in progress; storage and hybrid search are in place
 
 ---
 
@@ -387,7 +415,7 @@ python examples/llm_pool_scheduling.py
 - **Developer documentation** — full API reference, tutorials, architecture guide
 - **Policy update hooks** — plug gradient or tabular RL updates into the `Episode` trajectory
 - **A2A (agent-to-agent)** — explicit handoffs, delegation, structured cross-agent messaging
-- **CrewAI / AutoGen parity** — deeper runtime fidelity for routing, loops, state transitions
+- **Agent memory integration** — state protocol, context building, streaming, decay and merging
 - **Async-native episode** — `async def step()` for concurrent agent calls per round
 
 ---

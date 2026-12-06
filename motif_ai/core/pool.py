@@ -320,10 +320,25 @@ class LLMPool:
     ) -> Generator[str, None, None]:
         """Stream response tokens from the selected candidate.
 
-        Falls back to a single-chunk yield when streaming is not supported.
+        Falls back to the next candidate only if a candidate fails *before* it has
+        produced any text; after that the error is raised, because starting the reply
+        again on another model would repeat or contradict what was already yielded.
         """
-        # stream() returns a generator so we can't use _call_with_fallback directly
-        # — we need to pick the candidate first, then iterate.
+        yield from self._stream_with_fallback(
+            lambda llm: llm.stream(prompt, context=context, **kwargs))
+
+    def stream_chat(self, messages: List[Message], **kwargs: Any) -> Generator[str, None, None]:
+        """Stream the reply to a full message list.  Failover rules as for :meth:`stream`."""
+        yield from self._stream_with_fallback(
+            lambda llm: llm.stream_chat(messages, **kwargs))
+
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether any candidate can really stream."""
+        return any(getattr(c.llm, "supports_streaming", False) for c in self.candidates)
+
+    def _stream_with_fallback(self, open_stream) -> Generator[str, None, None]:
+        # A generator cannot use _call_with_fallback, so pick a candidate and iterate.
         ordered = self._ordered_candidates()
         span_id = new_span_id()
         last_exc: Exception = RuntimeError("No candidates available.")
@@ -344,10 +359,10 @@ class LLMPool:
                 ))
 
             t0 = time.time()
+            started = False
             try:
-                chunks: List[str] = []
-                for chunk in candidate.llm.stream(prompt, context=context, **kwargs):
-                    chunks.append(chunk)
+                for chunk in open_stream(candidate.llm):
+                    started = True
                     yield chunk
                 latency = time.time() - t0
                 stats.successes += 1
@@ -357,7 +372,7 @@ class LLMPool:
                 stats.failures += 1
                 last_exc = exc
 
-                if not self.fallback or idx == len(ordered) - 1:
+                if started or not self.fallback or idx == len(ordered) - 1:
                     raise
 
                 next_candidate = ordered[idx + 1]

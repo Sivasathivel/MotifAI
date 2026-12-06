@@ -1,27 +1,27 @@
 """Structured exception hierarchy for motif-ai.
 
-All framework exceptions inherit from :class:`ChoreoError` so callers can
-catch them with a single ``except ChoreoError`` clause while still being
+All framework exceptions inherit from :class:`MotifError` so callers can
+catch them with a single ``except MotifError`` clause while still being
 able to distinguish specific failure modes when needed::
 
-    from motif_ai.core.exceptions import AgentNotFoundError, ChoreoError
+    from motif_ai.core.exceptions import AgentNotFoundError, MotifError
 
     try:
         wf.send("Typo", "hello")
     except AgentNotFoundError as exc:
         print(f"No agent named {exc.agent_name!r}. Did you mean one of {exc.registered_agents}?")
-    except ChoreoError as exc:
+    except MotifError as exc:
         print(f"Framework error: {exc}")
 
 Hierarchy
 ---------
-ChoreoError
+MotifError
 ├── WorkflowError
 │   ├── AgentNotFoundError
 │   └── AgentRegistrationError
 ├── EpisodeError
 ├── LLMError
-└── ConversionError
+└── MemoryStoreError
 """
 
 from __future__ import annotations
@@ -29,15 +29,18 @@ from __future__ import annotations
 from typing import Any, List, Optional
 
 
-class ChoreoError(Exception):
-    """Base class for all motif-ai framework exceptions."""
+class MotifError(Exception):
+    """Base class for all motif-ai framework exceptions.
+
+    Formerly ``ChoreoError`` (before the choreo-mini → motif-ai rename in v0.3.0).
+    """
 
 
 # ---------------------------------------------------------------------------
 # Workflow exceptions
 # ---------------------------------------------------------------------------
 
-class WorkflowError(ChoreoError):
+class WorkflowError(MotifError):
     """Raised for invalid workflow construction or state operations."""
 
 
@@ -94,7 +97,7 @@ class AgentRegistrationError(WorkflowError):
 # Episode exceptions
 # ---------------------------------------------------------------------------
 
-class EpisodeError(ChoreoError):
+class EpisodeError(MotifError):
     """Raised for invalid episode state transitions.
 
     Attributes
@@ -112,7 +115,7 @@ class EpisodeError(ChoreoError):
 # LLM exceptions
 # ---------------------------------------------------------------------------
 
-class LLMError(ChoreoError):
+class LLMError(MotifError):
     """Raised when an LLM call fails after exhausting all retries.
 
     Wraps the original exception as ``__cause__`` so the full traceback is
@@ -148,45 +151,8 @@ class LLMError(ChoreoError):
 
 
 # ---------------------------------------------------------------------------
-# Conversion exceptions
+# Memory exceptions
 # ---------------------------------------------------------------------------
 
-class ConversionError(ChoreoError):
-    """Raised when the AST-to-runtime conversion pipeline encounters a problem.
-
-    This can occur during:
-
-    * Parsing (``parse_workflow_code``) — unrecognised AST patterns.
-    * Template rendering — Jinja2 errors or missing render-data keys.
-    * Generated code execution — ``eval()`` fails on a captured expression.
-
-    Attributes
-    ----------
-    expression:
-        The source expression (or fragment) that could not be processed.
-    available_vars:
-        Variable names in scope at the point of failure (for eval errors).
-    source_hint:
-        File name or method name where the error occurred.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        expression: str = "",
-        available_vars: Optional[List[str]] = None,
-        source_hint: str = "",
-    ) -> None:
-        self.expression = expression
-        self.available_vars = available_vars or []
-        self.source_hint = source_hint
-
-        detail_parts = [message]
-        if expression:
-            detail_parts.append(f"  Expression : {expression!r}")
-        if available_vars is not None:
-            detail_parts.append(f"  In scope   : {available_vars}")
-        if source_hint:
-            detail_parts.append(f"  Location   : {source_hint}")
-
-        super().__init__("\n".join(detail_parts))
+class MemoryStoreError(MotifError):
+    """Raised when agent memory cannot be opened, written or read."""

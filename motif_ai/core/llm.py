@@ -348,6 +348,29 @@ class LLM:
 
         messages = [{"role": m.role, "content": m.content} for m in (context or [])]
         messages.append({"role": "user", "content": prompt})
+        yield from self._stream_messages(messages, **kwargs)
+
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether :meth:`stream_chat` really streams (it needs an HTTP endpoint)."""
+        return self.endpoint is not None
+
+    def stream_chat(self, messages: List[Message], **kwargs: Any) -> Generator[str, None, None]:
+        """Stream the reply to a full message list, text delta by text delta.
+
+        Like :meth:`chat` but streamed; unlike :meth:`stream` the messages are sent as
+        given (no prompt is appended).  Without an ``endpoint`` the whole reply is yielded
+        as one chunk.
+        """
+        if self.endpoint is None:
+            yield self.chat(messages, **kwargs).content or ""
+            return
+        yield from self._stream_messages(
+            [{"role": m.role, "content": m.content} for m in messages], **kwargs)
+
+    def _stream_messages(
+        self, messages: List[Dict[str, Any]], **kwargs: Any
+    ) -> Generator[str, None, None]:
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -472,6 +495,11 @@ class CustomLLM:
         **kwargs: Any,
     ) -> Generator[str, None, None]:
         yield self.generate(prompt, context=context, **kwargs)
+
+    supports_streaming = False  # stream_chat yields the whole reply as one chunk
+
+    def stream_chat(self, messages: List[Message], **kwargs: Any) -> Generator[str, None, None]:
+        yield self.chat(messages, **kwargs).content or ""
 
     def chat(
         self,

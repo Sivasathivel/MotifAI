@@ -17,7 +17,7 @@ Three layers:
   - :class:`StdoutHook` — coloured, human-readable console output.
   - :class:`JsonFileHook` — newline-delimited JSON (NDJSON) for log pipelines.
   - :class:`OTLPHook` — OpenTelemetry spans via OTLP/gRPC
-    (requires ``pip install motif-ai[otel]``).
+    (OpenTelemetry is installed with motif-ai).
   - :class:`CompositeHook` — fan-out to multiple hooks simultaneously.
 
 Quick start::
@@ -122,6 +122,22 @@ class AgentCallError(ObservabilityEvent):
     latency_s: float = 0.0
     error_type: str = ""
     error_message: str = ""
+
+
+@dataclass
+class AgentStateStored(ObservabilityEvent):
+    """Emitted when a turn's state block has been read and stored.
+
+    With early return this happens after :class:`AgentCallEnd`: the reply was handed to
+    the caller as soon as the state block began, and the block arrived afterwards.
+    """
+
+    event_type: str = "agent_state_stored"
+    workflow_name: str = ""
+    agent_name: str = ""
+    latency_s: float = 0.0       # from the start of the call until the whole reply was read
+    usable: bool = True          # False: no usable block, the node stays provisional
+    recalled: bool = False       # the model asked for notes and the call was repeated
 
 
 # -- LLM HTTP events ---------------------------------------------------------
@@ -333,6 +349,17 @@ class StdoutHook:
             if self.show_previews and event.response_preview:
                 line += _c(f"  ❝{event.response_preview[:80]}❞", _DIM, color=self.color)
 
+        elif isinstance(event, AgentStateStored):
+            line = (
+                f"{prefix} "
+                + _c("▪ state", _DIM, color=self.color)
+                + f" {_c(event.workflow_name, _CYAN, color=self.color)}"
+                + f".{_c(event.agent_name, _BOLD, color=self.color)}"
+                + f"  {'stored' if event.usable else 'no block (provisional)'}"
+                + f"  after={event.latency_s:.3f}s"
+                + ("  recalled" if event.recalled else "")
+            )
+
         elif isinstance(event, AgentCallError):
             line = (
                 f"{prefix} "
@@ -452,10 +479,6 @@ class OTLPHook:
     so you can reconstruct the full call graph in Jaeger, Grafana Tempo,
     Honeycomb, or any OTLP-compatible backend.
 
-    Requires the optional ``otel`` extras::
-
-        pip install motif-ai[otel]
-
     Usage::
 
         hook = OTLPHook("my-service", endpoint="http://localhost:4317")
@@ -483,7 +506,7 @@ class OTLPHook:
             from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
         except ImportError as exc:
             raise ImportError(
-                "OTLPHook requires the 'otel' extra: pip install 'motif-ai[otel]'"
+                "OTLPHook requires the OpenTelemetry packages: pip install motif-ai"
             ) from exc
 
         resource = Resource.create({"service.name": service_name})
