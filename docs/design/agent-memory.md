@@ -524,7 +524,112 @@ baseline; latency benchmarks; replay equality; concurrency; malformed blocks; ex
 3. **Integration** (done): context builder in `send()` / `send_async()`, pre-retrieval, `get_history()`.
 4. **Streaming** (done): `Workflow.stream()`, `LLMPool` support, early return, recall failsafe.
 5. **Maintenance** (done): decay, merge, daemon thread.
-6. **Refs and evaluation:** cross-agent refs; recall, token and latency benchmarks.
+6. **Durability, resume, refs and evaluation** (designed, not implemented; see "Phase 6 design"):
+   6a durable store, journal, daemon as the writer, automatic resume of agents; 6b episode resume
+   and replay; 6c cross-agent refs (within a workflow), per-agent `graph`, search across a shared
+   graph, recall, token and latency benchmarks.
+
+## Phase 6 design (not implemented)
+
+**Aim.** Make the runtime safe to deploy: a crash or restart must not lose a fact the caller was
+told about, must not need the conversation to be run again, and must not slow `send()`. Only the
+source of truth has to survive a crash: raw messages, node versions, tool calls and results, and
+the episode journal. Folds, relevance and embeddings are derived and are rebuilt.
+
+### 6a. Durable store, journal, daemon, resume of agents
+
+- **Durable by default for the SDK-managed store**, in a file at a default location chosen by the
+  SDK (the user cannot set it; AgentOS decides it for enterprise deployments). It is keyed by the
+  workflow name, so renaming a workflow starts a new history. The in-memory store remains for tests
+  and `memory=None` behaviour is unchanged. One process per file (a file lock; a second process
+  fails with a clear error).
+- **Journal first.** `commit()` appends a checksummed record to an append-only journal before the
+  turn is acknowledged. The fsync policy is a setting: off by default (a crash can lose the last
+  interval), `every_turn` (nothing acknowledged is lost). A torn last record is dropped on replay,
+  never half applied.
+- **The daemon is the writer.** The per-store writer thread goes away. The maintenance daemon folds
+  the journal into SQLite in batches, then does merge work in the same pass; `commit()` wakes it at
+  once, it yields to sends, and `flush()` (also used by `get_messages`, `replay`, `close`) drains
+  on the calling thread. A store with no workflow (a standalone `MemoryStore`) keeps its own writer
+  thread as a fallback. The embedding thread stays separate (slow, model-bound). `close()`,
+  `atexit` and `SIGTERM` flush and write a final snapshot. A failed write is raised by the next
+  `flush()` or `close()`, as now.
+- **Resume, transparent to the caller.** On first use an agent adopts its latest conversation from
+  the store: conversation id, turn counter, head node, hot set, variables, last turns. Nothing is
+  called by the user. `clear_history()` still starts a new conversation.
+- **Interrupted turns.** The input is journaled before the model call; the raw reply is journaled
+  before it is parsed. On resume an unfinished turn is open. Nothing runs at startup, because
+  nobody is waiting for the result. When the next `send()` carries the same input, the SDK finishes
+  the open turn (re-parsing a journaled reply with no model call, otherwise calling the model)
+  instead of adding a duplicate. A different input closes the open turn as abandoned, kept in
+  history and marked. Attempts are counted in the journal; after N (default 2) a turn is marked
+  `failed`, so one input that crashes the process cannot loop forever under a supervisor.
+- **Tool calls are journaled** (phase 6, not later): the call, its arguments and its result, in
+  the turn that made it. Whether a recovered or replayed turn serves the recorded result or makes
+  the request again depends on the tool's kind (see "Decisions").
+- **No slowdown.** The gate is `benchmarks/maintenance_latency.py` extended with a durability mode:
+  no regression of the `send()` median beyond noise, with the journal on.
+- **Crash test.** A harness that kills the process (`SIGKILL`) in the middle of a conversation and
+  restarts it. It checks that everything acknowledged is present, that the conversation continues
+  at the right turn, that an unfinished turn is finished once, and that folds are rebuilt.
+
+### 6b. Episode resume and replay
+
+- The unit of recovery is the round. Without it, a crash in the middle of a round leaves some
+  agents one turn ahead of the episode, and repeating the round makes them act twice.
+- The agent journal is the truth for actions: each turn is tagged `(episode_id, round)`, so an
+  action already taken is read from the agent's stored reply and never produced again. The episode
+  journal records the boundaries: `round_start` (with the env snapshot) and `round_commit` (rewards,
+  next env). On resume the episode restores `round`, `env` and `trajectory`, runs only the agents
+  with no recorded action in an open round, and goes on.
+- **Needs from the application:** a `name` for the episode (it names the journal; a stable default is
+  used if absent, see "Decisions"), a JSON-serializable `env` (a codec hook for others; never
+  pickle, because loading it can run code), and a `version` string; a resume with another version
+  is refused. `reward_fn`, `env_update_fn`, `termination_fn` and the agent callables are supplied
+  again on restart, must be functions of their inputs (no hidden state), and an agent that does not
+  go through `Workflow.send` is run again on resume, so it must be idempotent.
+- A finished episode (`done`) is not resumed; `run()` again starts a new one.
+- **Replay** is not resume. Resume continues a run after a crash. Replay reproduces a recorded
+  run. They share the journal. Replay equality needs every reply, every env snapshot and the result of
+  every tool with effects recorded.
+
+### 6c. Refs, graph override, search, evaluation
+
+- Cross-agent refs only within one workflow (across workflows needs AgentOS): `send(..., refs=[...])`
+  and a helper for an agent's latest node; resolved from memory, following `merged_into`, rendered
+  in their own section, counted as pinned and against the token budget.
+- A per-agent override of `MemoryConfig.graph`; search across the agents of a shared graph (the store
+  and gRPC search interface take a set of agents).
+- Benchmarks: recall, tokens per turn against full history, latency (with the journal on).
+
+### Decisions
+
+1. **Tool calls on recovery and replay (decided).** The user marks which tools have effects (a
+   payment, an email). A marked tool is never called again: recovery and replay use its journaled
+   result, so no effect runs twice and replay equality holds. An unmarked tool is read-only and is
+   called again. An unmarked tool that does have effects is the user's mistake; the documentation
+   says so. (Confirmed by the user after review: no "safe" default for tools of unknown kind.)
+2. **Default episode name (decided).** The default is derived from the workflow and agent names, so
+   it is stable across restarts; a finished episode is not resumed, so a rerun starts a new one.
+   Two different episodes with the same agents need explicit names.
+3. **Encryption at rest** is on the roadmap, not in phase 6. The journal format will carry a
+   version and a key-source hook so it can be added without a format break.
+
+## Roadmap (not scheduled)
+
+- **Encryption at rest.** Durable memory encrypted so a stolen file (backup, disk image, copy)
+  cannot be read, and one workflow's file cannot be opened by another.
+  Outline: the whole store is encrypted, not only the text, because the full-text index and the
+  vector embeddings leak content. Decrypt into memory at startup (search keeps working on the
+  in-memory copy); on disk keep only an encrypted append-only journal and an encrypted snapshot
+  (AES-256-GCM); per-workflow keys derived from a master key (HKDF with the workflow name). The
+  master key comes from a pluggable source: the OS keychain (optional `keyring`), an environment
+  variable, and later AgentOS or a KMS releasing it only to the running agent. Never fall back to
+  plaintext silently.
+  Limits to document: the whole store must fit in memory and startup grows with its size; while
+  the key is readable by the user's own account, encryption protects the file, not a compromised
+  account or process. Only an external key holder (AgentOS, KMS) closes that gap.
+  Depends on the durable store with journal and resume (phase 6 work).
 
 ## Measured in phase 1b
 
