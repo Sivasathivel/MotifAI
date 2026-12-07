@@ -733,6 +733,27 @@ class SQLiteBackend:
         )
         return rows[0][0] if rows else None
 
+    def node_ids_for_turns(
+        self, workflow_id: str, turns: Sequence[Tuple[str, str, int]]
+    ) -> Dict[Tuple[str, str, int], Optional[str]]:
+        """:meth:`node_id_for_turn` for many ``(agent, conversation, turn)`` at once: one query
+        for each conversation instead of one for each turn.  Same answers."""
+        wanted: Dict[Tuple[str, str], List[int]] = {}
+        for agent_id, conversation_id, turn in dict.fromkeys(turns):
+            wanted.setdefault((agent_id, conversation_id), []).append(turn)
+        found: Dict[Tuple[str, str, int], Optional[str]] = {}
+        for (agent_id, conversation_id), numbers in wanted.items():
+            rows = self._read(
+                "SELECT node_id, turn_start, turn_end FROM nodes WHERE workflow_id = ? "
+                "AND agent_id = ? AND conversation_id = ? AND turn_start <= ? AND turn_end >= ? "
+                "ORDER BY seq DESC",
+                (workflow_id, agent_id, conversation_id, max(numbers), min(numbers)),
+            )
+            for turn in numbers:         # newest write first, as node_id_for_turn
+                found[(agent_id, conversation_id, turn)] = next(
+                    (r[0] for r in rows if r[1] <= turn <= r[2]), None)
+        return found
+
     # ------------------------------------------------------------------
     # Vectors (sqlite-vec)
     # ------------------------------------------------------------------
@@ -1664,11 +1685,24 @@ class MemoryStore:
         best_similarity: Dict[str, float] = {}
         matched: Dict[str, List[MessageRecord]] = {}
 
+        turn_nodes: Dict[Tuple[str, str, int], Optional[str]] = {}
+        batch = getattr(self.backend, "node_ids_for_turns", None)
+
+        def node_for(m: MessageRecord) -> Optional[str]:
+            key = (m.agent_id, m.conversation_id, m.turn)
+            if key not in turn_nodes:       # asked once per turn, however many messages hit it
+                turn_nodes[key] = self.backend.node_id_for_turn(workflow_id, *key)
+            return turn_nodes[key]
+
         def ids_for_messages(messages: Sequence[MessageRecord]) -> List[str]:
             found = []
+            if batch is not None:
+                wanted = [(m.agent_id, m.conversation_id, m.turn) for m in messages
+                          if (m.agent_id, m.conversation_id, m.turn) not in turn_nodes]
+                if wanted:
+                    turn_nodes.update(batch(workflow_id, wanted))
             for m in messages:
-                node_id = current_id(self.backend.node_id_for_turn(
-                    workflow_id, m.agent_id, m.conversation_id, m.turn))
+                node_id = current_id(node_for(m))
                 if node_id is None:
                     continue
                 found.append(node_id)
