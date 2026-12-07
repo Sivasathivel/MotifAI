@@ -1611,6 +1611,7 @@ class MemoryStore:
         query: str,
         limit: int = 3,
         min_similarity: Optional[float] = None,
+        also_agents: Sequence[str] = (),
     ) -> List[SearchHit]:
         """The nodes most relevant to ``query``, from keyword and vector search.
 
@@ -1623,14 +1624,19 @@ class MemoryStore:
         that weak matches do not fill the results (``None`` keeps every match).  The
         right value depends on the embedding model.  Keyword matches are not affected.
 
+        ``also_agents`` searches the nodes and messages of other agents of the workflow too (a
+        shared graph); each hit's ``node.agent_id`` says whose it is.  The backend is asked once
+        per agent, so its protocol does not change.
+
         Does not flush, so very recent writes may be missing.  If vector search
         fails or exceeds ``vector_timeout``, only keyword results are used.
         """
         query = query.strip()
         if not query or limit <= 0:
             return []
+        agents = [agent_id] + [a for a in dict.fromkeys(also_agents) if a != agent_id]
         candidates = max(limit * 4, 10)
-        vector_query = self._start_vector_query(workflow_id, agent_id, query, candidates)
+        vector_query = self._start_vector_query(workflow_id, agents, query, candidates)
 
         resolved: Dict[str, Optional[StateNode]] = {}
 
@@ -1659,7 +1665,7 @@ class MemoryStore:
             found = []
             for m in messages:
                 node_id = current_id(self.backend.node_id_for_turn(
-                    workflow_id, agent_id, m.conversation_id, m.turn))
+                    workflow_id, m.agent_id, m.conversation_id, m.turn))
                 if node_id is None:
                     continue
                 found.append(node_id)
@@ -1671,17 +1677,16 @@ class MemoryStore:
                                                    m.similarity)
             return found
 
-        node_ids = [
-            current_id(n.node_id)
-            for n in self.backend.search_nodes(workflow_id, agent_id, query, candidates)
-        ]
-        message_ids = ids_for_messages(
-            self.backend.search_messages(workflow_id, agent_id, query, candidates)
-        )
-        keyword = [
-            node_id for node_id, _ in
-            _rank_fusion([[i for i in node_ids if i is not None], message_ids])
-        ]
+        rankings: List[List[str]] = []
+        for name in agents:
+            node_ids = [
+                current_id(n.node_id)
+                for n in self.backend.search_nodes(workflow_id, name, query, candidates)
+            ]
+            rankings.append([i for i in node_ids if i is not None])
+            rankings.append(ids_for_messages(
+                self.backend.search_messages(workflow_id, name, query, candidates)))
+        keyword = [node_id for node_id, _ in _rank_fusion(rankings)]
         vector_messages = self._finish_vector_query(vector_query)
         if min_similarity is not None:
             vector_messages = [
@@ -1705,7 +1710,7 @@ class MemoryStore:
         return hits[:limit]
 
     def _start_vector_query(
-        self, workflow_id: str, agent_id: str, query: str, limit: int
+        self, workflow_id: str, agents: Sequence[str], query: str, limit: int
     ) -> Optional[_VectorQuery]:
         if self._embedder is None:
             return None
@@ -1722,7 +1727,13 @@ class MemoryStore:
                         self._query_cache[query] = vector
                         while len(self._query_cache) > _QUERY_CACHE_SIZE:
                             self._query_cache.popitem(last=False)
-                return self.backend.vector_search(workflow_id, agent_id, vector, limit)
+                found: List[MessageRecord] = []
+                for name in agents:
+                    found.extend(self.backend.vector_search(workflow_id, name, vector, limit))
+                if len(agents) > 1:             # one ranking over every agent, nearest first
+                    found.sort(key=lambda m: -(m.similarity if m.similarity is not None else 0.0))
+                    found = found[:limit]
+                return found
             finally:
                 self._query_slots.release()
 

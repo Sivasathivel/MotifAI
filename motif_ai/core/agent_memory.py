@@ -27,7 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
@@ -38,7 +38,7 @@ from motif_ai.core.memory import (
     StateNode,
     strip_control_blocks,
 )
-from motif_ai.core.exceptions import PoisonTurnError, ToolOutcomeUnknownError
+from motif_ai.core.exceptions import PoisonTurnError, ToolOutcomeUnknownError, WorkflowError
 from motif_ai.core.maintenance import (
     MaintenanceConfig,
     MaintenanceDaemon,
@@ -126,6 +126,11 @@ class MemoryConfig:
         process had never stopped.  ``None`` (default): on for the durable store the SDK creates,
         off for ``store`` you pass.  ``clear_history()`` starts a new conversation that is
         resumed in its turn.
+    search_scope:
+        Whose notes an agent searches before a call.  ``"agent"`` (default): its own.
+        ``"graph"``: also those of the other agents that share its state graph (see ``graph``);
+        a note found that way is shown as ``(from <agent>)``.  The cost is one more search per
+        agent in the graph.
     max_attempts:
         A turn whose input was stored but whose reply never arrived because the process stopped
         is finished when the same input is sent again (without the caller doing anything else).
@@ -153,6 +158,7 @@ class MemoryConfig:
     fsync: str = "never"
     resume: Optional[bool] = None
     max_attempts: int = 2
+    search_scope: str = "agent"
 
     @property
     def resumes(self) -> bool:
@@ -163,6 +169,8 @@ class MemoryConfig:
             raise ValueError('fsync must be "never" or "commit"')
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+        if self.search_scope not in ("agent", "graph"):
+            raise ValueError('search_scope must be "agent" or "graph"')
         if self.token_budget < 0 or self.raw_turns < 0:
             raise ValueError("token_budget and raw_turns must not be negative")
         if self.hot_node_cap < 1:
@@ -230,6 +238,7 @@ class PreparedTurn:
     tool_pool: Dict[str, List[str]] = field(default_factory=dict)   # results of an interrupted run
     tool_unknown: Dict[str, str] = field(default_factory=dict)      # asked, result never stored
     tools_journaled: bool = False   # tool messages were stored as they happened
+    refs: List[Dict[str, str]] = field(default_factory=list)   # nodes this turn points to
 
 
 def _tool_key(name: str, arguments: Any) -> str:
@@ -377,6 +386,7 @@ class AgentMemory:
         self.config = config
         self._lock = threading.Lock()
         self._warned_budget = False
+        self._warned_refs = False
         self._warned_commit = False
         self._store_had_data: Optional[bool] = None
         self._pending: List[PendingTurn] = []
@@ -544,13 +554,48 @@ class AgentMemory:
     # Before the call
     # ------------------------------------------------------------------
 
-    def prepare(self, user_input: str, base_prompt: str, tag: Optional[str] = None) -> PreparedTurn:
+    def prepare(self, user_input: str, base_prompt: str, tag: Optional[str] = None,
+                refs: Optional[List[Dict[str, str]]] = None) -> PreparedTurn:
         store = self._get_store()  # raises if the store cannot start: a configuration error
         self._register_for_maintenance(store)
         self._ensure_resumed(store)
+        # Before anything is stored: a reference that cannot be resolved leaves no trace.
+        ref_nodes = self._resolve_refs(refs or [], store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
         with self._foreground():
-            return self._prepare(store, user_input, base_prompt, tag)
+            return self._prepare(store, user_input, base_prompt, tag, ref_nodes)
+
+    def latest_ref(self) -> Optional[Dict[str, str]]:
+        """A reference to this agent's newest node, or ``None`` if it has none yet.  Never waits
+        for a state block that is still arriving: it points to the node as it is now."""
+        store = self._get_store()
+        self._register_for_maintenance(store)
+        self._ensure_resumed(store)
+        with self._lock:
+            head = self.head
+        return None if head is None else {"agent_id": self.agent_id, "node_id": head.node_id}
+
+    def _resolve_refs(self, refs: List[Dict[str, str]], store: MemoryStore) -> List[StateNode]:
+        """The nodes the references point to, as they are now (a node that was merged is
+        followed to the node that holds it).  Looks in memory first and never waits for a state
+        block.  Raises :class:`WorkflowError` for one that cannot be found."""
+        found: Dict[str, StateNode] = {}
+        for ref in refs:
+            node_id = ref["node_id"]
+            node = self.shared_graph.get(node_id) or store.get_node(self.workflow_id, node_id)
+            seen: Set[str] = set()
+            while node is not None and node.status == "merged" and node.node_id not in seen:
+                seen.add(node.node_id)
+                node = (self.shared_graph.get(node.merged_into) if node.merged_into else None) \
+                    or (store.get_node(self.workflow_id, node.merged_into)
+                        if node.merged_into else None)
+            if node is None or node.status == "merged":
+                raise WorkflowError(
+                    f"Reference to node {node_id!r} of agent {ref.get('agent_id')!r} cannot be "
+                    f"resolved in workflow {self.workflow_id!r} (references stay inside one "
+                    "workflow; across workflows needs AgentOS).")
+            found.setdefault(node.node_id, node)
+        return list(found.values())
 
     def tagged_reply(self, tag: str) -> Optional[str]:
         """The reply already stored for an episode ``tag`` (the visible text), or ``None``.
@@ -566,7 +611,7 @@ class AgentMemory:
         return None if reply is None else strip_control_blocks(reply)
 
     def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str,
-                 tag: Optional[str] = None) -> PreparedTurn:
+                 tag: Optional[str] = None, ref_nodes: Sequence[StateNode] = ()) -> PreparedTurn:
         recovered = False
         resumed_open: Optional[Dict[str, Any]] = None
         abandoned: Optional[Dict[str, Any]] = None
@@ -608,7 +653,7 @@ class AgentMemory:
                 stored.append(MessageRecord(
                     self.workflow_id, self.agent_id, conversation_id, turn, "episode_tag", tag))
             self._commit([], stored)
-        shown = {node.node_id for node in hot}
+        shown = {node.node_id for node in hot} | {node.node_id for node in ref_nodes}
         with self._lock:
             # nodes folded into a hot node but not yet written (the newest few: bounded work)
             shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
@@ -616,7 +661,7 @@ class AgentMemory:
         if self.config.pre_retrieval and search_worthwhile and not store.is_empty:
             retrieved, found = self._retrieve(store, user_input, shown, turn)
             shown |= found
-        memory_text = self._render(hot, variables, retrieved, head, turn)
+        memory_text = self._render(hot, variables, retrieved, head, turn, ref_nodes)
         prompt = f"{base_prompt}\n\n{memory_text}" if memory_text and base_prompt else (
             memory_text or base_prompt)
         prompt = add_state_instruction(prompt, self.config.protocol)
@@ -634,7 +679,8 @@ class AgentMemory:
         return PreparedTurn(
             turn, conversation_id, user_input, prompt, context, shown, user_stored=True,
             tool_pool=resumed_open["pool"] if resumed_open else {},
-            tool_unknown=resumed_open["unknown"] if resumed_open else {})
+            tool_unknown=resumed_open["unknown"] if resumed_open else {},
+            refs=[{"agent_id": n.agent_id, "node_id": n.node_id} for n in ref_nodes])
 
     def _retrieve(
         self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
@@ -643,10 +689,12 @@ class AgentMemory:
         if self.config.retrieval_limit == 0:
             return [], set()
         try:
+            others = [a for a in self.shared_graph.agents() if a != self.agent_id] \
+                if self.config.search_scope == "graph" else []
             hits = store.search(
                 self.workflow_id, self.agent_id, query,
                 limit=self.config.retrieval_limit + min(len(exclude), self.config.hot_node_cap + 2),
-                min_similarity=self.config.min_similarity)
+                min_similarity=self.config.min_similarity, also_agents=others)
             lines: List[str] = []
             ids: Set[str] = set()
             for hit in hits:
@@ -667,6 +715,8 @@ class AgentMemory:
                         else "- earlier in this conversation"
                 else:
                     line = _node_line(node, (), turn, self.config.maintenance)
+                    if node.agent_id != self.agent_id:
+                        line = line.replace("- ", f"- (from {node.agent_id}) ", 1)
                     # The user's own words are what the search matched on, and the model's
                     # summary may have left a detail out.  A node that has absorbed others covers
                     # many turns, so quote the messages that matched, not the first of its range.
@@ -674,7 +724,7 @@ class AgentMemory:
                     if not said and node.turn_start == node.turn_end:
                         said = [
                             m.content for m in store.backend.get_messages(
-                                self.workflow_id, self.agent_id, node.conversation_id,
+                                self.workflow_id, node.agent_id, node.conversation_id,
                                 node.turn_start, node.turn_end)
                             if m.role == "user" and m.content
                         ]
@@ -716,11 +766,12 @@ class AgentMemory:
         retrieved: List[str],
         head: Optional[StateNode],
         now_turn: Optional[int] = None,
+        refs: Sequence[StateNode] = (),
     ) -> str:
         """The memory section, within the token budget.
 
-        Order of priority: pinned variables (always), the current goal, the newest
-        hot nodes, then retrieved older nodes.
+        Order of priority: pinned variables (always), referenced nodes (always: the caller asked
+        for them), the current goal, the newest hot nodes, then retrieved older nodes.
         """
         budget = self.config.token_budget
         pinned = {k: v for k, v in variables.items()
@@ -738,6 +789,17 @@ class AgentMemory:
                 logger.warning(
                     "Pinned variables of agent %r use about %d tokens, over the memory budget "
                     "of %d; they are kept anyway.", self.agent_id, used, budget)
+        if refs:
+            lines = [_node_line(node, (), now_turn, self.config.maintenance).replace(
+                "- ", f"- (from {node.agent_id}) ", 1) for node in refs]
+            text = "Referenced notes (you were pointed to these for this turn):\n" + "\n".join(lines)
+            sections.append(text)
+            used += estimate_tokens(text)
+            if used > budget and not self._warned_refs:
+                self._warned_refs = True
+                logger.warning(
+                    "The notes referenced for agent %r use about %d tokens in all, over the "
+                    "memory budget of %d; they are kept anyway.", self.agent_id, used, budget)
         if head is not None and head.intent:
             text = f"Current goal: {_show(head.intent)}"
             if used + estimate_tokens(text) <= budget:
@@ -805,6 +867,7 @@ class AgentMemory:
             parsed, workflow_id=self.workflow_id, agent_id=self.agent_id,
             conversation_id=prepared.conversation_id, turn_start=prepared.turn,
             parent=parent, known_variables=known, config=self.config.protocol)
+        node.refs = list(prepared.refs)
 
         def record(role: str, content: Optional[str], **extra: Any) -> MessageRecord:
             return MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id,
@@ -857,6 +920,7 @@ class AgentMemory:
             ParsedReply(text, None, []), workflow_id=self.workflow_id, agent_id=self.agent_id,
             conversation_id=prepared.conversation_id, turn_start=prepared.turn,
             parent=parent, known_variables=known, config=self.config.protocol)
+        node.refs = list(prepared.refs)
         records = [] if prepared.user_stored else [MessageRecord(
             self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn, "user",
             prepared.user_input)]
@@ -911,6 +975,7 @@ class AgentMemory:
                 parent=pending.parent, known_variables=pending.known,
                 config=self.config.protocol)
             final.node_id = node.node_id  # a new version of the same node
+            final.refs = list(prepared.refs)
             with self._lock:              # keep what was folded into the provisional node
                 final = self._refold(final)
                 self._dirty.discard(final.node_id)    # it is written just below

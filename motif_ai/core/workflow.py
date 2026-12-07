@@ -43,7 +43,7 @@ import threading
 import time
 import tracemalloc
 import weakref
-from typing import Any, AsyncIterator, Dict, Generator, List, Optional
+from typing import Any, AsyncIterator, Dict, Generator, List, Optional, Sequence
 
 from motif_ai.core.agent_memory import (
     DEFAULT_MEMORY,
@@ -280,7 +280,8 @@ class Workflow:
             raise AgentRegistrationError(agent.name, self.name)
         state = AgentState(agent)
         if self.memory_config is not None:
-            if self.memory_config.graph == "workflow":
+            scope = getattr(agent, "graph", None) or self.memory_config.graph
+            if scope == "workflow":
                 graph = self._shared_graph
             else:
                 graph = self._agent_graphs[agent.name] = WorkflowGraph(self.name, "agent")
@@ -353,15 +354,18 @@ class Workflow:
         """The state graph an agent is in (``MemoryConfig.graph``).
 
         With ``graph="workflow"`` (the default) this is the one graph all agents share, whatever
-        the name; with ``"agent"`` each agent has its own, and a name is required.
+        the name; with ``"agent"`` each agent has its own, and a name is required.  An
+        ``AgentNode(..., graph=...)`` overrides this for that agent: naming it gives its own
+        graph.
         """
         if self.memory_config is None:
             raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+        state = self.agent_states.get(agent_name) if agent_name is not None else None
+        if state is not None and state.memory is not None:
+            return state.memory.shared_graph        # the graph this agent is actually in
         if self.memory_config.graph == "workflow":
             return self._shared_graph
-        if agent_name is None or agent_name not in self._agent_graphs:
-            raise WorkflowError("Name an agent: this workflow keeps one state graph per agent.")
-        return self._agent_graphs[agent_name]
+        raise WorkflowError("Name an agent: this workflow keeps one state graph per agent.")
 
     def run_maintenance(self, agent_name: Optional[str] = None) -> Dict[str, Any]:
         """Run memory maintenance now, for one agent or all, and return what each pass did.
@@ -381,6 +385,33 @@ class Workflow:
             self._memory_store.flush()
         return report
 
+    def latest_node(self, agent_name: str) -> Optional[Dict[str, str]]:
+        """A reference to an agent's newest node, to pass in ``send(..., refs=[...])`` to another
+        agent; ``None`` if it has none yet.  It points to the node as it is now (a state block
+        that is still arriving is not waited for)."""
+        state = self._get_agent_state(agent_name)
+        if state.memory is None:
+            raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+        return state.memory.latest_ref()
+
+    def _expand_refs(self, refs: Optional[Sequence[Any]]) -> List[Dict[str, str]]:
+        """References as ``{"agent_id", "node_id"}``: an agent's name means its newest node, a
+        node stands for itself."""
+        expanded: List[Dict[str, str]] = []
+        for ref in refs or ():
+            if isinstance(ref, str):
+                latest = self.latest_node(ref)
+                if latest is None:
+                    raise WorkflowError(f"Agent {ref!r} has no notes yet to refer to.")
+                ref = latest
+            elif isinstance(ref, StateNode):
+                ref = {"agent_id": ref.agent_id, "node_id": ref.node_id}
+            elif not (isinstance(ref, dict) and "node_id" in ref):
+                raise WorkflowError(
+                    "A reference is an agent name, a node, or {'agent_id': ..., 'node_id': ...}.")
+            expanded.append(ref)
+        return expanded
+
     def get_memory_state(self, agent_name: str) -> Dict[str, Any]:
         """The latest state variables and beliefs of an agent, from the memory store."""
         state = self._get_agent_state(agent_name)
@@ -397,6 +428,8 @@ class Workflow:
         agent_name: str,
         user_input: str,
         _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
     ) -> Message:
         """Send a message to a named agent and return the reply.
 
@@ -408,8 +441,14 @@ class Workflow:
             Name of a registered :class:`~motif_ai.core.nodes.AgentNode`.
         user_input:
             The user-turn text to send.
+        refs:
+            Notes of other agents of this workflow to put in front of this agent for this turn:
+            an agent's name (its newest note), a node from :meth:`latest_node`, or a
+            ``StateNode``.  They are shown in their own section, always, and count against the
+            memory budget.  Only within one workflow.
         """
         state = self._get_agent_state(agent_name)
+        refs = self._expand_refs(refs) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         if tag is not None:
             # Inside an episode round that is being run again after a restart: this call was
@@ -431,7 +470,7 @@ class Workflow:
 
         prepared = None
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
@@ -503,14 +542,18 @@ class Workflow:
         agent_name: str,
         user_input: str,
         _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
     ) -> Message:
         """Async variant of :meth:`send` with full tool-use loop support.
 
         Identical to :meth:`send` except that
         :meth:`~motif_ai.core.nodes.AgentNode.execute_async` is called,
-        which resolves tool calls when the agent has a ``toolset`` configured.
+        which resolves tool calls when the agent has a ``toolset`` configured.  ``refs`` as for
+        :meth:`send`.
         """
         state = self._get_agent_state(agent_name)
+        refs = (await asyncio.to_thread(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         if tag is not None:
             stored = await asyncio.to_thread(state.memory.tagged_reply, tag)
@@ -531,7 +574,7 @@ class Workflow:
         prepared = None
         transcript: List[Message] = []
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
@@ -679,6 +722,8 @@ class Workflow:
         agent_name: str,
         user_input: str,
         _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
     ) -> Generator[str, None, Message]:
         """Like :meth:`send`, but yields the reply as it is written.
 
@@ -689,11 +734,12 @@ class Workflow:
         """
         state = self._get_agent_state(agent_name)
         if not state.agent.can_stream:
-            message = self.send(agent_name, user_input, _parent_span_id)
+            message = self.send(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
             return message
 
+        refs = self._expand_refs(refs) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
@@ -709,7 +755,7 @@ class Workflow:
                     yield piece
                 response = Message(role="assistant", content="".join(parts))
             else:
-                prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
+                prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
                 pieces: "queue.Queue[Any]" = queue.Queue()
                 reader = self._open_reader(
                     state, prepared, state.memory.config.protocol.recall, on_text=pieces.put)
@@ -744,15 +790,18 @@ class Workflow:
         agent_name: str,
         user_input: str,
         _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
     ) -> AsyncIterator[str]:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
         state = self._get_agent_state(agent_name)
         if not state.agent.can_stream:
-            message = await self.send_async(agent_name, user_input, _parent_span_id)
+            message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
             return
 
+        refs = (await asyncio.to_thread(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
@@ -784,7 +833,7 @@ class Workflow:
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = await asyncio.to_thread(
-                    state.memory.prepare, user_input, state.agent.system_prompt, tag)
+                    state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
                 reader, pieces = open_reader(prepared, state.memory.config.protocol.recall)
                 while (piece := await pieces.get()) is not done:
                     yield piece

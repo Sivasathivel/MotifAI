@@ -148,6 +148,48 @@ def timed(function, arguments):
     return samples
 
 
+def cross_agent(embedder, agents=("a", "b", "c"), filler_per_fact=4):
+    """The same facts spread over several agents; an agent that heard none of them searches
+    across the graph (``also_agents``).  Shows what the wider search finds, and what it costs."""
+    with tempfile.TemporaryDirectory() as directory:
+        with MemoryStore(f"{directory}/graph.db", embedder=embedder, vector_timeout=None) as store:
+            turns = {agent: 0 for agent in agents}
+            expected = {}
+
+            def add(agent, text):
+                node = StateNode("wf", agent, conversation_id=f"c-{agent}",
+                                 turn_start=turns[agent], turn_end=turns[agent])
+                store.commit(nodes=[node], messages=[
+                    MessageRecord("wf", agent, f"c-{agent}", turns[agent], "user", text),
+                    MessageRecord("wf", agent, f"c-{agent}", turns[agent], "assistant", "Noted.")])
+                turns[agent] += 1
+                return node.node_id
+
+            for index, (fact, _) in enumerate(CASES):
+                agent = agents[index % len(agents)]
+                expected[index] = add(agent, fact)
+                for offset in range(filler_per_fact):
+                    add(agent, FILLER[(index * filler_per_fact + offset) % len(FILLER)])
+            store.wait_for_embeddings(120)
+
+            def asked(who, also):
+                return lambda q: [h.node.node_id for h in store.search(
+                    "wf", who, q, limit=3, also_agents=also)]
+
+            print(f"\n{len(CASES)} questions, the facts spread over {len(agents)} agents")
+            print("  the asker's own notes    " + recall(asked("a", ()), expected)
+                  + "   (agent a: its third of the facts)")
+            print("  whole graph, new asker   " + recall(asked("q", agents), expected))
+            print("  whole graph, agent a     " + recall(asked("a", agents[1:]), expected))
+            questions = [q for _, q in CASES] * 3
+            print("  search cost by agents searched")
+            for count in range(len(agents) + 1):
+                also = agents[:count]
+                print(f"    {count + 1} agent(s)            " + percentiles(timed(
+                    lambda q: store.search("wf", "q", q, limit=3, also_agents=also),
+                    [q + " please" for q in questions])))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model-dir", help="model directory (default: bundled model)")
@@ -184,6 +226,7 @@ def main():
                     print(f"    missed: {question!r} -> {fact!r}")
 
             identifier_recall(store, embedder)
+            cross_agent(embedder)
 
             questions = [q for _, q in CASES] * 5
             print("\nlatency")
