@@ -197,6 +197,22 @@ class AgentNode(BaseNode):
             )
         return await self._tool_clients[client_name].call_tool(tool_name, arguments)
 
+    def tool_has_effects(self, tool_name: str) -> bool:
+        """Whether a tool is marked as having effects (a payment, an email, a write).
+
+        Mark them in the toolset entry: ``{"name": "bank", ..., "effects": ["transfer"]}`` for
+        some tools of a server, or ``"effects": "all"``.  When an interrupted turn is finished
+        after a restart, a tool with effects is never called again for a request that was
+        already answered: the recorded result is used.  A tool that is not marked is taken to
+        be read-only and is simply called again.
+        """
+        owner = self._tool_owner.get(tool_name)
+        for config in self.toolset:
+            if config.get("name") == owner:
+                marked = config.get("effects", ())
+                return marked == "all" or tool_name in marked
+        return False
+
     async def close(self) -> None:
         """Close all cached tool-client connections."""
         for client in self._tool_clients.values():
@@ -292,13 +308,16 @@ class AgentNode(BaseNode):
         *,
         system_prompt: Optional[str] = None,
         transcript: Optional[List[Message]] = None,
+        tool_journal: Any = None,
         **kwargs: Any,
     ) -> Message:
         """Run the agent asynchronously with a full tool-use loop.
 
         ``system_prompt`` replaces :attr:`system_prompt` for this call only.  When
         ``transcript`` is a list, the messages exchanged during the tool-use loop
-        (assistant tool requests and tool results) are appended to it.
+        (assistant tool requests and tool results) are appended to it.  ``tool_journal`` (given
+        by the workflow when memory is on) stores each request and result as it happens, and
+        answers a repeated request for a tool with effects from the record.
 
         When no toolset is configured the behaviour is identical to
         :meth:`execute` but runs inside the event loop.  When a toolset is
@@ -337,8 +356,17 @@ class AgentNode(BaseNode):
             messages.append(requested)
             if transcript is not None:
                 transcript.append(requested)
+            if tool_journal is not None:        # before any call runs: what is about to be asked
+                tool_journal.request(response.content, [
+                    (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls])
             for req in response.tool_calls:
-                result = await self.invoke_tool(req.tool_name, req.arguments)
+                result = None
+                if tool_journal is not None and self.tool_has_effects(req.tool_name):
+                    result = tool_journal.lookup(req.tool_name, req.arguments)
+                if result is None:
+                    result = await self.invoke_tool(req.tool_name, req.arguments)
+                if tool_journal is not None:
+                    tool_journal.result(req.tool_call_id, result)
                 answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
                 messages.append(answered)
                 if transcript is not None:

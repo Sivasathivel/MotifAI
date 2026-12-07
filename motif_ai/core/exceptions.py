@@ -163,5 +163,14 @@ class PoisonTurnError(WorkflowError):
     """
 
 
+class ToolOutcomeUnknownError(WorkflowError):
+    """A tool that has effects may or may not have run before the process stopped.
+
+    Raised when an interrupted turn is finished and its model asks for the same tool with the same
+    arguments again: the SDK has no result recorded for it, so it cannot tell whether the effect
+    (a payment, an email) already happened, and it will not guess.  Check, then send again.
+    """
+
+
 class MemoryStoreError(MotifError):
     """Raised when agent memory cannot be opened, written or read."""

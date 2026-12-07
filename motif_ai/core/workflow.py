@@ -532,10 +532,12 @@ class Workflow:
                     state, agent_name, prepared, span_id, _parent_span_id, start)
                 early = True
             elif prepared is not None:
+                tool_journal = state.memory.tool_journal(prepared) if state.agent.toolset else None
                 response = await state.agent.execute_async(
                     context=context, system_prompt=prepared.system_prompt,
-                    transcript=transcript)
-                response, prepared = await self._recall_async(state, prepared, response, transcript)
+                    transcript=transcript, tool_journal=tool_journal)
+                response, prepared = await self._recall_async(
+                    state, prepared, response, transcript, tool_journal)
             else:
                 response = await state.agent.execute_async(context=context)
         except Exception as exc:
@@ -646,15 +648,17 @@ class Workflow:
         return state.agent.execute(
             context=prepared.context, system_prompt=prepared.system_prompt), prepared
 
-    async def _recall_async(self, state, prepared, response, transcript):
+    async def _recall_async(self, state, prepared, response, transcript, tool_journal=None):
         query = parse_recall_request(response.content, state.memory.config.protocol)
         if query is None:
             return response, prepared
         prepared = state.memory.recall_turn(prepared, query)
         transcript.clear()
+        if tool_journal is not None:
+            tool_journal.restart()
         return await state.agent.execute_async(
             context=prepared.context, system_prompt=prepared.system_prompt,
-            transcript=transcript), prepared
+            transcript=transcript, tool_journal=tool_journal), prepared
 
     def stream(
         self,

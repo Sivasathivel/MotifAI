@@ -419,7 +419,7 @@ def test_tool_messages_are_stored_with_the_turn():
     wf.agent.get_tool_schemas, wf.agent.invoke_tool = schemas, invoke
     reply = asyncio.run(wf.send_async("A", "use the tool"))
     assert reply.content == "Found it."
-    stored = wf.memory_store.get_messages("wf", "A")
+    stored = [m for m in wf.memory_store.get_messages("wf", "A") if m.role != "tool_request"]
     assert [(m.role, m.content, m.tool_call_id) for m in stored] == [
         ("user", "use the tool", None),
         ("tool_call", "looking it up", None),

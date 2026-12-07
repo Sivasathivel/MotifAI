@@ -601,7 +601,12 @@ class SQLiteBackend:
                       (workflow_id, agent_id, conversation, last)):
             return None
         user_input = next(content for role, content in rows if role == "user")
-        return {"turn": last, "input": user_input, "attempts": 1 + roles.count("turn_attempt")}
+        tools = [(r[0], r[1], r[2]) for r in self._read(
+            "SELECT role, content, tool_call_id FROM messages WHERE workflow_id = ? AND "
+            "agent_id = ? AND conversation_id = ? AND turn = ? AND role IN ('tool_request', "
+            "'tool') ORDER BY seq", (workflow_id, agent_id, conversation, last))]
+        return {"turn": last, "input": user_input, "attempts": 1 + roles.count("turn_attempt"),
+                "tools": tools}
 
     def set_relevance(self, rows: Sequence[tuple]) -> None:
         """Store derived relevance: ``(workflow_id, agent_id, node_id, relevance,

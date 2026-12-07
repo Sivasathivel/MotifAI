@@ -35,7 +35,7 @@ from motif_ai.core.memory import (
     StateNode,
     strip_control_blocks,
 )
-from motif_ai.core.exceptions import PoisonTurnError
+from motif_ai.core.exceptions import PoisonTurnError, ToolOutcomeUnknownError
 from motif_ai.core.maintenance import (
     MaintenanceConfig,
     MaintenanceDaemon,
@@ -224,6 +224,74 @@ class PreparedTurn:
     shown_ids: Set[str] = field(default_factory=set)   # nodes already in the prompt
     recalls: List[str] = field(default_factory=list)   # recall queries made during this turn
     user_stored: bool = False   # the input is already in the store (it is stored before the call)
+    tool_pool: Dict[str, List[str]] = field(default_factory=dict)   # results of an interrupted run
+    tool_unknown: Dict[str, str] = field(default_factory=dict)      # asked, result never stored
+    tools_journaled: bool = False   # tool messages were stored as they happened
+
+
+def _tool_key(name: str, arguments: Any) -> str:
+    return name + "\0" + json.dumps(arguments, sort_keys=True, default=str)
+
+
+class ToolJournal:
+    """Stores the tool requests and results of one turn as they happen.
+
+    The request (every call of a model message, with its arguments) is stored before any of them
+    runs, and each result right after its call.  After a stop in the middle of the turn this is
+    what lets the SDK know which tool calls were answered.  For a tool with effects, a request
+    that comes again in the finished turn is answered from the record, once per recorded
+    result; a request with no result recorded raises ``ToolOutcomeUnknownError``.
+    """
+
+    def __init__(self, memory: "AgentMemory", prepared: PreparedTurn) -> None:
+        self._memory = memory
+        self._prepared = prepared
+        self._pool = {k: list(v) for k, v in prepared.tool_pool.items()}
+        self._unknown = dict(prepared.tool_unknown)
+        self._ids: Dict[str, str] = {}                  # tool_call_id -> key
+        self._made: List[Tuple[str, str]] = []          # (key, result) of this run
+        prepared.tools_journaled = True
+
+    def _record(self, role: str, content: Optional[str], **extra: Any) -> MessageRecord:
+        p = self._prepared
+        return MessageRecord(self._memory.workflow_id, self._memory.agent_id, p.conversation_id,
+                             p.turn, role, content, **extra)
+
+    def request(self, text: Optional[str], calls: List[Tuple[str, str, Any]]) -> None:
+        for call_id, name, arguments in calls:
+            self._ids[call_id] = _tool_key(name, arguments)
+        listed = json.dumps([{"id": i, "name": n, "arguments": a} for i, n, a in calls],
+                            default=str)
+        self._memory._commit([], [self._record("tool_call", text),
+                                  self._record("tool_request", listed)])
+
+    def result(self, call_id: str, content: Optional[str]) -> None:
+        key = self._ids.get(call_id)
+        if key is not None:
+            self._made.append((key, content if isinstance(content, str) else str(content)))
+        self._memory._commit([], [self._record("tool", content, tool_call_id=call_id)])
+
+    def lookup(self, name: str, arguments: Any) -> Optional[str]:
+        """The recorded result for a request that was answered before, used once; ``None`` if
+        there is none (the tool is called)."""
+        key = _tool_key(name, arguments)
+        if self._pool.get(key):
+            return self._pool[key].pop(0)
+        if key in self._unknown:
+            del self._unknown[key]
+            raise ToolOutcomeUnknownError(
+                f"Agent {self._memory.agent_id!r} asked the tool {name!r} with "
+                f"{json.dumps(arguments, default=str)} before the process stopped, and no result "
+                "was recorded, so it is not known whether it ran. The SDK does not repeat a tool "
+                "with effects on a guess: check what happened, then send the input again.")
+        return None
+
+    def restart(self) -> None:
+        """The model is asked again in the same turn (the recall retry): what this run already
+        got answered is used again, not called again."""
+        for key, result in self._made:
+            self._pool.setdefault(key, []).append(result)
+        self._made = []
 
 
 @dataclass
@@ -394,7 +462,31 @@ class AgentMemory:
             self._mark_turn(self.conversation_id, open_turn["turn"], "turn_failed",
                             f"gave up after {open_turn['attempts']} attempt(s)")
         else:
-            self._open = open_turn
+            requested: Dict[str, str] = {}
+            answered: Dict[str, str] = {}
+            names: Dict[str, str] = {}
+            for role, content, call_id in open_turn.get("tools", []):
+                if role == "tool_request":
+                    try:
+                        for call in json.loads(content or "[]"):
+                            requested[call["id"]] = _tool_key(call["name"], call["arguments"])
+                            names[call["id"]] = f"{call['name']}({json.dumps(call['arguments'])})"
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                elif call_id is not None:
+                    answered[call_id] = content or ""
+            pool: Dict[str, List[str]] = {}
+            unknown: Dict[str, str] = {}
+            for call_id, key in requested.items():
+                if call_id in answered:
+                    pool.setdefault(key, []).append(answered[call_id])
+                else:
+                    unknown[key] = names[call_id]
+            self._open = dict(open_turn, pool=pool, unknown=unknown)
+
+    def tool_journal(self, prepared: PreparedTurn) -> ToolJournal:
+        """What ``AgentNode.execute_async`` needs to store the tool calls of this turn."""
+        return ToolJournal(self, prepared)
 
     def _mark_turn(self, conversation_id: str, turn: int, role: str, content: str) -> None:
         self._commit([], [MessageRecord(
@@ -459,6 +551,7 @@ class AgentMemory:
 
     def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str) -> PreparedTurn:
         recovered = False
+        resumed_open: Optional[Dict[str, Any]] = None
         abandoned: Optional[Dict[str, Any]] = None
         with self._lock:
             if self._gave_up is not None and user_input == self._gave_up:
@@ -470,7 +563,7 @@ class AgentMemory:
             self._gave_up = None
             if self._open is not None and user_input == self._open["input"]:
                 turn, recovered = self._open["turn"], True     # finish it, do not add another
-                self._open = None
+                resumed_open, self._open = self._open, None
             else:
                 abandoned, self._open = self._open, None
                 turn = self.turn
@@ -517,8 +610,10 @@ class AgentMemory:
             context.append(Message(role="user", content=user_input))
             if reminder:
                 context.append(Message(role="system", content=reminder))
-        return PreparedTurn(turn, conversation_id, user_input, prompt, context, shown,
-                            user_stored=True)
+        return PreparedTurn(
+            turn, conversation_id, user_input, prompt, context, shown, user_stored=True,
+            tool_pool=resumed_open["pool"] if resumed_open else {},
+            tool_unknown=resumed_open["unknown"] if resumed_open else {})
 
     def _retrieve(
         self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
@@ -696,9 +791,9 @@ class AgentMemory:
 
         records = [] if prepared.user_stored else [record("user", prepared.user_input)]
         records.extend(record("recall", query) for query in prepared.recalls)
-        for message in transcript or ():
+        for message in () if prepared.tools_journaled else (transcript or ()):
             # The model's tool requests get their own role, so they do not show up in the
-            # conversation history or get embedded.
+            # conversation history or get embedded.  (Journaled ones were stored as they happened.)
             role = "tool_call" if message.role == "assistant" else message.role
             records.append(record(role, message.content, tool_call_id=message.tool_call_id))
         records.append(record("assistant", raw, call_id=call_id))
