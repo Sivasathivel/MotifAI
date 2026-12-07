@@ -68,3 +68,22 @@ def test_retrieval_does_not_block_the_event_loop(monkeypatch):
 
     assert asyncio.run(main()) >= 15      # a blocked loop would tick about once
     wf.close_sync()
+
+
+def test_batched_turn_lookup_gives_the_same_nodes_as_one_at_a_time(tmp_path):
+    import random
+    rng = random.Random(7)
+    with MemoryStore(str(tmp_path / "t.db"), embedder=None) as store:
+        for agent in ("a", "b"):
+            for conversation in ("c1", "c2"):
+                for _ in range(25):
+                    start = rng.randint(0, 40)
+                    node = StateNode("wf", agent, conversation_id=conversation,
+                                     turn_start=start, turn_end=start + rng.randint(0, 6))
+                    store.commit(nodes=[node])
+        store.flush()
+        keys = [(a, c, t) for a in ("a", "b") for c in ("c1", "c2", "c3") for t in range(-1, 50)]
+        batched = store.backend.node_ids_for_turns("wf", keys + keys[:20])
+        for agent, conversation, turn in keys:
+            assert batched[(agent, conversation, turn)] == store.backend.node_id_for_turn(
+                "wf", agent, conversation, turn)
