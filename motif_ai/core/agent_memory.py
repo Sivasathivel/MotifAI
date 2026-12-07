@@ -35,6 +35,7 @@ from motif_ai.core.memory import (
     StateNode,
     strip_control_blocks,
 )
+from motif_ai.core.exceptions import PoisonTurnError
 from motif_ai.core.maintenance import (
     MaintenanceConfig,
     MaintenanceDaemon,
@@ -122,6 +123,12 @@ class MemoryConfig:
         process had never stopped.  ``None`` (default): on for the durable store the SDK creates,
         off for ``store`` you pass.  ``clear_history()`` starts a new conversation that is
         resumed in its turn.
+    max_attempts:
+        A turn whose input was stored but whose reply never arrived because the process stopped
+        is finished when the same input is sent again (without the caller doing anything else).
+        After this many attempts in all, the SDK gives up on it: the turn is marked failed, and
+        sending the same input again raises :class:`~motif_ai.core.exceptions.PoisonTurnError`
+        once, so a crash loop under a supervisor ends.
     """
 
     token_budget: int = 1500
@@ -142,6 +149,7 @@ class MemoryConfig:
     durable: bool = True
     fsync: str = "never"
     resume: Optional[bool] = None
+    max_attempts: int = 2
 
     @property
     def resumes(self) -> bool:
@@ -150,6 +158,8 @@ class MemoryConfig:
     def __post_init__(self) -> None:
         if self.fsync not in ("never", "commit"):
             raise ValueError('fsync must be "never" or "commit"')
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
         if self.token_budget < 0 or self.raw_turns < 0:
             raise ValueError("token_budget and raw_turns must not be negative")
         if self.hot_node_cap < 1:
@@ -213,6 +223,7 @@ class PreparedTurn:
     context: List[Message]
     shown_ids: Set[str] = field(default_factory=set)   # nodes already in the prompt
     recalls: List[str] = field(default_factory=list)   # recall queries made during this turn
+    user_stored: bool = False   # the input is already in the store (it is stored before the call)
 
 
 @dataclass
@@ -305,6 +316,8 @@ class AgentMemory:
         self._registered = False                 # with the maintenance daemon
         self._resume_lock = threading.Lock()
         self._resumed = not config.resumes       # the newest stored conversation has been taken up
+        self._open: Optional[Dict[str, Any]] = None      # a turn the last run stopped in
+        self._gave_up: Optional[str] = None      # the input of a turn that was given up on
         self._maintenance_closed = False
         self._merging = False                    # nodes leaving the hot set are merged, not dropped
         self._marks: List[StateNode] = []        # folded nodes, as `merged`, not yet written
@@ -368,6 +381,35 @@ class AgentMemory:
                     self.workflow_id, self.agent_id, conversation_id, 0, "conversation_start", None)])
         self._resumed = True
 
+    def _take_up_open_turn(self, open_turn: Optional[Dict[str, Any]]) -> None:
+        """The last run stopped in the middle of a turn.  Nothing is run now (no one is waiting
+        for a reply); when the same input is sent again the turn is finished instead of added
+        twice.  A turn that has used up its attempts is given up."""
+        if open_turn is None:
+            return
+        if open_turn["attempts"] >= self.config.max_attempts:
+            logger.warning("Agent %r: turn %d was interrupted %d time(s); giving up on it.",
+                           self.agent_id, open_turn["turn"], open_turn["attempts"])
+            self._gave_up = open_turn["input"]
+            self._mark_turn(self.conversation_id, open_turn["turn"], "turn_failed",
+                            f"gave up after {open_turn['attempts']} attempt(s)")
+        else:
+            self._open = open_turn
+
+    def _mark_turn(self, conversation_id: str, turn: int, role: str, content: str) -> None:
+        self._commit([], [MessageRecord(
+            self.workflow_id, self.agent_id, conversation_id, turn, role, content[:500])])
+
+    def fail_turn(self, prepared: PreparedTurn, error: BaseException) -> None:
+        """The call for this turn failed: say so in the record, so that the turn is not taken
+        for one a stop interrupted.  Never raises."""
+        try:
+            self._mark_turn(prepared.conversation_id, prepared.turn, "turn_failed",
+                            f"{type(error).__name__}: {error}")
+        except Exception:
+            logger.debug("Could not mark turn %d of agent %r as failed", prepared.turn,
+                         self.agent_id, exc_info=True)
+
     def _ensure_resumed(self, store: MemoryStore) -> None:
         """Take up the newest stored conversation of this agent, once, before it first needs it.
 
@@ -398,6 +440,7 @@ class AgentMemory:
                                 Message(role="user", content=user),
                                 Message(role="assistant", content=strip_control_blocks(assistant))))
                     self.messages_recorded = 2 * len(self.recent)
+                self._take_up_open_turn(info.get("open_turn"))
                 logger.info("Resumed the conversation of agent %r at turn %d (%d notes).",
                             self.agent_id, self.turn, len(info["live"]))
             self._resumed = True
@@ -415,9 +458,23 @@ class AgentMemory:
             return self._prepare(store, user_input, base_prompt)
 
     def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str) -> PreparedTurn:
+        recovered = False
+        abandoned: Optional[Dict[str, Any]] = None
         with self._lock:
-            turn = self.turn
-            self.turn += 1
+            if self._gave_up is not None and user_input == self._gave_up:
+                self._gave_up = None
+                raise PoisonTurnError(
+                    f"This input interrupted agent {self.agent_id!r} on every attempt "
+                    f"({self.config.max_attempts}), and the SDK gave up on it. Send it again "
+                    "to try once more, or set it aside.")
+            self._gave_up = None
+            if self._open is not None and user_input == self._open["input"]:
+                turn, recovered = self._open["turn"], True     # finish it, do not add another
+                self._open = None
+            else:
+                abandoned, self._open = self._open, None
+                turn = self.turn
+                self.turn += 1
             conversation_id = self.conversation_id
             hot = list(self.hot)
             variables = {k: dict(v) for k, v in self.variables.items()}
@@ -427,6 +484,16 @@ class AgentMemory:
             if first:
                 self._store_had_data = not store.is_empty
             search_worthwhile = self._store_had_data or self.nodes_created > len(hot)
+        # The input is stored before the model is called: if the process stops during the call,
+        # the turn is still there to be finished.
+        if abandoned is not None:
+            self._mark_turn(conversation_id, abandoned["turn"], "turn_failed",
+                            "interrupted; other input was sent after the restart")
+        if recovered:
+            self._mark_turn(conversation_id, turn, "turn_attempt", "")
+        else:
+            self._commit([], [MessageRecord(
+                self.workflow_id, self.agent_id, conversation_id, turn, "user", user_input)])
         shown = {node.node_id for node in hot}
         with self._lock:
             # nodes folded into a hot node but not yet written (the newest few: bounded work)
@@ -450,7 +517,8 @@ class AgentMemory:
             context.append(Message(role="user", content=user_input))
             if reminder:
                 context.append(Message(role="system", content=reminder))
-        return PreparedTurn(turn, conversation_id, user_input, prompt, context, shown)
+        return PreparedTurn(turn, conversation_id, user_input, prompt, context, shown,
+                            user_stored=True)
 
     def _retrieve(
         self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
@@ -626,7 +694,7 @@ class AgentMemory:
             return MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id,
                                  prepared.turn, role, content, **extra)
 
-        records = [record("user", prepared.user_input)]
+        records = [] if prepared.user_stored else [record("user", prepared.user_input)]
         records.extend(record("recall", query) for query in prepared.recalls)
         for message in transcript or ():
             # The model's tool requests get their own role, so they do not show up in the
@@ -673,8 +741,9 @@ class AgentMemory:
             ParsedReply(text, None, []), workflow_id=self.workflow_id, agent_id=self.agent_id,
             conversation_id=prepared.conversation_id, turn_start=prepared.turn,
             parent=parent, known_variables=known, config=self.config.protocol)
-        records = [MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id,
-                                 prepared.turn, "user", prepared.user_input)]
+        records = [] if prepared.user_stored else [MessageRecord(
+            self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn, "user",
+            prepared.user_input)]
         records.extend(
             MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id,
                           prepared.turn, "recall", query)
@@ -1045,12 +1114,17 @@ class AgentMemory:
             conversation_id = self.conversation_id
         records = store.get_messages(
             self.workflow_id, self.agent_id, conversation_id=conversation_id)
+        # A turn shows once it has a reply.  An input that was stored but never answered (a call
+        # that failed, or a stop in the middle of it) is kept in the store, not in the history.
+        answered = {m.turn for m in records if m.role == "assistant"}
+        failed = {m.turn for m in records if m.role == "turn_failed"}
         return [
             Message(role=m.role,
                     content=strip_control_blocks(m.content) if m.role == "assistant" and m.content
                     else m.content,
                     call_id=m.call_id)
-            for m in records if m.role in ("user", "assistant")
+            for m in records
+            if m.role in ("user", "assistant") and m.turn in answered and m.turn not in failed
         ]
 
     def summary(self) -> Dict[str, Any]:

@@ -154,5 +154,14 @@ class LLMError(MotifError):
 # Memory exceptions
 # ---------------------------------------------------------------------------
 
+class PoisonTurnError(WorkflowError):
+    """An input interrupted the process on every attempt, and the SDK gave up on it.
+
+    Raised once, by the ``send()`` that carries the same input again, so that a supervisor that
+    restarts the process and an application that sends the input again do not repeat the
+    crash for ever.  Catch it to set the input aside; sending it once more is then allowed.
+    """
+
+
 class MemoryStoreError(MotifError):
     """Raised when agent memory cannot be opened, written or read."""

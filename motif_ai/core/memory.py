@@ -579,7 +579,29 @@ class SQLiteBackend:
                 by_turn.setdefault(turn, [None, None])[0 if role == "user" else 1] = content
             exchanges = [tuple(v) for _, v in sorted(by_turn.items())]  # type: ignore[misc]
         return {"conversation_id": conversation, "next_turn": 0 if last is None else last + 1,
-                "live": live, "exchanges": exchanges}
+                "live": live, "exchanges": exchanges,
+                "open_turn": self._open_turn(workflow_id, agent_id, conversation, last)}
+
+    def _open_turn(self, workflow_id: str, agent_id: str, conversation: str,
+                   last: Optional[int]) -> Optional[dict]:
+        """The last turn if the process stopped in the middle of it: an input that was stored
+        but has no reply, no node and no failure marker.  ``attempts`` counts the first run
+        and every retry."""
+        if last is None:
+            return None
+        rows = self._read(
+            "SELECT role, content FROM messages WHERE workflow_id = ? AND agent_id = ? "
+            "AND conversation_id = ? AND turn = ? ORDER BY seq",
+            (workflow_id, agent_id, conversation, last))
+        roles = [r[0] for r in rows]
+        if "user" not in roles or "assistant" in roles or "turn_failed" in roles:
+            return None
+        if self._read("SELECT 1 FROM nodes WHERE workflow_id = ? AND agent_id = ? "
+                      "AND conversation_id = ? AND turn_start = ? LIMIT 1",
+                      (workflow_id, agent_id, conversation, last)):
+            return None
+        user_input = next(content for role, content in rows if role == "user")
+        return {"turn": last, "input": user_input, "attempts": 1 + roles.count("turn_attempt")}
 
     def set_relevance(self, rows: Sequence[tuple]) -> None:
         """Store derived relevance: ``(workflow_id, agent_id, node_id, relevance,

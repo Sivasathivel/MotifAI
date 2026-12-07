@@ -442,6 +442,8 @@ class Workflow:
             else:
                 response = state.agent.execute(context=context)
         except Exception as exc:
+            if prepared is not None:
+                state.memory.fail_turn(prepared, exc)
             latency = time.time() - start
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
@@ -537,6 +539,8 @@ class Workflow:
             else:
                 response = await state.agent.execute_async(context=context)
         except Exception as exc:
+            if prepared is not None:
+                state.memory.fail_turn(prepared, exc)
             latency = time.time() - start
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
@@ -710,6 +714,8 @@ class Workflow:
                                        _parent_span_id, start)
             raise
         except Exception as exc:
+            if prepared is not None:
+                state.memory.fail_turn(prepared, exc)
             self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
             raise
         return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
@@ -776,6 +782,8 @@ class Workflow:
                                        _parent_span_id, start)
             raise
         except Exception as exc:
+            if prepared is not None:
+                state.memory.fail_turn(prepared, exc)
             self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
             raise
         self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
@@ -789,7 +797,8 @@ class Workflow:
         def store(visible_future) -> None:
             try:
                 visible = visible_future.result()
-            except Exception:
+            except Exception as exc:
+                state.memory.fail_turn(prepared, exc)
                 return  # the call itself failed: nothing to store
             self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
                             parent_span_id, start)

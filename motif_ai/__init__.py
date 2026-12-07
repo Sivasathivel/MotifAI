@@ -30,6 +30,7 @@ from motif_ai.core.state_protocol import (
 )
 from motif_ai.core.exceptions import (
     MotifError,
+    PoisonTurnError,
     WorkflowError,
     AgentNotFoundError,
     AgentRegistrationError,
@@ -110,6 +111,7 @@ __all__ = [
     # Exceptions
     "MotifError",
     "WorkflowError",
+    "PoisonTurnError",
     "AgentNotFoundError",
     "AgentRegistrationError",
     "EpisodeError",
