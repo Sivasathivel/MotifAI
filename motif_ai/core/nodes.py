@@ -104,8 +104,14 @@ class AgentNode(BaseNode):
         properties: Optional[Dict[str, Any]] = None,
         llm: Optional[LLM] = None,
         toolset: Optional[List[Dict[str, Any]]] = None,
+        graph: Optional[str] = None,
     ) -> None:
         super().__init__(name, "agent", properties, workflow=workflow)
+        if graph not in (None, "workflow", "agent"):
+            raise ValueError('graph must be "workflow", "agent" or None')
+        #: ``"workflow"``: in the state graph the workflow's agents share; ``"agent"``: in one of
+        #: its own; ``None`` (default): as ``MemoryConfig.graph`` says.
+        self.graph: Optional[str] = graph
         self.role: Optional[str] = role
         self.tasks: List[str] = tasks or []
         self.goals: List[str] = goals or []
