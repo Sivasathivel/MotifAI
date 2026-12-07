@@ -28,10 +28,24 @@ htmlcov/
 .idea/
 *.code-workspace
 
-# CLI-generated conversion outputs — users run `choreo_mini -f ... -o output/`
+# CLI-generated conversion outputs — users run `motif_ai -f ... -o output/`
 output/*.py
 
 # macOS filesystem artifacts
 .DS_Store
 
 FEATURE_MATRIX.md
+# Embedding model files — fetched by packages/motif-ai-model-bge-small/fetch_model.py
+packages/*/motif_ai_model_bge_small/files/
+packages/*/build/
+packages/*/dist/
+
+# generator environment for scripts/generate_agentos_proto.sh
+.proto-venv/
+
+# Local models and their caches (large; never commit)
+models/
+*.gguf
+*.safetensors
+*.mlx
+.cache/huggingface/

@@ -92,9 +92,16 @@ class TestBeliefState:
 # Workflow subclass pattern
 # ---------------------------------------------------------------------------
 
+def _echo(prompt, context=None, **kw):
+    """Echo the user's own line.  With agent memory on, a reminder follows the user's
+    input in the same message, so the last line of the prompt is not the input."""
+    users = [m.content for m in (context or []) if m.role == "user" and m.content]
+    return f"echo: {users[-1].splitlines()[0] if users else prompt.splitlines()[-1]}"
+
+
 class _EchoLLM(CustomLLM):
     def __init__(self):
-        super().__init__(lambda prompt, context=None, **kw: f"echo: {prompt.splitlines()[-1]}")
+        super().__init__(_echo)
 
 
 class SimpleWorkflow(Workflow):

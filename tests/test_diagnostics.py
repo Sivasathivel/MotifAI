@@ -7,13 +7,12 @@ import json
 import pytest
 
 from motif_ai.core.exceptions import (
-    ChoreoError,
+    MotifError,
     WorkflowError,
     AgentNotFoundError,
     AgentRegistrationError,
     EpisodeError,
     LLMError,
-    ConversionError,
 )
 from motif_ai.core.workflow import Workflow
 from motif_ai.core.episode import Episode
@@ -26,16 +25,15 @@ from motif_ai.core.nodes import AgentNode
 # ---------------------------------------------------------------------------
 
 class TestExceptionHierarchy:
-    def test_all_inherit_from_choreo_error(self):
+    def test_all_inherit_from_motif_error(self):
         for exc_cls in (
             WorkflowError,
             AgentNotFoundError,
             AgentRegistrationError,
             EpisodeError,
             LLMError,
-            ConversionError,
-        ):
-            assert issubclass(exc_cls, ChoreoError)
+                ):
+            assert issubclass(exc_cls, MotifError)
 
     def test_workflow_errors_inherit_workflow_error(self):
         assert issubclass(AgentNotFoundError, WorkflowError)
@@ -80,38 +78,6 @@ class TestExceptionHierarchy:
         assert exc.status_code == 0
         assert exc.attempts == 1
 
-    def test_conversion_error_attributes(self):
-        exc = ConversionError(
-            "eval failed",
-            expression="x + y",
-            available_vars=["x"],
-            source_hint="node_1",
-        )
-        assert exc.expression == "x + y"
-        assert exc.available_vars == ["x"]
-        assert exc.source_hint == "node_1"
-        assert "eval failed" in str(exc)
-        assert "x + y" in str(exc)
-        assert "node_1" in str(exc)
-
-    def test_conversion_error_defaults(self):
-        exc = ConversionError("oops")
-        assert exc.expression == ""
-        assert exc.available_vars == []
-        assert exc.source_hint == ""
-
-    def test_catch_as_base_class(self):
-        """All typed exceptions are catchable as ChoreoError."""
-        for exc in (
-            AgentNotFoundError("a", "w", []),
-            AgentRegistrationError("a", "w"),
-            EpisodeError("msg"),
-            LLMError("msg"),
-            ConversionError("msg"),
-        ):
-            with pytest.raises(ChoreoError):
-                raise exc
-
 
 # ---------------------------------------------------------------------------
 # Workflow.send() raises AgentNotFoundError
@@ -141,9 +107,9 @@ class TestWorkflowExceptions:
         with pytest.raises(WorkflowError):
             wf.send("ghost", "hi")
 
-    def test_agent_not_found_is_choreo_error(self):
+    def test_agent_not_found_is_motif_error(self):
         wf = SimpleWorkflow()
-        with pytest.raises(ChoreoError):
+        with pytest.raises(MotifError):
             wf.send("ghost", "hi")
 
     def test_duplicate_agent_raises_registration_error(self):
@@ -263,10 +229,10 @@ class TestEpisodeErrors:
             ep.step()
         assert exc_info.value.episode_id == ep.episode_id
 
-    def test_episode_error_is_choreo_error(self):
+    def test_episode_error_is_motif_error(self):
         ep = _make_episode(max_rounds=1)
         ep.run()
-        with pytest.raises(ChoreoError):
+        with pytest.raises(MotifError):
             ep.step()
 
     def test_reset_allows_step_again(self):
@@ -292,17 +258,16 @@ class TestPublicExports:
     def test_exceptions_exported_from_package(self):
         import motif_ai
         for name in (
-            "ChoreoError",
+            "MotifError",
             "WorkflowError",
             "AgentNotFoundError",
             "AgentRegistrationError",
             "EpisodeError",
             "LLMError",
-            "ConversionError",
         ):
             assert hasattr(motif_ai, name), f"{name} not exported from motif_ai"
 
     def test_exported_exceptions_are_correct_types(self):
         import motif_ai
-        assert issubclass(motif_ai.AgentNotFoundError, motif_ai.ChoreoError)
-        assert issubclass(motif_ai.EpisodeError, motif_ai.ChoreoError)
+        assert issubclass(motif_ai.AgentNotFoundError, motif_ai.MotifError)
+        assert issubclass(motif_ai.EpisodeError, motif_ai.MotifError)

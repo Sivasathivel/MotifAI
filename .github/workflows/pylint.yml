@@ -18,6 +18,11 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Build and install the embedding model package
+        run: |
+          python packages/motif-ai-model-bge-small/fetch_model.py
+          pip install ./packages/motif-ai-model-bge-small
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -26,4 +31,4 @@ jobs:
 
       - name: Lint source (motif_ai package only)
         run: |
-          pylint motif_ai --disable=C0114,C0115,C0116,R0903 --fail-under=7.0
+          pylint motif_ai --ignore-patterns=".*_pb2(_grpc)?\.py" --disable=C0114,C0115,C0116,R0903 --fail-under=7.0

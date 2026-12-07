@@ -57,6 +57,13 @@ project_root = Path(__file__).resolve().parents[1]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
+# A demo starts fresh every time.  Memory and episodes are kept between runs by default (a run
+# that stops carries on where it was), so this one keeps them in a folder it throws away.
+import os as _os
+import tempfile as _tempfile
+
+_os.environ.setdefault("MOTIF_AI_DATA_DIR", _tempfile.mkdtemp(prefix="motif-demo-"))
+
 from motif_ai.core.episode import Episode
 from motif_ai.core.llm import LLM, CustomLLM
 from motif_ai.core.nodes import AgentNode

@@ -1,0 +1,2 @@
+include fetch_model.py NOTICE
+recursive-include motif_ai_model_bge_small/files *

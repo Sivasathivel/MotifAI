@@ -102,7 +102,7 @@ class WorkflowMCPServer:
         except ImportError as exc:
             raise ImportError(
                 "mcp package is required for WorkflowMCPServer. "
-                "Install it with: pip install mcp"
+                "Install it with: pip install 'mcp>=1.0,<2'"
             ) from exc
 
         self.workflow = workflow

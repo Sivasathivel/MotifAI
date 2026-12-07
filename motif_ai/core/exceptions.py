@@ -1,27 +1,27 @@
 """Structured exception hierarchy for motif-ai.
 
-All framework exceptions inherit from :class:`ChoreoError` so callers can
-catch them with a single ``except ChoreoError`` clause while still being
+All framework exceptions inherit from :class:`MotifError` so callers can
+catch them with a single ``except MotifError`` clause while still being
 able to distinguish specific failure modes when needed::
 
-    from motif_ai.core.exceptions import AgentNotFoundError, ChoreoError
+    from motif_ai.core.exceptions import AgentNotFoundError, MotifError
 
     try:
         wf.send("Typo", "hello")
     except AgentNotFoundError as exc:
         print(f"No agent named {exc.agent_name!r}. Did you mean one of {exc.registered_agents}?")
-    except ChoreoError as exc:
+    except MotifError as exc:
         print(f"Framework error: {exc}")
 
 Hierarchy
 ---------
-ChoreoError
+MotifError
 ├── WorkflowError
 │   ├── AgentNotFoundError
 │   └── AgentRegistrationError
 ├── EpisodeError
 ├── LLMError
-└── ConversionError
+└── MemoryStoreError
 """
 
 from __future__ import annotations
@@ -29,15 +29,18 @@ from __future__ import annotations
 from typing import Any, List, Optional
 
 
-class ChoreoError(Exception):
-    """Base class for all motif-ai framework exceptions."""
+class MotifError(Exception):
+    """Base class for all motif-ai framework exceptions.
+
+    Formerly ``ChoreoError`` (before the choreo-mini → motif-ai rename in v0.3.0).
+    """
 
 
 # ---------------------------------------------------------------------------
 # Workflow exceptions
 # ---------------------------------------------------------------------------
 
-class WorkflowError(ChoreoError):
+class WorkflowError(MotifError):
     """Raised for invalid workflow construction or state operations."""
 
 
@@ -94,7 +97,7 @@ class AgentRegistrationError(WorkflowError):
 # Episode exceptions
 # ---------------------------------------------------------------------------
 
-class EpisodeError(ChoreoError):
+class EpisodeError(MotifError):
     """Raised for invalid episode state transitions.
 
     Attributes
@@ -112,7 +115,7 @@ class EpisodeError(ChoreoError):
 # LLM exceptions
 # ---------------------------------------------------------------------------
 
-class LLMError(ChoreoError):
+class LLMError(MotifError):
     """Raised when an LLM call fails after exhausting all retries.
 
     Wraps the original exception as ``__cause__`` so the full traceback is
@@ -148,45 +151,26 @@ class LLMError(ChoreoError):
 
 
 # ---------------------------------------------------------------------------
-# Conversion exceptions
+# Memory exceptions
 # ---------------------------------------------------------------------------
 
-class ConversionError(ChoreoError):
-    """Raised when the AST-to-runtime conversion pipeline encounters a problem.
+class PoisonTurnError(WorkflowError):
+    """An input interrupted the process on every attempt, and the SDK gave up on it.
 
-    This can occur during:
-
-    * Parsing (``parse_workflow_code``) — unrecognised AST patterns.
-    * Template rendering — Jinja2 errors or missing render-data keys.
-    * Generated code execution — ``eval()`` fails on a captured expression.
-
-    Attributes
-    ----------
-    expression:
-        The source expression (or fragment) that could not be processed.
-    available_vars:
-        Variable names in scope at the point of failure (for eval errors).
-    source_hint:
-        File name or method name where the error occurred.
+    Raised once, by the ``send()`` that carries the same input again, so that a supervisor that
+    restarts the process and an application that sends the input again do not repeat the
+    crash for ever.  Catch it to set the input aside; sending it once more is then allowed.
     """
 
-    def __init__(
-        self,
-        message: str,
-        expression: str = "",
-        available_vars: Optional[List[str]] = None,
-        source_hint: str = "",
-    ) -> None:
-        self.expression = expression
-        self.available_vars = available_vars or []
-        self.source_hint = source_hint
 
-        detail_parts = [message]
-        if expression:
-            detail_parts.append(f"  Expression : {expression!r}")
-        if available_vars is not None:
-            detail_parts.append(f"  In scope   : {available_vars}")
-        if source_hint:
-            detail_parts.append(f"  Location   : {source_hint}")
+class ToolOutcomeUnknownError(WorkflowError):
+    """A tool that has effects may or may not have run before the process stopped.
 
-        super().__init__("\n".join(detail_parts))
+    Raised when an interrupted turn is finished and its model asks for the same tool with the same
+    arguments again: the SDK has no result recorded for it, so it cannot tell whether the effect
+    (a payment, an email) already happened, and it will not guess.  Check, then send again.
+    """
+
+
+class MemoryStoreError(MotifError):
+    """Raised when agent memory cannot be opened, written or read."""

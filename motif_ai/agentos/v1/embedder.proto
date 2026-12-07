@@ -1,0 +1,35 @@
+// Embedder service that AgentOS implements. The SDK calls it when
+// MOTIF_AGENTOS_EMBEDDER_BACKEND is set; otherwise it uses the bundled model.
+// The methods mirror the Embedder protocol in motif_ai/core/embedding.py.
+syntax = "proto3";
+
+package motif_ai.agentos.v1;
+
+import "motif_ai/agentos/v1/memory.proto";
+
+message EmbedderInfo {
+  string model_id = 1;
+  string model_version = 2;
+  int64 dimension = 3;
+  int64 max_tokens = 4;
+  bool symmetric = 5;              // query and document vectors are the same for the same text
+}
+
+message EmbedderDescribeRequest {}
+
+message ChunkRequest { string text = 1; }
+message ChunkResponse { repeated string chunks = 1; }
+
+message EmbedDocumentsRequest { repeated string texts = 1; }
+message EmbedDocumentsResponse { repeated Vector vectors = 1; }
+
+message EmbedQueryRequest { string text = 1; }
+message EmbedQueryResponse { Vector vector = 1; }
+
+// Latency matters: EmbedQuery runs before the LLM call.
+service EmbedderService {
+  rpc Describe(EmbedderDescribeRequest) returns (EmbedderInfo);
+  rpc Chunk(ChunkRequest) returns (ChunkResponse);
+  rpc EmbedDocuments(EmbedDocumentsRequest) returns (EmbedDocumentsResponse);
+  rpc EmbedQuery(EmbedQueryRequest) returns (EmbedQueryResponse);
+}

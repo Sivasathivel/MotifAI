@@ -1,0 +1,40 @@
+# Temporary: checks which Linux distributions MotifAI works on. See ci/linux/README.md.
+# Publishes nothing.
+name: Linux compatibility spike
+
+on:
+  push:
+    branches: ["spike/linux-compat**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        image:
+          - "debian:12"
+          - "ubuntu:24.04"
+          - "fedora:latest"
+          - "rockylinux:9"
+          - "kalilinux/kali-rolling"
+          - "opensuse/tumbleweed"
+          - "alpine:3.23"
+          - "alpine:3.24"
+        include:
+          - arch: x86_64
+            image: "archlinux:latest"   # no official arm64 image
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # docker run, because JavaScript actions cannot run inside Alpine on arm64
+      - name: Install and test
+        run: docker run --rm -v "$PWD":/src:ro "${{ matrix.image }}" sh /src/ci/linux/run.sh
