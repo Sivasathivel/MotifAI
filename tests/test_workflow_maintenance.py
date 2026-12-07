@@ -28,6 +28,9 @@ def block(**fields):
 def make(plan=None, maintenance=MANUAL, agents=("A",), **cfg):
     """A workflow whose model answers with a state block.  ``plan(n)`` gives the block's fields."""
     counters = {name: 0 for name in agents}
+    # These tests are about the notes and retrieval; the ledger of everything the user said
+    # (tests/test_ledger.py) would put every old statement in the prompt.
+    cfg.setdefault("ledger_tokens", 0)
 
     def reply_for(name):
         def reply(prompt, context=None, **kw):

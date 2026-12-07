@@ -1013,9 +1013,10 @@ all purchases above 500 euros." (the model answered that it did not know instead
 search). The same pair is one of two misses (22/24 at rank 3) in the offline set of 24 questions,
 and a deeper cut does not find them: recall stays at 22/24 from 3 to 12 notes. The reworded question and the
 fact share almost no words and `bge-small` places them at cosine 0.43, below unrelated filler
-(about 0.52). So raising `retrieval_limit` would cost tokens for nothing, and the lever is the
-embedding model. A larger model (for example `bge-base`) should be measured on this set before
-any change; it could not be downloaded in the environment this review ran in, so that is open.
+(about 0.52). So raising `retrieval_limit` would cost tokens for nothing. Search stays what it is; recall is
+guaranteed by the ledger (next section). A larger embedding model would still improve what
+search finds beyond the ledger's limit; it could not be downloaded in the environment this review
+ran in, so it is not measured.
 Per call the memory-on run took 1.52 s against 0.79 s for full history: with only 26 short turns the
 history is small and the state block costs about 100 output tokens a turn. The memory pays off as the
 conversation grows (about 500 tokens a turn against a history that grows without bound, phase 6c).
@@ -1024,6 +1025,44 @@ conversation grows (about 500 tokens a turn against a history that grows without
 the model call before retrieval finishes (changes the prompt, so it can change the answer),
 reordering the prompt for the provider cache (no gain, above), and tuning the recall wording on six
 questions (the wording is model-specific, see phase 4).
+
+## Recall guarantee: the ledger (measured)
+
+**Requirement.** An agent that says it does not know something the user told it earlier is not
+useful, so recall must not depend on a search ranking the right note high enough. A similarity
+search cannot promise that: with the bundled `bge-small`, a reworded question and its fact can sit
+below unrelated filler (cosine 0.43 against 0.52), and a deeper cut does not help (22/24 at 3 to 12
+notes).
+
+**Design.** Every prompt carries a ledger: everything the user said in the conversation, word for
+word, oldest first (`MemoryConfig(ledger_tokens=6000)`, about 300 statements; `0` turns it off). It
+is built from the stored messages of the agent's current conversation (loaded again on resume), so
+it does not depend on the model's summaries, the embedder or the search. The current input is not
+in it. It grows only at its end, so it sits before the notes that change each turn (which also
+keeps the prefix of the prompt stable). Retrieval, notes and the recall failsafe stay as they are;
+the ledger is the floor under them.
+
+**Where the guarantee stops.** The ledger is complete while the user's statements fit
+`ledger_tokens` and each is at most 2000 characters. Past that the newest statements are kept,
+`AgentMemory.ledger_complete` becomes `False` and one warning is logged; recall of what was left
+out rests on search and the failsafe again. Raise `ledger_tokens` for long conversations (a model
+with a 128k window can take 20,000). It covers what *this agent's user* said; facts that only
+another agent knows come through refs or `search_scope="graph"`, which are searches. A fact the
+user gave that the agent later contradicts is a question of the model's reading, not of storage.
+
+**Measured (gpt-4.1-mini, `benchmarks/recall_eval.py`, 24 facts among 120 turns, notes with no
+facts in them, the production similarity cut, 2 runs each).**
+
+| | right | said it lacks the information | asked for notes | context | call |
+|---|---|---|---|---|---|
+| search only (`ledger_tokens=0`) | 20/24, 20/24 | 1, 2 | 4, 4 | 2.9k chars | 2.39 s, 1.83 s |
+| ledger (default) | 24/24, 24/24 | 0, 0 | 0, 0 | 7.8k chars | 2.03 s, 1.74 s |
+
+Search alone missed the same four questions both times (SQL version, who signs off orders, where
+slides cannot be shown, why the copies failed); two of them ended in an empty reply after the model
+asked for notes. The ledger found all of them. The call time is within the noise between runs; the
+price is about 5,000 more characters (1,300 tokens) at 120 turns, growing by about 15 tokens per
+turn until the limit. A 400-turn `send()` with a dummy model stayed at about 10 ms.
 
 ## Known limits
 

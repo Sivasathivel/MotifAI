@@ -131,6 +131,15 @@ class MemoryConfig:
         ``"graph"``: also those of the other agents that share its state graph (see ``graph``);
         a note found that way is shown as ``(from <agent>)``.  The cost is one more search per
         agent in the graph.
+    ledger_tokens:
+        Recall must not depend on a search ranking the right note high enough, so the prompt
+        also carries a ledger: everything the user said in this conversation, word for word,
+        oldest first (a statement over 2000 characters is cut, which is logged), up to this many tokens
+        (default 6000, about 300 statements; ``0`` turns the ledger off).  Searching finds a
+        fact only when the question resembles it to the embedding model; the ledger finds it
+        whatever the wording.  When a conversation outgrows the limit the newest statements
+        are kept, :attr:`AgentMemory.ledger_complete` becomes ``False`` and a warning is logged
+        once: from then on recall again rests on search and the recall failsafe.
     max_attempts:
         A turn whose input was stored but whose reply never arrived because the process stopped
         is finished when the same input is sent again (without the caller doing anything else).
@@ -159,6 +168,7 @@ class MemoryConfig:
     resume: Optional[bool] = None
     max_attempts: int = 2
     search_scope: str = "agent"
+    ledger_tokens: int = 6000
 
     @property
     def resumes(self) -> bool:
@@ -179,9 +189,14 @@ class MemoryConfig:
             raise ValueError('graph must be "workflow" or "agent"')
         if self.retrieval_limit < 0:
             raise ValueError("retrieval_limit must not be negative")
+        if self.ledger_tokens < 0:
+            raise ValueError("ledger_tokens must not be negative")
 
 
 DEFAULT_MEMORY = MemoryConfig()
+
+
+_LEDGER_STATEMENT_CHARS = 2000
 
 
 def estimate_tokens(text: str) -> int:
@@ -422,6 +437,9 @@ class AgentMemory:
         self.hot: List[StateNode] = []           # oldest first, newest last
         self.variables: Dict[str, Dict[str, Any]] = {}
         self.recent: Deque[Tuple[Message, Message]] = deque(maxlen=self.config.raw_turns)
+        self._said: Dict[int, str] = {}          # turn -> what the user said (the ledger)
+        self.ledger_complete = True              # False once the ledger had to drop statements
+        self._warned_ledger = False
 
     @contextmanager
     def _foreground(self):
@@ -461,6 +479,59 @@ class AgentMemory:
                 self._commit([], [MessageRecord(
                     self.workflow_id, self.agent_id, conversation_id, 0, "conversation_start", None)])
         self._resumed = True
+
+    def _load_statements(self, store: MemoryStore, conversation_id: str) -> Dict[int, str]:
+        """What the user said in a stored conversation, by turn.  Nothing is lost if this fails:
+        the ledger is then short until the conversation grows, which is logged."""
+        if self.config.ledger_tokens == 0:
+            return {}
+        try:
+            return {m.turn: m.content for m in store.get_messages(
+                self.workflow_id, self.agent_id, conversation_id)
+                if m.role == "user" and m.content}
+        except Exception as exc:
+            self.ledger_complete = False
+            logger.warning("The ledger of agent %r could not be loaded; recall rests on search "
+                           "for the earlier turns (%s)", self.agent_id, exc)
+            return {}
+
+    def _ledger_lapsed(self, why: str) -> None:
+        """The ledger no longer holds everything: say so (once), and keep the fact."""
+        self.ledger_complete = False
+        if not self._warned_ledger:
+            self._warned_ledger = True
+            logger.warning("Agent %r: %s", self.agent_id, why)
+
+    def _ledger(self, turn: int) -> str:
+        """Everything the user said before this turn, verbatim, oldest first, within the budget
+        (newest kept when it does not fit)."""
+        budget = self.config.ledger_tokens
+        with self._lock:
+            said = sorted((t, text) for t, text in self._said.items() if t < turn)
+        if budget <= 0 or not said:
+            return ""
+        lines: List[str] = []
+        used = 0
+        for t, text in reversed(said):
+            if len(text) > _LEDGER_STATEMENT_CHARS:
+                self._ledger_lapsed(
+                    f"A statement of {len(text)} characters was cut to {_LEDGER_STATEMENT_CHARS} "
+                    "in the ledger; the rest of it can only be found by search.")
+            line = "- " + _show(text, _LEDGER_STATEMENT_CHARS)
+            cost = estimate_tokens(line)
+            if used + cost > budget:
+                self._ledger_lapsed(
+                    f"What the user said no longer fits the ledger of {budget} tokens "
+                    "(ledger_tokens); the oldest statements are left out and recall of them "
+                    "rests on search and the recall failsafe.")
+                break
+            lines.append(line)
+            used += cost
+        if not lines:
+            return ""
+        return ("Everything the user said earlier in this conversation, word for word, oldest "
+                "first. Your notes are made from it; use it when your notes lack a detail:\n"
+                + "\n".join(reversed(lines)))
 
     def _take_up_open_turn(self, open_turn: Optional[Dict[str, Any]]) -> None:
         """The last run stopped in the middle of a turn.  Nothing is run now (no one is waiting
@@ -545,6 +616,7 @@ class AgentMemory:
                                 Message(role="user", content=user),
                                 Message(role="assistant", content=strip_control_blocks(assistant))))
                     self.messages_recorded = 2 * len(self.recent)
+                    self._said = self._load_statements(store, info["conversation_id"])
                 self._take_up_open_turn(info.get("open_turn"))
                 logger.info("Resumed the conversation of agent %r at turn %d (%d notes).",
                             self.agent_id, self.turn, len(info["live"]))
@@ -662,8 +734,12 @@ class AgentMemory:
             retrieved, found = self._retrieve(store, user_input, shown, turn)
             shown |= found
         memory_text = self._render(hot, variables, retrieved, head, turn, ref_nodes)
-        prompt = f"{base_prompt}\n\n{memory_text}" if memory_text and base_prompt else (
-            memory_text or base_prompt)
+        if self.config.ledger_tokens:
+            with self._lock:
+                self._said[turn] = user_input
+        # The ledger only grows at its end, so it comes before the notes that change every turn.
+        prompt = "\n\n".join(
+            part for part in (base_prompt, self._ledger(turn), memory_text) if part)
         prompt = add_state_instruction(prompt, self.config.protocol)
 
         context: List[Message] = []

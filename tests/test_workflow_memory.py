@@ -150,10 +150,10 @@ def test_context_stays_bounded_while_full_history_grows():
             wf.send("A", f"This is question number {i} with some padding words to make it longer.")
         return sum(len(m.content or "") for m in script.calls[-1])
 
-    on = size(*make())
+    on = size(*make(memory=MemoryConfig(ledger_tokens=0)))
     off = size(*make(memory=None))
     assert on < off / 2     # the fixed instruction and reminder cost a few hundred characters
-    wf, script = make()
+    wf, script = make(memory=MemoryConfig(ledger_tokens=0))
     wf.send("A", "q")
     first = sum(len(m.content or "") for m in script.calls[-1])
     for i in range(40):
