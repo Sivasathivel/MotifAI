@@ -983,6 +983,48 @@ changes every turn. A benefit is only likely with role prompts of 2,000 tokens o
 comes from the role prompt alone, with no reordering. Not tested: other providers, other models,
 and `cache_control` markers for Anthropic models, which this SDK does not set.
 
+## Latency and accuracy review (after phase 6; measured)
+
+**Where a `send()` goes (dummy model, 700 turns, Apple M1).** About 16 ms, of which retrieval was
+about 97%: one SQL query per matched message to find its node (about 64 a search, 10 ms), about 160
+node reads (3.6 ms), the query embedding (5 ms, ONNX) and the vector and keyword searches (2 to 3
+ms). Fixed: matched turns are now looked up in one query per conversation
+(`SQLiteBackend.node_ids_for_turns`, same answers, checked against the one-at-a-time lookup on
+random data), and `send_async` runs `prepare()` off the event loop. A 700-turn `send()` went from
+16.2 to 11.3 ms. What remains is the embedding and SQLite, which are already native code.
+
+**Rust or C.** The profile does not support it: no Python loop is left that dominates. The time is
+in ONNX (C++) and SQLite (C) calls, and in round trips, which batching removed. A native rewrite
+of the remaining Python glue would save well under a millisecond a turn against a model call of
+hundreds of milliseconds, and would add a build step for every platform. Revisit only if a profile
+at a much larger graph shows a Python loop at the top.
+
+**State block (gpt-4.1-mini, `benchmarks/state_block_cost.py`, 2 runs of 33 calls).** The block is
+about 72% of each reply by characters and the reply is about 99 output tokens. Tightening the
+limits (summary 250, 6 changes, shorter values) changed nothing (100 tokens, 1.73 s against 1.82 s,
+usable blocks 62/64 against 63/66, facts recalled 9/12 against 10/12): the model's blocks are
+already inside the limits, so limits only cut overshoots. Shortening the block means a terser
+instruction, which risks the summary that holds the facts; not done. With streaming and early
+return the block is written after `send()` has returned, so most of its time is hidden.
+
+**Recall (`benchmarks/state_protocol_compliance.py`, one run, 6 facts).** Memory on: 5/6; memory
+off (full history): 6/6. The miss was "Who has to sign off on big orders?" against "Priya approves
+all purchases above 500 euros." (the model answered that it did not know instead of asking for a
+search). The same pair is one of two misses (22/24 at rank 3) in the offline set of 24 questions,
+and a deeper cut does not find them: recall stays at 22/24 from 3 to 12 notes. The reworded question and the
+fact share almost no words and `bge-small` places them at cosine 0.43, below unrelated filler
+(about 0.52). So raising `retrieval_limit` would cost tokens for nothing, and the lever is the
+embedding model. A larger model (for example `bge-base`) should be measured on this set before
+any change; it could not be downloaded in the environment this review ran in, so that is open.
+Per call the memory-on run took 1.52 s against 0.79 s for full history: with only 26 short turns the
+history is small and the state block costs about 100 output tokens a turn. The memory pays off as the
+conversation grows (about 500 tokens a turn against a history that grows without bound, phase 6c).
+
+**Not done, on purpose.** Parallel agents in `Episode` (depends on how agents are deployed), starting
+the model call before retrieval finishes (changes the prompt, so it can change the answer),
+reordering the prompt for the provider cache (no gain, above), and tuning the recall wording on six
+questions (the wording is model-specific, see phase 4).
+
 ## Known limits
 
 - Search does not wait for pending writes or embeddings.

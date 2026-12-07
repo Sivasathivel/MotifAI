@@ -65,6 +65,11 @@ class RecordingLLM(LLM):
         return reply
 
 
+# Replies are read whole (a stream bypasses the recording client), and each run starts from an
+# empty, in-process memory rather than the durable file of the workflow name.
+_BENCH = {"early_return": False, "durable": False}
+
+
 def build(llm, memory):
     class W(Workflow):
         def __init__(self):
@@ -81,7 +86,7 @@ def pct(count, total):
 def compliance(make_llm):
     """Format compliance over a scripted conversation."""
     llm = make_llm()
-    wf = build(llm, MemoryConfig(min_similarity=None))
+    wf = build(llm, MemoryConfig(min_similarity=None, **_BENCH))
     script = [
         ("Hi! I'm planning a three-day trip to Rome in May.", None),
         ("Please remember that my project code is ZX-41.", "pin"),
@@ -181,7 +186,7 @@ def main():
 
     print(f"model: {args.model}")
     compliance(make_llm)
-    recall(make_llm, MemoryConfig(), "memory on (default settings)")
+    recall(make_llm, MemoryConfig(**_BENCH), "memory on (default settings)")
     recall(make_llm, None, "memory off (full history)")
 
 
