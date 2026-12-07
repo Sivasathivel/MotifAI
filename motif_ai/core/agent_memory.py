@@ -6,10 +6,13 @@ the user's input) instead of replaying the whole conversation.  After the call i
 reads the state block the model wrote, stores a node and the raw messages, and
 returns the reply without the block.
 
-Memory managed here is **ephemeral**: it lives in an in-memory store and exists only
-while the application runs.  Keeping state beyond that is AgentOS's job (see
-``motif_ai.agentos``).  Memory failures never fail a turn, except a store that cannot
-start at all, which is a configuration error.
+Memory managed here is **durable** by default: a file at a place the SDK chooses (one per
+workflow name), where each commit is journaled before the call returns, so a crash or a restart
+loses nothing the caller was told about, and each agent carries on its newest conversation when
+it first needs memory (``MemoryConfig.durable``, ``resume``).  A turn the process stopped in the
+middle of is finished when the same input is sent again; see ``max_attempts``.  When AgentOS
+holds the state (see ``motif_ai.agentos``) it owns durability.  Memory failures never fail a turn,
+except a store that cannot start at all, which is a configuration error.
 
 See ``docs/design/agent-memory.md``.
 """

@@ -162,7 +162,8 @@ class Workflow:
         every reply ends with a state block that the workflow reads and removes.
         Pass ``memory=None`` to turn this off: the full history is sent, nothing
         is added to the prompt and nothing is parsed.  Memory kept by the SDK is
-        ephemeral: it lasts while the application runs.
+        durable: it survives a crash or a restart, and the agents carry on where they were
+        (``MemoryConfig(durable=False)`` keeps it in the process only).
 
     Built-in state (available to all subclasses)
     --------------------------------------------

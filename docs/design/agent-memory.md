@@ -468,11 +468,13 @@ Code: `motif_ai/core/agent_memory.py` (`MemoryConfig`, `AgentMemory`) and `Workf
 - **On by default.** `Workflow(name, memory=MemoryConfig(...))`; `memory=None` is the opt-out and
   keeps the old behaviour exactly: full history, nothing added to the prompt, nothing parsed.
   Memory applies only to agents (`AgentNode`); other nodes make no LLM calls and have none.
-- **Ephemeral.** Memory managed by the SDK lives in an in-memory store and exists only while the
-  application runs; `MemoryConfig` has no file path. Keeping state longer is AgentOS's job (the
-  AgentOS services are picked from the environment). A store can still be shared with
-  `MemoryConfig(store=...)`; the workflow does not close a store it was given. Lifecycle of the
-  workflow itself belongs to AgentOS and is out of scope here.
+- **Durable (phase 6a; was ephemeral before).** Memory managed by the SDK is a journaled file at a
+  place the SDK chooses, and agents resume (see "Phase 6 design"); `MemoryConfig(durable=False)`
+  gives the old in-memory behaviour. `MemoryConfig` has no file path. When AgentOS holds the state
+  (picked from the environment) it owns durability. A store can still be shared with
+  `MemoryConfig(store=...)`; the workflow does not close a store it was given, and does not resume
+  from it unless `resume=True`. Lifecycle of the workflow itself belongs to AgentOS and is out of
+  scope here.
 - **Created on first use**, so building a workflow stays fast and a store that cannot start (for
   example a missing model) is reported at the first send. The default embedder is loaded once per
   process and shared. A store the workflow made is closed by `close()`, or when the workflow is
@@ -529,14 +531,47 @@ baseline; latency benchmarks; replay equality; concurrency; malformed blocks; ex
    and replay; 6c cross-agent refs (within a workflow), per-agent `graph`, search across a shared
    graph, recall, token and latency benchmarks.
 
-## Phase 6 design (not implemented)
+## Phase 6 design (6a implemented; 6b and 6c not)
 
 **Aim.** Make the runtime safe to deploy: a crash or restart must not lose a fact the caller was
 told about, must not need the conversation to be run again, and must not slow `send()`. Only the
 source of truth has to survive a crash: raw messages, node versions, tool calls and results, and
 the episode journal. Folds, relevance and embeddings are derived and are rebuilt.
 
-### 6a. Durable store, journal, daemon, resume of agents
+### 6a. Durable store, journal, daemon, resume of agents (implemented)
+
+As built, and where it differs from the first design:
+
+- **Order of work.** (1) `motif_ai/core/journal.py` and `MemoryStore(journal=True, fsync=...)`;
+  (2) the daemon writes the queue (`MemoryStore.attach_daemon`, `drain`); (3a) the default
+  location (`datadir.py`; `MOTIF_AI_DATA_DIR` moves it, for containers and tests), durable by
+  default, resume; (3b) interrupted turns; (3c) tool journaling.
+- **Journal.** Records are `length | crc32 | JSON`; a torn or damaged tail is dropped; replay writes
+  only batches whose highest sequence number the database does not have; it is emptied when the
+  writer is idle and bigger than 1 MiB, and on a clean close.
+- **Resume** reads, on first use, the agent's newest conversation (by sequence number over
+  messages and nodes): live nodes (latest version, not merged), turn counter, last `raw_turns`
+  exchanges. Unwritten folds of a crashed run are made again. `clear_history()` stores a
+  `conversation_start` message so that a restart does not bring the old conversation back.
+- **Interrupted turns.** The input is stored in `prepare()`, before the model call. Records used:
+  `turn_failed` (a failed or given-up turn), `turn_attempt` (a retry), `tool_request` (calls and
+  arguments, before any runs), with the existing `tool_call` and `tool` stored live. A turn is open
+  if it has an input and no reply, no node and no `turn_failed`. `get_history()` shows a turn only
+  once it has a reply (so an input that was never answered is kept in the store, not shown; this
+  differs from the first design, which kept abandoned turns in the history).
+- **Poison input.** After `max_attempts` the turn is marked failed; the same input sent again raises
+  `PoisonTurnError` once.
+- **Tools.** `effects` on a toolset entry; `ToolOutcomeUnknownError` when a request of a tool with
+  effects has no stored result. A recall retry inside a turn reuses what the turn already got
+  answered.
+- **Measured** (`benchmarks/maintenance_latency.py durability`, median of 9, dummy model): durable
+  +0.03 ms per `send()` (noise level), fsync on every turn +0.36 ms; `commit()` alone 0.038 ms
+  without a journal, 0.071 ms with, 0.218 ms with fsync. The daemon as writer: no change against the
+  writer thread.
+- **Tests.** Real `SIGKILL`s: during `commit()` with the daemon far behind, in the middle of a model
+  call, in the middle of a tool call (effect done, result lost) and after the tools (reply lost).
+
+The first design follows.
 
 - **Durable by default for the SDK-managed store**, in a file at a default location chosen by the
   SDK (the user cannot set it; AgentOS decides it for enterprise deployments). It is keyed by the
@@ -894,7 +929,12 @@ between runs (API stalls), so the real-model comparison shows no change rather t
 - Merging never deletes anything, so the store (in memory) keeps growing with the conversation; the
   live graph, and what is sent, do not.
 - A value set only in a state block or through the API is found by keyword, not by vector.
-- One `MemoryStore` per database file. Queued writes are lost on a crash.
+- One `MemoryStore` per database file (enforced by a lock on the journal). With the default
+  `fsync="never"` a crash of the process loses nothing a caller was told about, but a loss of power
+  can lose the last turns not yet flushed by the operating system; `fsync="commit"` closes that gap
+  at about 0.4 ms per `send()` (on macOS `fsync` does not flush the drive's own cache, `F_FULLFSYNC` would, as with SQLite's default; not used). The journal and the database are not encrypted (roadmap).
+- Tool results are stored twice at most: once as the tool message, and arguments in a small
+  request record. A tool that has effects and no recorded result is never repeated on a guess.
 - Linux support is not complete: `sqlite-vec` and `onnxruntime` publish no musl (Alpine) packages
   on PyPI, so installation is expected to fail there. How to cover Alpine is undecided.
 - macOS: verified natively (no Docker) on Apple Silicon, python.org 3.12 and Homebrew 3.13, with
