@@ -967,6 +967,22 @@ single in-memory connection. In a non-stop burst that forces passes (far behind)
 a 1 s pause: `send()` mean 1.94 s off, 1.98 s on; median 1.36 s off, 1.32 s on. The tail differs
 between runs (API stalls), so the real-model comparison shows no change rather than a precise number.
 
+## Prompt order and the provider's prompt cache (measured, gpt-4.1-mini)
+
+The system prompt is the role, then the memory (changes every turn), then the state instruction.
+Only the role is the same from turn to turn. `benchmarks/prompt_order.py` compared this with the
+instruction placed before the memory (about 250 tokens more of stable prefix), with a role prompt
+long enough to cache (about 2,050 prompt tokens per call): cached share 6% against 6%, `send()`
+median 1.95 s against 1.93 s, usable state blocks 17/18 against 16/18. No gain, so the order is
+unchanged. Direct calls showed the provider does cache: an identical 2,100-token prompt was 90%
+cached from the second call, and a 2,400-token role prompt with a short changing tail was 90%
+cached. But a shared prefix of about 1,450 tokens followed by 100 or more changing tokens was not
+cached at all (0 of 4 calls), and the SDK's own long-role run showed none either. So caching
+depends on how long the shared prefix is compared with the part that changes, and the memory text
+changes every turn. A benefit is only likely with role prompts of 2,000 tokens or more, and then it
+comes from the role prompt alone, with no reordering. Not tested: other providers, other models,
+and `cache_control` markers for Anthropic models, which this SDK does not set.
+
 ## Known limits
 
 - Search does not wait for pending writes or embeddings.
