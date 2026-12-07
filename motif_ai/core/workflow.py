@@ -574,7 +574,9 @@ class Workflow:
         prepared = None
         transcript: List[Message] = []
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
+            # Off the event loop: the search and the embedding must not stall other agents.
+            prepared = await asyncio.to_thread(
+                state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))

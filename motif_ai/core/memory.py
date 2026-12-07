@@ -1158,6 +1158,9 @@ class MemoryStore:
 
         self._query_cache: "OrderedDict[str, Sequence[float]]" = OrderedDict()
         self._query_cache_lock = threading.Lock()
+        # Vectors of recent search questions, for any embedder (asking the same question again,
+        # a retry or a recall pass, does not embed it again).  Not shared with stored text.
+        self._search_vectors: "OrderedDict[str, Sequence[float]]" = OrderedDict()
         self._query_slots = threading.BoundedSemaphore(_MAX_PARALLEL_QUERIES)
         self._stopping = threading.Event()
         self._embed_queue: "queue.Queue[Any]" = queue.Queue()
@@ -1720,7 +1723,16 @@ class MemoryStore:
 
         def work() -> List[MessageRecord]:
             try:
-                vector = self._embedder.embed_query(query)
+                with self._query_cache_lock:
+                    vector = self._search_vectors.get(query)
+                    if vector is not None:
+                        self._search_vectors.move_to_end(query)
+                if vector is None:
+                    vector = self._embedder.embed_query(query)
+                    with self._query_cache_lock:
+                        self._search_vectors[query] = vector
+                        while len(self._search_vectors) > _QUERY_CACHE_SIZE:
+                            self._search_vectors.popitem(last=False)
                 if self._embedder.symmetric:
                     # Reused when this text is stored as a message.
                     with self._query_cache_lock:
