@@ -418,9 +418,8 @@ Open question: whether retrieving that text should also restore the belief.
   previous one is kept.
 - The graph scope is `MemoryConfig.graph` (`"workflow"` default, or `"agent"`); `Workflow.memory_graph()`
   returns a `WorkflowGraph` (nodes of its agents, lookup by id). Each agent keeps its own branch and
-  hot set. Search is still the agent's own: searching other agents' nodes needs the storage and
-  gRPC search interface to take a set of agents, and belongs with cross-agent references (phase 6,
-  the last phase of this feature). There is no per-agent override of `graph` yet (also phase 6).
+  hot set. Search is the agent's own by default; `search_scope="graph"` and `AgentNode(graph=...)` came in
+  phase 6c.
 - The daemon is woken when an agent registers, so a short `interval` is honoured at once (a long one
   had kept a thread asleep).
 
@@ -437,8 +436,8 @@ stand in for it until a hosted model or a larger machine is used.
 **Open points**
 
 1. Retrieving a faded belief's message does not restore the belief (decided).
-2. A per-agent override of the graph setting, and search across the agents of a shared graph: phase 6,
-   the last phase of this feature.
+2. A per-agent override of the graph setting, and search across the agents of a shared graph:
+   done in phase 6c (SQLite store only).
 3. Skipping an unchanged state (deferred).
 
 ## Cross-agent references
@@ -526,12 +525,12 @@ baseline; latency benchmarks; replay equality; concurrency; malformed blocks; ex
 3. **Integration** (done): context builder in `send()` / `send_async()`, pre-retrieval, `get_history()`.
 4. **Streaming** (done): `Workflow.stream()`, `LLMPool` support, early return, recall failsafe.
 5. **Maintenance** (done): decay, merge, daemon thread.
-6. **Durability, resume, refs and evaluation** (designed, not implemented; see "Phase 6 design"):
+6. **Durability, resume, refs and evaluation** (implemented; see "Phase 6 design"):
    6a durable store, journal, daemon as the writer, automatic resume of agents; 6b episode resume
    and replay; 6c cross-agent refs (within a workflow), per-agent `graph`, search across a shared
    graph, recall, token and latency benchmarks.
 
-## Phase 6 design (6a and 6b implemented; 6c not)
+## Phase 6 design (6a, 6b and 6c implemented)
 
 **Aim.** Make the runtime safe to deploy: a crash or restart must not lose a fact the caller was
 told about, must not need the conversation to be run again, and must not slow `send()`. Only the
@@ -657,14 +656,52 @@ The first design follows.
   run. They share the journal. Replay equality needs every reply, every env snapshot and the result of
   every tool with effects recorded.
 
-### 6c. Refs, graph override, search, evaluation
+### 6c. Refs, graph override, search, evaluation (implemented)
 
 - Cross-agent refs only within one workflow (across workflows needs AgentOS): `send(..., refs=[...])`
-  and a helper for an agent's latest node; resolved from memory, following `merged_into`, rendered
-  in their own section, counted as pinned and against the token budget.
-- A per-agent override of `MemoryConfig.graph`; search across the agents of a shared graph (the store
-  and gRPC search interface take a set of agents).
-- Benchmarks: recall, tokens per turn against full history, latency (with the journal on).
+  (also `send_async`, `stream`, `stream_async`; keyword only) takes agent names or node ids;
+  `Workflow.latest_node(agent)` gives an agent's newest node. A ref is resolved from memory, never
+  waits for an in-flight block, follows `merged_into`, is rendered in its own "Referenced notes"
+  section (labelled `(from <agent>)`), and is always included and counted against the token budget.
+  The ref is stored on the node (`StateNode.refs`, an edge of kind `ref`), so it survives a restart.
+- `AgentNode(..., graph="agent"|"workflow")` overrides `MemoryConfig.graph` for one agent;
+  `Workflow.memory_graph()` returns the graph the agent really uses.
+- `MemoryConfig(search_scope="graph")` makes an agent's retrieval search the notes of every agent
+  that shares its graph (`MemoryStore.search(..., also_agents=[...])`; results are fused by
+  reciprocal rank, retrieved notes are labelled with their agent). Default `"agent"`. Done for the
+  SQLite store only; the AgentOS gRPC definition is left as it is (decided).
+- Benchmarks: `benchmarks/retrieval_eval.py` (cross-agent recall and search cost),
+  `benchmarks/context_cost.py` (tokens per turn against full history, latency with refs and graph
+  search; dummy model, because real models add API stalls that hide the framework's own cost).
+
+**Measured (phase 6c, Apple M1, local).**
+
+Recall, 24 reworded questions, the facts spread over 3 agents with filler (`retrieval_eval.py`):
+
+| asker searches | recall@1 | recall@3 |
+|---|---|---|
+| its own notes (a third of the facts) | 25% | 25% |
+| the whole graph, an agent that heard nothing | 83% | 92% |
+| the whole graph, an agent with a third | 83% | 92% |
+
+The same questions against one agent holding everything: 79% and 92%. Spreading the facts over
+agents costs nothing in recall once the graph is searched. A search over 1, 2, 3 and 4 agents took a
+median 3.8, 5.1, 5.5 and 6.1 ms (about 0.8 ms per extra agent, one search each, then fused).
+
+Tokens the model is shown per turn, B answering questions about what A noted (`context_cost.py`,
+characters / 4, last 10 turns):
+
+| turns | whole history | B alone | `search_scope="graph"` | `refs=["A"]` |
+|---|---|---|---|---|
+| 100 | 1553 | 500 | 546 | 531 |
+| 400 | 5378 | 502 | 549 | 533 |
+
+The context stays flat as the conversation grows; the history grows linearly. Graph search adds
+about 47 tokens and a ref about 31 on this data. `send()` median, dummy model: at 100 turns 7.7 ms
+alone, 9.7 ms with graph search, 8.8 ms with a ref; at 400 turns 12.7, 19.3 and 16.7 ms. So the
+extra cost is a few milliseconds and it grows with the size of the shared graph, which a real model
+call (hundreds of milliseconds and up) hides. The history sizes are a model of a plain chat loop
+(fixed prompt plus every earlier turn in full), not a measured run of one.
 
 ### Decisions
 
