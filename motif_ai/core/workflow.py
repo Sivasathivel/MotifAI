@@ -52,6 +52,7 @@ from motif_ai.core.agent_memory import (
     PreparedTurn,
     WorkflowGraph,
 )
+from motif_ai.core.context import next_episode_tag
 from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
@@ -409,6 +410,13 @@ class Workflow:
             The user-turn text to send.
         """
         state = self._get_agent_state(agent_name)
+        tag = next_episode_tag() if state.memory is not None else None
+        if tag is not None:
+            # Inside an episode round that is being run again after a restart: this call was
+            # answered before, so the stored reply is the answer (the model is not called twice).
+            stored = state.memory.tagged_reply(tag)
+            if stored is not None:
+                return Message(role="assistant", content=stored)
         span_id = new_span_id()
 
         if self._observability:
@@ -423,7 +431,7 @@ class Workflow:
 
         prepared = None
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
@@ -503,6 +511,11 @@ class Workflow:
         which resolves tool calls when the agent has a ``toolset`` configured.
         """
         state = self._get_agent_state(agent_name)
+        tag = next_episode_tag() if state.memory is not None else None
+        if tag is not None:
+            stored = await asyncio.to_thread(state.memory.tagged_reply, tag)
+            if stored is not None:
+                return Message(role="assistant", content=stored)
         span_id = new_span_id()
 
         if self._observability:
@@ -518,7 +531,7 @@ class Workflow:
         prepared = None
         transcript: List[Message] = []
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
@@ -681,6 +694,7 @@ class Workflow:
                 yield message.content
             return message
 
+        tag = next_episode_tag() if state.memory is not None else None
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
@@ -695,7 +709,7 @@ class Workflow:
                     yield piece
                 response = Message(role="assistant", content="".join(parts))
             else:
-                prepared = state.memory.prepare(user_input, state.agent.system_prompt)
+                prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag)
                 pieces: "queue.Queue[Any]" = queue.Queue()
                 reader = self._open_reader(
                     state, prepared, state.memory.config.protocol.recall, on_text=pieces.put)
@@ -739,6 +753,7 @@ class Workflow:
                 yield message.content
             return
 
+        tag = next_episode_tag() if state.memory is not None else None
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
@@ -769,7 +784,7 @@ class Workflow:
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = await asyncio.to_thread(
-                    state.memory.prepare, user_input, state.agent.system_prompt)
+                    state.memory.prepare, user_input, state.agent.system_prompt, tag)
                 reader, pieces = open_reader(prepared, state.memory.config.protocol.recall)
                 while (piece := await pieces.get()) is not done:
                     yield piece

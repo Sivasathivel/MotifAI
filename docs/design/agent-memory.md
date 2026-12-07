@@ -531,7 +531,7 @@ baseline; latency benchmarks; replay equality; concurrency; malformed blocks; ex
    and replay; 6c cross-agent refs (within a workflow), per-agent `graph`, search across a shared
    graph, recall, token and latency benchmarks.
 
-## Phase 6 design (6a implemented; 6b and 6c not)
+## Phase 6 design (6a and 6b implemented; 6c not)
 
 **Aim.** Make the runtime safe to deploy: a crash or restart must not lose a fact the caller was
 told about, must not need the conversation to be run again, and must not slow `send()`. Only the
@@ -608,7 +608,36 @@ The first design follows.
   restarts it. It checks that everything acknowledged is present, that the conversation continues
   at the right turn, that an unfinished turn is finished once, and that folds are rebuilt.
 
-### 6b. Episode resume and replay
+### 6b. Episode resume and replay (implemented)
+
+As built, and where it differs from the first design:
+
+- **Journal.** One file per episode name (`episodes/` under the data directory), the same checksummed
+  journal as the stores. Records: `begin` (id, version, env, max rounds), `round` (round, env before
+  it), `action` (agent, text, written as soon as it returns), `commit` (rewards, next env), `end`.
+  A round left open (no `commit`) is carried on: its env and the actions already taken are used and
+  only the other agents are asked. A `round` record replaces an open round that an error left behind.
+  A stop between the last `commit` and `end` is detected on resume (the termination rule is run on
+  the trajectory) and the episode ends.
+- **Exactly once for `send()` agents.** The first design tagged turns in the agent journal and read
+  actions from there. As built, the episode journal is the record of actions, and the window between
+  an agent's reply being stored and its action being recorded is closed by a tag: `Episode.step()` runs
+  each callable inside `episode_turn_scope`, a `send()` in there takes `[episode, round, agent, call
+  number]`, the turn stores it (`episode_tag` message), and a repeated tag is answered from the stored
+  reply without calling the model (`Workflow.send` / `send_async`; `stream` stores the tag, does not
+  answer from it). Needs the callable to make the same sends in the same order when run again.
+- **Name.** `name=` or a default made of the agents' names and, for bound methods of a workflow, the
+  workflow's name. A finished episode is not resumed. A name is open once (lock on the journal).
+- **Env and actions.** JSON-serializable env or `env_codec=(to_json, from_json)`; actions must be `str`;
+  otherwise `EpisodeError`. `durable=False` keeps nothing and checks nothing.
+- **Version.** `version=` is recorded; another version refuses to carry on.
+- **Replay.** `Episode.replay(name)` reads the last recorded episode without running anything. It is
+  not a re-execution: model replies come from the record. A journal over 8 MiB is emptied when a new
+  episode begins (older, finished episodes are dropped).
+- **Tests.** Real `SIGKILL`s in the middle of a round, after an agent's reply was stored but before
+  the episode recorded it, and between rounds; the resumed result equals an uninterrupted run.
+
+The first design follows.
 
 - The unit of recovery is the round. Without it, a crash in the middle of a round leaves some
   agents one turn ahead of the episode, and repeating the round makes them act twice.

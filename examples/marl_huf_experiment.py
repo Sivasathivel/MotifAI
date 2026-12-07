@@ -42,6 +42,13 @@ import random
 import textwrap
 from typing import Any, Dict, List
 
+# A demo starts fresh every time.  Memory and episodes are kept between runs by default (a run
+# that stops carries on where it was), so this one keeps them in a folder it throws away.
+import os as _os
+import tempfile as _tempfile
+
+_os.environ.setdefault("MOTIF_AI_DATA_DIR", _tempfile.mkdtemp(prefix="motif-demo-"))
+
 from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detector
 from motif_ai.core.llm import CustomLLM, Message
 from motif_ai.core.nodes import AgentNode

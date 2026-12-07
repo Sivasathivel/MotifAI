@@ -544,15 +544,29 @@ class AgentMemory:
     # Before the call
     # ------------------------------------------------------------------
 
-    def prepare(self, user_input: str, base_prompt: str) -> PreparedTurn:
+    def prepare(self, user_input: str, base_prompt: str, tag: Optional[str] = None) -> PreparedTurn:
         store = self._get_store()  # raises if the store cannot start: a configuration error
         self._register_for_maintenance(store)
         self._ensure_resumed(store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
         with self._foreground():
-            return self._prepare(store, user_input, base_prompt)
+            return self._prepare(store, user_input, base_prompt, tag)
 
-    def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str) -> PreparedTurn:
+    def tagged_reply(self, tag: str) -> Optional[str]:
+        """The reply already stored for an episode ``tag`` (the visible text), or ``None``.
+        Used when an episode round is run again after a restart.  Never raises."""
+        try:
+            store = self._get_store()
+            self._ensure_resumed(store)
+            self.wait_pending()
+            reply = store.tagged_reply(self.workflow_id, self.agent_id, tag)
+        except Exception as exc:
+            logger.debug("Episode tag lookup of agent %r failed: %s", self.agent_id, exc)
+            return None
+        return None if reply is None else strip_control_blocks(reply)
+
+    def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str,
+                 tag: Optional[str] = None) -> PreparedTurn:
         recovered = False
         resumed_open: Optional[Dict[str, Any]] = None
         abandoned: Optional[Dict[str, Any]] = None
@@ -588,8 +602,12 @@ class AgentMemory:
         if recovered:
             self._mark_turn(conversation_id, turn, "turn_attempt", "")
         else:
-            self._commit([], [MessageRecord(
-                self.workflow_id, self.agent_id, conversation_id, turn, "user", user_input)])
+            stored = [MessageRecord(
+                self.workflow_id, self.agent_id, conversation_id, turn, "user", user_input)]
+            if tag is not None:
+                stored.append(MessageRecord(
+                    self.workflow_id, self.agent_id, conversation_id, turn, "episode_tag", tag))
+            self._commit([], stored)
         shown = {node.node_id for node in hot}
         with self._lock:
             # nodes folded into a hot node but not yet written (the newest few: bounded work)

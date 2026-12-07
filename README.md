@@ -184,6 +184,14 @@ trajectory = ep.run()
 
 The episode records every round's env snapshot, agent actions, and rewards — ready for policy-update steps or downstream analysis.
 
+**An episode survives a crash or a restart.** It is journaled as it is played (one file per episode name, in a folder the SDK chooses): run the same code again and an unfinished episode carries on at the round it stopped in, and an agent that already acted in that round is not asked again. An agent that goes through `Workflow.send` is answered from its stored reply even when the stop came after the reply was stored but before the episode recorded it, so its model is not called twice for one round. The result is the same as an uninterrupted run. A finished episode is not resumed (running again starts a new one); `ep.reset()` also starts a new one. To make this work:
+
+- The environment must be JSON-serializable (or pass `env_codec=(to_json, from_json)` for a dataclass or other type), and agents must return `str`. Otherwise `EpisodeError` says what to do, or pass `durable=False`.
+- The episode's name is the agents' names with their workflows' names (`episode-Canada@canada_workflow+...`); give `name="..."` when two different episodes use the same agents. A name is open in one place at a time.
+- Pass `version="..."` and change it when your reward, update or termination rules change: an episode recorded by another version refuses to carry on instead of mixing two sets of rules.
+- `reward_fn`, `env_update_fn` and `termination_fn` are supplied again on restart and must depend only on their arguments. An agent that does not use `Workflow.send` is simply run again for an open round, so it must be safe to repeat.
+- `Episode.replay("name")` returns the recorded rounds of the last episode (env, actions, rewards) without calling any agent or model.
+
 ### LLM pool — cost-aware routing with fallback
 
 `LLMPool` is a drop-in replacement for `llm=` on any `AgentNode`. It routes across multiple backends according to a policy and falls back transparently on failure:

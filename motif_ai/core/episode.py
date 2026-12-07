@@ -64,13 +64,23 @@ Quick-start example::
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import json
+import logging
+import os
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from motif_ai.core.exceptions import EpisodeError
+from motif_ai.core.context import episode_turn_scope
+from motif_ai.core.datadir import episode_journal_path
+from motif_ai.core.exceptions import EpisodeError, MemoryStoreError
+from motif_ai.core.journal import Journal, MemoryInUseError
+
+logger = logging.getLogger(__name__)
 from motif_ai.core.observability import (
     ObservabilityHook,
     EpisodeStepStart,
@@ -177,6 +187,10 @@ class Episode:
         termination_fn: Optional[Callable[["EpisodeStep", List["EpisodeStep"]], bool]] = None,
         max_rounds: int = 100,
         observability: Optional[ObservabilityHook] = None,
+        name: Optional[str] = None,
+        version: str = "",
+        durable: bool = True,
+        env_codec: Optional[Tuple[Callable[[Any], Any], Callable[[Any], Any]]] = None,
     ) -> None:
         if not agents:
             raise ValueError("Episode requires at least one agent.")
@@ -197,6 +211,13 @@ class Episode:
 
         self._observability: Optional[ObservabilityHook] = observability
         self.episode_id: str = new_trace_id()   # stable ID for this episode
+        self.name: str = name or _default_name(agents)
+        self.version = version
+        self.durable = durable
+        self._codec = env_codec
+        self._journal: Optional[Journal] = None
+        self._started = False
+        self._open_round: Optional[Dict[str, Any]] = None   # a round the last run stopped in
 
     # ------------------------------------------------------------------
     # Public interface
@@ -215,6 +236,7 @@ class Episode:
         RuntimeError
             If the episode is already done.
         """
+        self._ensure_started()
         if self.done:
             raise EpisodeError(
                 "Episode is already done. Call reset() to start a new episode.",
@@ -222,13 +244,22 @@ class Episode:
             )
         if self.round >= self.max_rounds:
             self.done = True
+            self._finish_journal()
             raise EpisodeError(
                 f"Episode reached max_rounds ({self.max_rounds}) without terminating.",
                 episode_id=self.episode_id,
             )
 
         self.round += 1
-        env_snapshot = copy.deepcopy(self._env)
+        recorded: Dict[str, str] = {}
+        if self._open_round is not None and self._open_round["round"] == self.round:
+            # The last run stopped in this round: its env and the actions already taken are used.
+            env_snapshot = self._open_round["env"]
+            recorded = self._open_round["actions"]
+        else:
+            env_snapshot = copy.deepcopy(self._env)
+            self._log({"k": "round", "round": self.round, "env": self._encode(env_snapshot)})
+        self._open_round = None
         step_span_id = new_span_id()
 
         if self._observability:
@@ -245,7 +276,19 @@ class Episode:
         # collect actions from all agents in registration order
         actions: Dict[str, str] = {}
         for name, act_fn in self.agents.items():
-            actions[name] = act_fn(env_snapshot, self.round)
+            if name in recorded:
+                actions[name] = recorded[name]          # taken before the stop: not asked again
+                continue
+            # Inside the scope a workflow answers a send() it has already answered in this round
+            # (the stop came after the agent's reply but before it was recorded here).
+            with (episode_turn_scope(self.episode_id, self.round, name)
+                  if self._journal is not None else contextlib.nullcontext()):
+                actions[name] = act_fn(env_snapshot, self.round)
+            if self._journal is not None and not isinstance(actions[name], str):
+                raise EpisodeError(
+                    f"Agent {name!r} returned {type(actions[name]).__name__}, not str: an episode "
+                    "that is kept needs str actions (or durable=False).", episode_id=self.episode_id)
+            self._log({"k": "action", "round": self.round, "agent": name, "action": actions[name]})
 
         # compute rewards
         rewards = self.reward_fn(env_snapshot, actions, self.round)
@@ -260,6 +303,9 @@ class Episode:
             actions=actions,
             rewards=rewards,
         )
+        self._log({"k": "commit", "round": self.round,
+                   "rewards": {str(k): float(v) for k, v in rewards.items()},
+                   "env": self._encode(self._env)})
         self.trajectory.append(episode_step)
 
         # check termination
@@ -267,6 +313,8 @@ class Episode:
             self.done = True
         elif self.round >= self.max_rounds:
             self.done = True
+        if self.done:
+            self._finish_journal()
 
         if self._observability:
             _safe_emit(self._observability, EpisodeStepEnd(
@@ -307,9 +355,133 @@ class Episode:
         else:
             # Restore to the state the episode was constructed with.
             self._env = copy.deepcopy(self._initial_env)
+        self._finish_journal()                  # a new episode begins at the next step
+        self._started = False
+        self._open_round = None
         self.trajectory = []
         self.round = 0
         self.done = False
+
+    # ------------------------------------------------------------------
+    # Durability: the journal of the episode, and carrying on after a stop
+    # ------------------------------------------------------------------
+
+    def _encode(self, value: Any) -> Any:
+        if self._journal is None:
+            return None                       # nothing is kept, so nothing to check
+        try:
+            encoded = self._codec[0](value) if self._codec else value
+            json.dumps(encoded)
+        except (TypeError, ValueError) as exc:
+            raise EpisodeError(
+                f"The environment of episode {self.name!r} cannot be stored ({exc}). Make it "
+                "JSON-serializable, pass env_codec=(to_json, from_json), or use durable=False.",
+                episode_id=self.episode_id) from exc
+        return encoded
+
+    def _decode(self, obj: Any) -> Any:
+        return self._codec[1](obj) if self._codec else obj
+
+    def _log(self, record: Dict[str, Any]) -> None:
+        if self._journal is None:
+            return
+        try:
+            self._journal.append(record)
+        except (MemoryStoreError, TypeError, ValueError) as exc:
+            raise EpisodeError(f"Episode {self.name!r} could not be recorded: {exc}",
+                               episode_id=self.episode_id) from exc
+
+    def _ensure_started(self) -> None:
+        """On the first step: open the journal and carry on the episode it holds, or begin one."""
+        if self._started:
+            return
+        self._started = True
+        if not self.durable:
+            return
+        try:
+            self._journal = Journal(episode_journal_path(self.name))
+        except MemoryInUseError as exc:
+            self._started = False
+            raise EpisodeError(
+                f"The episode {self.name!r} is already open (in this process or another). Give "
+                "this one another name=..., or close the other.",
+                episode_id=self.episode_id) from exc
+        weakref.finalize(self, self._journal.close)
+        state = _load(self._journal.read())
+        if state is None or state["ended"]:
+            if self._journal.size() > _JOURNAL_COMPACT_BYTES:
+                self._journal.reset()               # older, finished episodes are dropped
+            self._log({"k": "begin", "id": self.episode_id, "version": self.version,
+                       "env": self._encode(self._env), "max_rounds": self.max_rounds})
+            return
+        if state["version"] != self.version:
+            version = state["version"]
+            self._journal.close()
+            self._journal, self._started = None, False
+            raise EpisodeError(
+                f"Episode {self.name!r} was recorded by version {version!r}, this is version "
+                f"{self.version!r}. Use the same version to carry on, or reset() it.",
+                episode_id=self.episode_id)
+        self.episode_id = state["id"]
+        self.trajectory = [
+            EpisodeStep(round=r["round"], env_state=self._decode(r["env"]), actions=r["actions"],
+                        rewards=r["rewards"]) for r in state["rounds"]]
+        self.round = len(self.trajectory)
+        self._env = self._decode(state["rounds"][-1]["next_env"] if state["rounds"]
+                                 else state["env"])
+        if state["open"] is not None:
+            open_round = dict(state["open"], env=self._decode(state["open"]["env"]))
+            if open_round["round"] != self.round + 1:
+                raise EpisodeError(f"Episode {self.name!r} has a damaged record (round "
+                                   f"{open_round['round']} after {self.round}).",
+                                   episode_id=self.episode_id)
+            self._open_round = open_round
+        elif self.trajectory and (
+                (self.termination_fn is not None
+                 and self.termination_fn(self.trajectory[-1], self.trajectory))
+                or self.round >= self.max_rounds):
+            self.done = True                         # the stop came just before the end was recorded
+            self._finish_journal()
+        logger.info("Episode %r carries on at round %d.", self.name, self.round + 1)
+
+    def _finish_journal(self) -> None:
+        """The episode is over (or reset): say so, and let another process use the file."""
+        journal, self._journal = self._journal, None
+        if journal is not None:
+            try:
+                journal.append({"k": "end"})
+            except (MemoryStoreError, OSError):
+                pass
+            journal.close()
+
+    def close(self) -> None:
+        """Let go of the journal without ending the episode: it carries on at the next step, here
+        or in another process."""
+        journal, self._journal = self._journal, None
+        if journal is not None:
+            journal.close()
+        self._started = False
+
+    @staticmethod
+    def replay(
+        name: str, env_codec: Optional[Tuple[Callable[[Any], Any], Callable[[Any], Any]]] = None
+    ) -> List["EpisodeStep"]:
+        """The rounds of the last episode recorded under ``name``, as they were played: the
+        environment before each round, every action and every reward.  Nothing is run: no agent
+        and no model is called."""
+        path = episode_journal_path(name)
+        if not os.path.exists(path):
+            return []
+        journal = Journal(path)
+        try:
+            state = _load(journal.read())
+        finally:
+            journal.close()
+        if state is None:
+            return []
+        decode = env_codec[1] if env_codec else (lambda value: value)
+        return [EpisodeStep(round=r["round"], env_state=decode(r["env"]), actions=r["actions"],
+                            rewards=r["rewards"]) for r in state["rounds"]]
 
     # ------------------------------------------------------------------
     # Convenience
@@ -334,6 +506,53 @@ class Episode:
             "cumulative_rewards": cumulative,
             "final_actions": self.trajectory[-1].actions if self.trajectory else {},
         }
+
+
+# ---------------------------------------------------------------------------
+# The journal of an episode
+# ---------------------------------------------------------------------------
+
+_JOURNAL_COMPACT_BYTES = 8 * 1024 * 1024    # a new episode empties a journal bigger than this
+
+
+def _default_name(agents: Dict[str, Callable[..., Any]]) -> str:
+    """A name that is the same in every run: the agents, with the workflow each belongs to."""
+    parts = []
+    for agent, fn in sorted(agents.items()):
+        workflow = getattr(getattr(fn, "__self__", None), "name", None)
+        parts.append(f"{agent}@{workflow}" if isinstance(workflow, str) else str(agent))
+    return "episode-" + "+".join(parts)
+
+
+def _load(records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The last episode of a journal: its rounds, the round it stopped in (if any), whether it ended."""
+    begin = None
+    for index in range(len(records) - 1, -1, -1):
+        if records[index].get("k") == "begin":
+            begin = index
+            break
+    if begin is None:
+        return None
+    first = records[begin]
+    state: Dict[str, Any] = {"id": first["id"], "version": first.get("version", ""),
+                             "env": first["env"], "rounds": [], "open": None, "ended": False}
+    for record in records[begin + 1:]:
+        kind = record.get("k")
+        if kind == "round":               # a round that was started again replaces one left open
+            state["open"] = {"round": record["round"], "env": record["env"], "actions": {}}
+        elif kind == "action" and state["open"] is not None \
+                and state["open"]["round"] == record["round"]:
+            state["open"]["actions"][record["agent"]] = record["action"]
+        elif kind == "commit" and state["open"] is not None \
+                and state["open"]["round"] == record["round"]:
+            open_round = state["open"]
+            state["rounds"].append({"round": record["round"], "env": open_round["env"],
+                                    "actions": open_round["actions"],
+                                    "rewards": record["rewards"], "next_env": record["env"]})
+            state["open"] = None
+        elif kind == "end":
+            state["ended"] = True
+    return state
 
 
 # ---------------------------------------------------------------------------

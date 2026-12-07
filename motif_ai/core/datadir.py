@@ -30,6 +30,22 @@ def data_dir() -> str:
     return os.path.join(base, "motif-ai")
 
 
+def _file_name(name: str, suffix: str) -> str:
+    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")[:60] or "unnamed"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:10]
+    return f"{readable}-{digest}{suffix}"
+
+
+def episode_journal_path(episode_name: str) -> str:
+    """The journal file of an episode, creating its folder (owner only) if needed."""
+    folder = os.path.join(data_dir(), "episodes")
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise MemoryStoreError(f"Could not create the episode folder {folder!r}: {exc}") from exc
+    return os.path.join(folder, _file_name(episode_name, ".journal"))
+
+
 def workflow_db_path(workflow_name: str) -> str:
     """The database file of a workflow, creating its folder (owner only) if needed.
 

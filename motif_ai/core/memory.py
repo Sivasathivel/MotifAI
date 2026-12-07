@@ -582,6 +582,21 @@ class SQLiteBackend:
                 "live": live, "exchanges": exchanges,
                 "open_turn": self._open_turn(workflow_id, agent_id, conversation, last)}
 
+    def tagged_reply(self, workflow_id: str, agent_id: str, tag: str) -> Optional[str]:
+        """The stored reply of the turn that carries ``tag`` (see :mod:`motif_ai.core.context`),
+        or ``None`` if there is no such turn or it has no reply yet."""
+        rows = self._read(
+            "SELECT conversation_id, turn FROM messages WHERE workflow_id = ? AND agent_id = ? "
+            "AND role = 'episode_tag' AND content = ? ORDER BY seq DESC LIMIT 1",
+            (workflow_id, agent_id, tag))
+        if not rows:
+            return None
+        reply = self._read(
+            "SELECT content FROM messages WHERE workflow_id = ? AND agent_id = ? AND "
+            "conversation_id = ? AND turn = ? AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
+            (workflow_id, agent_id, rows[0][0], rows[0][1]))
+        return reply[0][0] if reply else None
+
     def _open_turn(self, workflow_id: str, agent_id: str, conversation: str,
                    last: Optional[int]) -> Optional[dict]:
         """The last turn if the process stopped in the middle of it: an input that was stored
@@ -1421,6 +1436,14 @@ class MemoryStore:
             return None
         self.flush()
         return info(workflow_id, agent_id, raw_turns)
+
+    def tagged_reply(self, workflow_id: str, agent_id: str, tag: str) -> Optional[str]:
+        """The stored reply of the turn with this episode tag, if it was answered."""
+        lookup = getattr(self.backend, "tagged_reply", None)
+        if lookup is None:
+            return None
+        self.flush()
+        return lookup(workflow_id, agent_id, tag)
 
     def _replay_journal(self) -> None:
         """Write the batches of the journal that the database does not hold, then empty it."""
