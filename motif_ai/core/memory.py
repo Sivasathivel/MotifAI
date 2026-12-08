@@ -1208,6 +1208,7 @@ class MemoryStore:
         # (attach_daemon); then the daemon, and flush() and close() on the caller's thread.
         self._daemon: Any = None
         self._drain_lock = threading.Lock()      # one writer at a time, so batches stay in order
+        self._drainer: Optional[int] = None      # the thread that holds it
         self._thread: Optional[threading.Thread] = threading.Thread(
             target=self._write_loop, name="motif-memory-writer", daemon=True
         )
@@ -1505,15 +1506,26 @@ class MemoryStore:
             return self._queue.qsize()       # the store's own thread does this
         done = 0
         with self._drain_lock:
-            while max_batches is None or done < max_batches:
-                try:
-                    item = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not _STOP:
-                    self._apply(item)
-                done += 1
+            self._drainer = threading.get_ident()
+            try:
+                while max_batches is None or done < max_batches:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not _STOP:
+                        self._apply(item)
+                    done += 1
+            finally:
+                self._drainer = None
         return self._queue.qsize()
+
+    def used_by_this_thread(self) -> bool:
+        """Whether the calling thread is one that works for the stores in the background, or is
+        writing this one: such a thread must not wait in :meth:`close`."""
+        current = threading.current_thread()
+        return (self._drainer == current.ident or current.name == "motif-maintenance"
+                or current is self._thread or current is self._embed_thread)
 
     def attach_daemon(self, daemon: Any) -> None:
         """Let the maintenance daemon write the queue, in place of this store's own thread.

@@ -38,6 +38,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The embedding model starts loading in the background when a `Workflow` is built, not in the first `send()`
 - The background embedding queue is bounded (`MemoryConfig(embedding_queue_size=1000)`, `None` for no limit; also on `MemoryStore`) without ever blocking a commit: what does not fit is embedded once the queue has drained. A failed embedding is retried (`embedding_retries=2`) and no longer takes the rest of its batch with it; `MemoryStore.embedding_status()` reports pending, limit, deferred and failed
 - A slow disk no longer freezes the event loop in `send_async` / `stream_async` (storage writes, the recall search and tool records run in a thread), and maintenance no longer holds an agent's lock while it writes
+- A deadlock that stopped all background writes and maintenance of the process: a garbage-collected workflow could be closed on the thread that was writing its memory
 
 #### Changed (breaking)
 - `ChoreoError` renamed to `MotifError`; `CHOREO_*` environment variables renamed to `MOTIF_*`

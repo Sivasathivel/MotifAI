@@ -349,7 +349,7 @@ class Workflow:
                     store.attach_daemon(MaintenanceDaemon.instance())
                     # Released when the workflow is garbage-collected; the store also
                     # registers itself to be flushed at exit.
-                    weakref.finalize(self, _close_quietly, store)
+                    weakref.finalize(self, _close_abandoned, store)
             return self._memory_store
 
     @property
@@ -1116,6 +1116,19 @@ class Workflow:
             agg["calls"] += 1
             agg["total_latency"] += latency
             agg["total_memory"] += memory_used
+
+
+def _close_abandoned(store: MemoryStore) -> None:
+    """Close the store of a workflow that was garbage-collected.
+
+    The collector runs this on whichever thread triggered it.  That can be a thread which is
+    writing for this very store, and closing it there would wait for that same thread for ever,
+    stopping all background work of the process: then another thread closes it.
+    """
+    if store.used_by_this_thread():
+        threading.Thread(target=_close_quietly, args=(store,), name="motif-close").start()
+    else:
+        _close_quietly(store)
 
 
 def _close_quietly(store: MemoryStore) -> None:

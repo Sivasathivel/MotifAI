@@ -225,6 +225,7 @@ def test_search_can_reach_the_notes_of_the_other_agents_of_the_graph():
     wf.send("A", "the vault code is 4711 and the colour is purple")
     for i in range(4):
         wf.send("A", f"filler talk number {i} about nothing")
+    wf.memory_store.flush()     # a search sees what is written; writing is behind the send
     wf.send("B", "what is the vault code colour")
     system = model.system("B")
     assert "(from A)" in system and "4711" in system
