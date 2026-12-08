@@ -13,6 +13,7 @@ Three concrete node types are provided:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
@@ -363,8 +364,9 @@ class AgentNode(BaseNode):
             if transcript is not None:
                 transcript.append(requested)
             if tool_journal is not None:        # before any call runs: what is about to be asked
-                tool_journal.request(response.content, [
-                    (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls])
+                # Stored off the event loop, and awaited: it is on record before a tool runs.
+                await asyncio.shield(asyncio.to_thread(tool_journal.request, response.content, [
+                    (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
             for req in response.tool_calls:
                 result = None
                 if tool_journal is not None and self.tool_has_effects(req.tool_name):
@@ -372,7 +374,8 @@ class AgentNode(BaseNode):
                 if result is None:
                     result = await self.invoke_tool(req.tool_name, req.arguments)
                 if tool_journal is not None:
-                    tool_journal.result(req.tool_call_id, result)
+                    await asyncio.shield(asyncio.to_thread(
+                        tool_journal.result, req.tool_call_id, result))
                 answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
                 messages.append(answered)
                 if transcript is not None:

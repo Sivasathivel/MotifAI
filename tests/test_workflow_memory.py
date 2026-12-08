@@ -494,3 +494,67 @@ def test_the_reminder_can_be_a_system_message_or_switched_off():
     wf, script = make(memory=MemoryConfig(protocol=StateProtocolConfig(reminder=None)))
     wf.send("A", "hello")
     assert script.calls[-1][-1].content == "hello"
+
+
+# ---------------------------------------------------------------------------
+# Pinned values are not turns: they must not push the notes of real turns out
+# ---------------------------------------------------------------------------
+
+def _pins_between_two_turns(name, config, restart=False, maintain=False):
+    prompts = []
+
+    def reply(prompt, context=None, **kw):
+        prompts.append("\n".join(m.content for m in context))
+        n = len(prompts)
+        fields = {"topic": "talks", "summary": f"summary {n}"} if n == 1 else {"topic": "talks"}
+        return f'ok <motif_state>{json.dumps(fields)}</motif_state>'
+
+    def open_():
+        wf = Workflow(name, memory=config)
+        AgentNode(wf, "A", role="r", llm=CustomLLM(reply))
+        return wf
+
+    wf = open_()
+    wf.send("A", "hello")
+    for i in range(8):                                  # more than the hot set holds
+        wf.remember("A", f"k{i}", i)
+    if maintain:
+        wf.run_maintenance()
+    if restart:
+        wf.close_sync()
+        wf = open_()
+    wf.send("A", "next")                                # a block without a summary
+    wf.send("A", "last")
+    wf.close_sync()
+    return prompts
+
+
+@pytest.mark.parametrize("restart,maintain", [(False, False), (False, True), (True, False), (True, True)])
+def test_pinned_values_do_not_push_out_the_notes_of_turns(tmp_path, monkeypatch, restart, maintain):
+    monkeypatch.setenv("MOTIF_AI_DATA_DIR", str(tmp_path))
+    prompts = _pins_between_two_turns("pins", MemoryConfig(), restart, maintain)
+    for prompt in prompts[1:]:                          # the turn after, and the one that inherits
+        notes = prompt[prompt.index("Recent notes:"):]
+        assert "summary 1" in notes and "Remembered" not in prompt
+        assert all(f"k{i} = {i}" in prompt for i in range(8))
+
+
+@pytest.mark.parametrize("turn_first", [False, True])
+def test_a_reference_to_an_agent_includes_what_was_just_remembered_for_it(turn_first):
+    prompts = []
+
+    def reply(prompt, context=None, **kw):
+        prompts.append("\n".join(m.content for m in context))
+        return 'ok <motif_state>{"summary": "A looked at the budget"}</motif_state>'
+
+    wf = Workflow("shared", memory=MemoryConfig(durable=False))
+    AgentNode(wf, "A", role="r", llm=CustomLLM(reply))
+    AgentNode(wf, "B", role="r", llm=CustomLLM(reply))
+    if turn_first:
+        wf.send("A", "look at it")
+    wf.remember("A", "budget", 4000)
+    wf.remember("A", "owner", "dana")
+    wf.send("B", "what did A find?", refs=["A"])
+    assert "budget=4000" in prompts[-1] and "owner=" in prompts[-1]
+    assert ("A looked at the budget" in prompts[-1]) is turn_first
+    wf.close_sync()

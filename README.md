@@ -5,7 +5,7 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/motif-ai)](https://pypi.org/project/motif-ai/)
 [![License](https://img.shields.io/badge/license-ELv2-blue)](LICENSE)
 
-**Python SDK for multi-agent LLM workflows** — MARL episode loop, cost-aware LLM pool routing, OTEL observability, and graph-based agent memory (storage layer; not yet wired into `Workflow`).
+**Python SDK for multi-agent LLM workflows** — MARL episode loop, cost-aware LLM pool routing, OTEL observability, and graph-based agent memory.
 
 > **Formerly `choreo-mini`.** Renamed to MotifAI in v0.3.0 — install with `pip install motif-ai` and `import motif_ai`.
 
@@ -34,7 +34,9 @@ export OPENAI_API_KEY=sk-...
 python examples/cusma_negotiation.py
 ```
 
-Sample terminal output (3 rounds, live):
+Without a key the demo runs on scripted replies. Each negotiator keeps its own memory (no manual history trimming, red lines pinned), and with `MOTIF_AI_DATA_DIR=./state` a stopped negotiation carries on at the round it stopped in. These features are on the `dev` branch and not yet on PyPI, so [install from source](#quick-start-from-source) to use them.
+
+Abridged terminal output (3 rounds):
 
 ```
 ╔══════════════════════════════════════════════════════════════════════╗
@@ -78,6 +80,49 @@ Each party stops for a **different reason**. No Nash equilibrium required.
 
 ---
 
+## Benchmarks: `main` (0.3.0) against `dev`
+
+Three negotiators, each turn carrying the other two parties' offers. Three facts are planted in round 1 and asked for after the last round. Measured on an Apple M1 in December 2026.
+
+```bash
+python3 benchmarks/cusma_compare.py                              # scripted model, no key
+OPENAI_API_KEY=... python3 benchmarks/cusma_compare.py --live    # real model
+```
+
+**Scripted model**, so only the framework is measured. Tokens are estimated as characters / 4. A fact counts as available when it is in what the model was sent.
+
+| | `main`, full history | `dev`, memory | `dev`, memory + pinned facts |
+|---|---|---|---|
+| **8 rounds:** input tokens per call, last round | 20,178 | 8,555 | 14,237 |
+| Total input tokens | 243,916 | 142,578 | 238,798 |
+| **24 rounds:** input tokens per call, last round | 65,956 | 11,103 | 17,004 |
+| Total input tokens | 2,378,506 | 657,203 | 1,031,740 |
+| SDK time per `send()` (median, 8 / 24 rounds) | under 0.1 ms | 17 / 17 ms | 34 / 18 ms |
+| Fact from the agent's own input (8 / 24 rounds) | 3 / 3 of 3 | 3 / 3 of 3 | 3 / 3 of 3 |
+| Fact at the end of another party's offer | 3 of 3 | **0 of 3** | 3 of 3 |
+| Fact the agent said itself | 3 of 3 | **0 of 3** | 3 of 3 |
+
+* **Memory alone loses facts here.** The ledger keeps the first 2,000 characters of each input, and the agent's own replies survive only as far as its notes record them.
+* **Pinning facts keeps them.** The demo's `pin_facts` calls `wf.remember()` for every figure and identifier the agent is told or says. It is application code: facts written only in words are not caught.
+* Pinned values are in every prompt, so they cost tokens: with them, total input falls by 2% over 8 rounds and 57% over 24 (42% and 72% without). The scripted replies repeat, so a real conversation, with more distinct figures, would pin more.
+* Most of the time per `send()` is the search made before the model call. `MemoryConfig(pre_retrieval=False)` brings it to about 1 ms, but memory alone then loses the fact from the agent's own input over 24 rounds.
+* When the process is killed in round 2 of 3 and run again, `dev` makes the 9 model calls needed; `main` makes 14.
+
+**Real model (`gpt-4.1-mini`)**, same settings, one run of each:
+
+| | `main`, full history | `dev`, memory | `dev`, memory + pinned facts |
+|---|---|---|---|
+| Total input tokens, 8 / 16 rounds | 89,634 / 408,202 | 78,252 / 250,018 | 80,406 / 274,177 |
+| Total output tokens, 8 / 16 rounds | 8,696 / 18,971 | 11,920 / 21,792 | 12,354 / 24,392 |
+| Median time per `send()`, 8 / 16 rounds | 3.3 / 3.7 s | 3.1 / 3.0 s | 2.9 / 3.0 s |
+| Fact from the agent's own input, 8 / 16 rounds | 3 / 3 of 3 | 3 / 3 of 3 | 3 / 3 of 3 |
+| Fact at the end of another party's offer | 3 / 3 of 3 | **2 / 0** of 3 | 3 / 3 of 3 |
+| Fact the agent said itself | 3 / 3 of 3 | **0 / 0** of 3 | 3 / 3 of 3 |
+
+Output is higher with memory because the model writes a state block with every reply. Times vary between runs by as much as the differences shown. In an earlier run with pins, one of nine facts at 16 rounds was in the prompt but answered wrongly, so these figures are not a guarantee.
+
+---
+
 ## Installation
 
 ```bash
@@ -90,7 +135,9 @@ Apple Silicon with macOS 14 or newer; see the compatibility notes in `docs/desig
 
 Everything is installed by default, including OpenTelemetry export and the embedding model used by agent memory. There are no optional extras apart from `dev`.
 
-Framework converters (LangGraph, CrewAI, AutoGen) are no longer part of motif-ai; they will be distributed separately.
+### Runtime conversion has moved out of this SDK
+
+motif-ai **no longer converts workflows to other runtimes** (LangGraph, CrewAI, AutoGen). The converters, the `motif_ai` command line tool and the framework extras are not part of the SDK; the feature is being moved to its own repository. motif-ai runs your workflows itself. Version 0.3.0 on PyPI still includes the converters.
 
 ---
 
@@ -231,7 +278,7 @@ for s in pool.stats:
 
 ## Observability and tracing
 
-Every framework boundary emits a typed event. Pass a hook to any workflow, episode, or pool:
+The SDK emits typed events at workflow, episode, pool and LLM boundaries. Pass a hook to any workflow, episode, pool or `LLM` (streaming LLM calls do not emit request events yet). It is instrumentation, not a tracing platform: see [how it compares with Langfuse and LangSmith](docs/observability-comparison.md).
 
 ```python
 from motif_ai import StdoutHook, JsonFileHook, CompositeHook, OTLPHook
@@ -422,9 +469,9 @@ python examples/llm_pool_scheduling.py
 
 - **Core runtime** (`Workflow`, `AgentNode`, `LLM`, `BeliefState`, `Episode`) — stable
 - **LLMPool** — production-ready, 4 routing policies, stats, observability events
-- **Observability / OTEL** — full hook system, NDJSON, OTLP export, composite fan-out
+- **Observability / OTEL** — hook system, NDJSON, composite fan-out, basic OTLP export ([known gaps](docs/observability-comparison.md))
 - **MCP client + server** — consume external MCP servers and expose workflows as MCP servers
-- **Agent memory** — in progress; storage and hybrid search are in place
+- **Agent memory** — on `dev`: wired into `Workflow`, durable and resumable; not yet released
 
 ---
 
@@ -433,7 +480,6 @@ python examples/llm_pool_scheduling.py
 - **Developer documentation** — full API reference, tutorials, architecture guide
 - **Policy update hooks** — plug gradient or tabular RL updates into the `Episode` trajectory
 - **A2A (agent-to-agent)** — explicit handoffs, delegation, structured cross-agent messaging
-- **Agent memory integration** — state protocol, context building, streaming, decay and merging
 - **Async-native episode** — `async def step()` for concurrent agent calls per round
 
 ---

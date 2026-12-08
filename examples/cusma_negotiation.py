@@ -21,8 +21,20 @@ Optional env vars::
 
     CUSMA_MODEL=gpt-4o-mini     # model to use (default: gpt-4o-mini)
     CUSMA_MAX_ROUNDS=8          # max negotiation rounds (default: 8)
+    MOTIF_AI_DATA_DIR=./state   # keep memory and the episode, so a stopped run carries on
 
 Output is written to output/cusma_trace.ndjson.
+
+What the SDK does for this demo
+-------------------------------
+* **Memory** — each negotiator is sent its notes, a ledger of what it was told, the last
+  exchange and the new input, not the whole conversation.  The history is never trimmed
+  by hand.
+* **Pinned values** — each country's red lines (``wf.remember``) are in every prompt, as are the figures and identifiers each
+  agent was told or said (``pin_facts``).
+* **Resumable episode** — with ``MOTIF_AI_DATA_DIR`` set, running again after a stop
+  carries on at the unfinished round without asking an agent twice.
+* Each country has its own ``Workflow``, so no country can read another's notes.
 
 Architecture
 ------------
@@ -49,6 +61,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -58,12 +71,11 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 # A demo starts fresh every time.  Memory and episodes are kept between runs by default (a run
-# that stops carries on where it was), so this one keeps them in a folder it throws away.
-import os as _os
-import tempfile as _tempfile
+# that stops carries on where it was), so unless you name a folder this one uses one it throws
+# away.  Set MOTIF_AI_DATA_DIR to see a stopped negotiation carry on.
+os.environ.setdefault("MOTIF_AI_DATA_DIR", tempfile.mkdtemp(prefix="motif-demo-"))
 
-_os.environ.setdefault("MOTIF_AI_DATA_DIR", _tempfile.mkdtemp(prefix="motif-demo-"))
-
+from motif_ai.core.agent_memory import MemoryConfig
 from motif_ai.core.episode import Episode
 from motif_ai.core.llm import LLM, CustomLLM
 from motif_ai.core.nodes import AgentNode
@@ -78,10 +90,6 @@ from motif_ai.core.workflow import Workflow
 API_KEY         = os.getenv("OPENAI_API_KEY", "").strip()
 MODEL           = os.getenv("CUSMA_MODEL", "gpt-4o-mini")
 MAX_ROUNDS      = int(os.getenv("CUSMA_MAX_ROUNDS", "8"))
-# Keep at most this many prior exchanges in each agent's context window.
-# 1 = only the immediately preceding round; raise for richer continuity at
-# the cost of more tokens.  Default 1 keeps live runs within free-tier TPM.
-MAX_HISTORY_CTX = int(os.getenv("CUSMA_MAX_HISTORY", "1"))
 # Scroll speed for terminal output.  Set to 0 to disable all delays.
 # LINE_DELAY   : seconds between each content line
 # PARTY_PAUSE  : extra pause between countries within a round
@@ -707,16 +715,47 @@ _DEMO_RESPONSES: Dict[str, List[str]] = {
 }
 
 
+_FACT = re.compile(r"[$€]?\b[\w-]*\d(?:[\w.,-]*\w)?%?")
+
+
+def pin_facts(wf, agent: str, source: str, text: str, round_n: int) -> None:
+    """Pin the figures and identifiers in ``text``, each with the few words before it.
+
+    What counts as a fact is the application's decision.  This simple rule takes anything
+    with a digit in it; facts written only in words are not caught.  ``source`` says whether
+    the agent was told it or said it.  A ``[Name]`` line says whose section follows.  Each pin
+    records the round the fact first appeared in; a repeat does not overwrite it.
+    """
+    known = set(wf.get_memory_state(agent)["state_variables"])
+    section = ""
+    for line in text.splitlines():
+        header = re.fullmatch(r"\[(\w+)\]", line.strip())
+        if header:
+            section = f" about {header.group(1)}"
+            continue
+        for found in _FACT.finditer(line):
+            words = line[max(0, found.start() - 50):found.end()].strip()
+            key = f"{source}{section}: {found.group(0)}"[:64]
+            if key not in known:
+                known.add(key)
+                wf.remember(agent, key, f"round {round_n}: {words}")
+
+
 def _make_country_llm(country: str, demo: bool = False) -> Any:
     """Create a dedicated LLM instance for one country (own trace in observability)."""
     if demo:
         responses = _DEMO_RESPONSES[country]
-        call_count = [0]
 
         def _fake(prompt: str, context=None, **kw) -> str:
-            resp = responses[call_count[0] % len(responses)]
-            call_count[0] += 1
-            return resp
+            # The round is read from the input, so a resumed run gets the right reply.
+            found = re.search(r"Round (\d+) of", context[-1].content if context else prompt)
+            n = int(found.group(1)) if found else 1
+            reply = responses[(n - 1) % len(responses)]
+            if any(m.role == "system" and "motif_state" in m.content for m in context or []):
+                state = {"topic": "CUSMA negotiation", "intent": f"{country} round {n}",
+                         "summary": f"Round {n}: {_parse_stop_reason(reply)}"}
+                reply += f"\n<motif_state>{json.dumps(state)}</motif_state>"
+            return reply
 
         return CustomLLM(_fake)
 
@@ -733,6 +772,22 @@ def _make_country_llm(country: str, demo: bool = False) -> Any:
 # Country workflow subclasses
 # ---------------------------------------------------------------------------
 
+_RED_LINES: Dict[str, str] = {
+    "USA": "No deal without visible gains on dairy access, wages and energy.",
+    "Canada": "Supply management, cultural sovereignty and provincial energy jurisdiction.",
+    "Mexico": "Farm exports, the maquiladora model, wage sovereignty and Pemex ownership.",
+}
+
+# Said once, in the role: what is the same every round is not repeated in every input.
+_STANDING_INSTRUCTIONS = (
+    "\n\nReference areas (not exhaustive — raise any CUSMA-relevant interest):\n"
+    + "\n".join(f"  • {a}" for a in REFERENCE_AREAS)
+    + "\n\nEach round, reference specific proposals from the other parties, acknowledge progress, "
+    "and hold or advance your position. READY_TO_STOP and STOP_REASON are the last lines of your "
+    "answer; if you are also asked for a state block, it goes after them."
+)
+
+
 class _CountryWorkflow(Workflow):
     """Base class for a country negotiator."""
 
@@ -744,72 +799,42 @@ class _CountryWorkflow(Workflow):
             f"{self.country.lower()}_workflow",
             enable_profiling=True,
             observability=observability,
+            # One verbatim exchange: proposals are long, and live runs have token-rate limits.
+            memory=MemoryConfig(raw_turns=1),
         )
+        self.agent_name = f"{self.country}Negotiator"
         self._negotiator = AgentNode(
             self,
-            f"{self.country}Negotiator",
-            role=self.system_prompt,
+            self.agent_name,
+            role=self.system_prompt + _STANDING_INSTRUCTIONS,
             llm=llm,
         )
-        self.proposals: List[str] = []
+        self._pinned = False
 
     def propose(self, env_state: Dict[str, Any], round_n: int) -> str:
         """Called by the Episode each round; returns this country's proposal."""
-        all_prev = env_state.get("proposals", {})
-        others = {k: v for k, v in all_prev.items() if k != self.country and v}
+        if not self._pinned:
+            self.remember(self.agent_name, "red_lines", _RED_LINES[self.country])
+            self._pinned = True
 
-        # Build context block: other parties' latest proposals + own last proposal.
-        context_parts: List[str] = []
-        if others:
-            context_parts.append(
-                "Other parties' positions (previous round):\n" + "\n---\n".join(
-                    f"[{c}]\n{p}" for c, p in others.items()
-                )
-            )
-        if self.proposals:
-            context_parts.append(
-                f"Your own position last round [{self.country}]:\n{self.proposals[-1]}"
-            )
-        context_block = ("\n\n" + "\n\n".join(context_parts)) if context_parts else ""
+        others = {k: v for k, v in env_state.get("proposals", {}).items()
+                  if k != self.country and v}
+        context_block = (
+            "\n\nOther parties' positions (previous round):\n"
+            + "\n---\n".join(f"[{c}]\n{p}" for c, p in others.items())
+        ) if others else ""
 
-        # Trim agent history to the last MAX_HISTORY_CTX round (1 user + 1 assistant
-        # message per round) so context doesn't balloon across many rounds.
-        agent_name = f"{self.country}Negotiator"
-        history = self.get_history(agent_name)
-        keep = MAX_HISTORY_CTX * 2          # pairs of (user, assistant) messages
-        if len(history) > keep:
-            self.clear_history(agent_name)
-            for msg in history[-keep:]:
-                self._get_agent_state(agent_name).history.append(msg)
-
-        urgency = _urgency_block(round_n, MAX_ROUNDS)
-
+        # This agent's own earlier positions are in its memory; they are not sent again.
         prompt = (
             f"=== CUSMA Negotiation — Round {round_n} of {MAX_ROUNDS} ===\n"
-            f"{urgency}\n\n"
-            f"Reference areas (not exhaustive — raise any CUSMA-relevant interest):\n"
-            + "\n".join(f"  • {a}" for a in REFERENCE_AREAS) +
+            f"{_urgency_block(round_n, MAX_ROUNDS)}"
             f"{context_block}\n\n"
-            f"State your updated position. Use the required three-section format:\n\n"
-            f"## NEGOTIATING POSITION\n"
-            f"[Demands and offers at the table — be specific. Reference specific proposals from "
-            f"other parties. Acknowledge progress but hold or advance your position.]\n\n"
-            f"## DOMESTIC POLICY MEASURES\n"
-            f"[Unilateral actions you are taking at home regardless of the outcome — "
-            f"these signal your BATNA and reduce your dependency on the negotiated deal.]\n\n"
-            f"## IN OUR NATIONAL INTEREST\n"
-            f"[WHY this round's combination of negotiating position AND domestic policy is in your "
-            f"national interest — for your citizens' prosperity (GAGI trajectory), political "
-            f"sustainability, and strategic autonomy. Show how the domestic measures reinforce or "
-            f"compensate for the negotiating stance. Be honest about trade-offs.]\n\n"
-            f"End with exactly:\n"
-            f"READY_TO_STOP: YES or NO\n"
-            f"STOP_REASON: one sentence"
+            f"State your updated position in the required three-section format."
         )
-
-        response = self.send(f"{self.country}Negotiator", prompt).content
-        self.proposals.append(response)
-        return response
+        reply = self.send(self.agent_name, prompt).content
+        pin_facts(self, self.agent_name, "told", prompt, round_n)
+        pin_facts(self, self.agent_name, "said", reply, round_n)
+        return reply
 
 
 class USAWorkflow(_CountryWorkflow):
@@ -1138,6 +1163,7 @@ def main() -> None:
         termination_fn=_all_parties_satisfied,
         max_rounds=MAX_ROUNDS,
         observability=hook,
+        version="2",   # change when the rules change: an older recording will not be mixed in
     )
 
     _print_header(demo)
@@ -1203,8 +1229,11 @@ def main() -> None:
             f"  trace_id={d['trace_id'][:12]}…"
             f"  calls={ag['call_count']}"
             f"  latency={ag['total_latency_s']:.3f}s"
-            f"  history={ag['history_length']} msgs"
+            f"  history={len(wf.get_history(wf.agent_name))} msgs"
         )
+
+    for wf in [usa, canada, mexico]:
+        wf.close_sync()
 
     # -- NDJSON summary --
     _divider(f"Trace written → {log_path.name}")

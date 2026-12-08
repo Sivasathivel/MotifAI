@@ -31,6 +31,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tu
 
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
+    DEFAULT_EMBEDDING_QUEUE_SIZE,
     DEFAULT_VECTOR_TIMEOUT,
     MemoryStore,
     MessageRecord,
@@ -73,7 +74,8 @@ class MemoryConfig:
         Largest memory section, in tokens (estimated as characters / 4).  Pinned
         variables are always included, even over the budget (a warning is logged).
     hot_node_cap:
-        Hot nodes per agent, the newest included (at least 1).  They are the agent's recent state,
+        Hot nodes per agent, the newest included (at least 1).  Pinned values stored with
+        ``remember`` do not take a place.  They are the agent's recent state,
         shown in the notes of the next call.  When a node leaves the hot set it is merged into
         the oldest hot node (see ``maintenance``).
     graph:
@@ -103,12 +105,17 @@ class MemoryConfig:
         waits for that, up to ``block_wait_timeout`` seconds.  Models that do not
         stream, and calls that use tools, wait for the whole reply.
     block_wait_timeout:
-        Seconds a call waits for the previous state block (also ``get_history`` and
-        ``remember``); after that it carries on with the provisional node.
+        Seconds a call waits for the previous state block (also ``get_history``); after that it
+        carries on with the provisional node.  ``remember`` does not wait: its value counts at
+        once, and a block that arrives later does not overwrite it.
     maintenance:
         :class:`~motif_ai.core.maintenance.MaintenanceConfig`: decay of beliefs, and merging of
         nodes that leave the hot set, run by one daemon thread for all agents.  On by default;
         never runs when AgentOS holds the state.
+    embedding_queue_size, embedding_retries:
+        As for :class:`~motif_ai.core.memory.MemoryStore` (not used with ``store``): the limit
+        of the background embedding queue (default 1000 messages, ``None``: no limit) and the
+        retries of a failed embedding.
     retry:
         Retries of AgentOS calls.  Default: none.
     store:
@@ -167,6 +174,8 @@ class MemoryConfig:
     fsync: str = "never"
     resume: Optional[bool] = None
     max_attempts: int = 2
+    embedding_queue_size: Optional[int] = DEFAULT_EMBEDDING_QUEUE_SIZE
+    embedding_retries: int = 2
     search_scope: str = "agent"
     ledger_tokens: int = 6000
 
@@ -177,6 +186,10 @@ class MemoryConfig:
     def __post_init__(self) -> None:
         if self.fsync not in ("never", "commit"):
             raise ValueError('fsync must be "never" or "commit"')
+        if self.embedding_queue_size is not None and self.embedding_queue_size < 1:
+            raise ValueError("embedding_queue_size must be at least 1, or None for no limit")
+        if self.embedding_retries < 0:
+            raise ValueError("embedding_retries must not be negative")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         if self.search_scope not in ("agent", "graph"):
@@ -208,6 +221,17 @@ def _show(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _is_value_note(node: StateNode) -> bool:
+    """Whether ``node`` only holds pinned values stored with ``remember``: no turn of its own.
+
+    Such a node is not one of the hot nodes and not the head of the branch (its values are in
+    every prompt anyway), so it cannot push the notes of real turns out.
+    """
+    return (not node.summary and not node.provisional and bool(node.state_variables)
+            and all(entry.get("pinned") for entry in node.state_variables.values())
+            and not any(True for _ in beliefs_of(node)))
+
+
 def _node_line(node: StateNode, pinned_keys, now_turn: Optional[int] = None,
                maintenance: Optional[MaintenanceConfig] = None) -> str:
     """One line for a node: topic, summary, and the state and beliefs it holds.
@@ -216,7 +240,7 @@ def _node_line(node: StateNode, pinned_keys, now_turn: Optional[int] = None,
     faded below the threshold are left out.
     """
     head = f"[{node.topic}] " if node.topic else ""
-    line = f"- {head}{node.summary or '(no summary)'}"
+    line = f"- {head}{node.summary or ('remembered' if _is_value_note(node) else '(no summary)')}"
     bits = [
         f"{key}={_show(entry['value'])}"
         for key, entry in node.state_variables.items()
@@ -334,6 +358,7 @@ class PendingTurn:
     started: float
     done: threading.Event = field(default_factory=threading.Event)
     usable: bool = False
+    overridden: Set[str] = field(default_factory=set)  # keys remembered since the reply
 
 
 class WorkflowGraph:
@@ -405,6 +430,9 @@ class AgentMemory:
         self._warned_commit = False
         self._store_had_data: Optional[bool] = None
         self._pending: List[PendingTurn] = []
+        # Held while a node with state values is stored, so that "which value is newer" is
+        # decided once, between remember() and a state block that is being completed.
+        self._state_write = threading.Lock()
         self._maintain_lock = threading.Lock()   # one maintenance pass at a time
         self._busy = 0                           # sends in their time-critical parts
         self._passes = 0
@@ -429,6 +457,7 @@ class AgentMemory:
         self._marks = []
         self._dirty = set()
         self._absorbed = {}
+        self._deferred: List[StateNode] = []     # remembered while a state block was arriving
         self.conversation_id = uuid.uuid4().hex
         self.turn = 0
         self.nodes_created = 0
@@ -643,9 +672,23 @@ class AgentMemory:
         store = self._get_store()
         self._register_for_maintenance(store)
         self._ensure_resumed(store)
+        refs = self.newest_refs()
+        return refs[0] if refs else None
+
+    def newest_refs(self) -> List[Dict[str, str]]:
+        """References to the agent's newest turn and to the values remembered since then, in
+        that order.  Empty if it has no notes."""
+        store = self._get_store()
+        self._register_for_maintenance(store)
+        self._ensure_resumed(store)
         with self._lock:
             head = self.head
-        return None if head is None else {"agent_id": self.agent_id, "node_id": head.node_id}
+            after = -1 if head is None else head.turn_end
+            values = sorted((n for n in self.graph.values()
+                             if _is_value_note(n) and n.turn_end > after),
+                            key=lambda n: (n.turn_end, n.seq))
+        nodes = ([] if head is None else [head]) + values
+        return [{"agent_id": self.agent_id, "node_id": n.node_id} for n in nodes]
 
     def _resolve_refs(self, refs: List[Dict[str, str]], store: MemoryStore) -> List[StateNode]:
         """The nodes the references point to, as they are now (a node that was merged is
@@ -711,7 +754,16 @@ class AgentMemory:
             if first:
                 self._store_had_data = not store.is_empty
             search_worthwhile = self._store_had_data or self.nodes_created > len(hot)
-        # The input is stored before the model is called: if the process stops during the call,
+        shown = {node.node_id for node in hot} | {node.node_id for node in ref_nodes}
+        with self._lock:
+            # nodes folded into a hot node but not yet written (the newest few: bounded work)
+            shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
+        retrieved: List[str] = []
+        if self.config.pre_retrieval and search_worthwhile and not store.is_empty:
+            retrieved, found = self._retrieve(store, user_input, shown, turn)
+            shown |= found
+        # Stored after the search (so that embedding it does not compete with the search) and
+        # before the model is called: if the process stops during the call,
         # the turn is still there to be finished.
         if abandoned is not None:
             self._mark_turn(conversation_id, abandoned["turn"], "turn_failed",
@@ -725,14 +777,6 @@ class AgentMemory:
                 stored.append(MessageRecord(
                     self.workflow_id, self.agent_id, conversation_id, turn, "episode_tag", tag))
             self._commit([], stored)
-        shown = {node.node_id for node in hot} | {node.node_id for node in ref_nodes}
-        with self._lock:
-            # nodes folded into a hot node but not yet written (the newest few: bounded work)
-            shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
-        retrieved: List[str] = []
-        if self.config.pre_retrieval and search_worthwhile and not store.is_empty:
-            retrieved, found = self._retrieve(store, user_input, shown, turn)
-            shown |= found
         memory_text = self._render(hot, variables, retrieved, head, turn, ref_nodes)
         if self.config.ledger_tokens:
             with self._lock:
@@ -963,6 +1007,7 @@ class AgentMemory:
             response.content = parsed.text
         with self._lock:
             if current:
+                self._adopt_deferred()
                 self._adopt(node)
                 self.recent.append((Message(role="user", content=prepared.user_input),
                                     Message(role="assistant", content=parsed.text)))
@@ -1008,6 +1053,7 @@ class AgentMemory:
         pending = PendingTurn(prepared, node, parent, known, current, call_id, time.perf_counter())
         with self._lock:
             if current:
+                self._adopt_deferred()
                 self._adopt(node)
                 self.recent.append((Message(role="user", content=prepared.user_input),
                                     Message(role="assistant", content=text)))
@@ -1021,7 +1067,7 @@ class AgentMemory:
         """The whole reply has arrived: store it and the model's own node.  Never raises."""
         node = pending.node
         try:
-            with self._foreground():
+            with self._foreground(), self._state_write:
                 node = self._complete(pending, raw, error)
         except Exception:  # never leave a caller waiting
             logger.exception("Completing the state of agent %r failed", self.agent_id)
@@ -1029,6 +1075,8 @@ class AgentMemory:
             with self._lock:
                 if pending in self._pending:
                     self._pending.remove(pending)
+                if not self._pending:
+                    self._adopt_deferred()
             pending.done.set()
         return node
 
@@ -1054,6 +1102,8 @@ class AgentMemory:
             final.refs = list(prepared.refs)
             with self._lock:              # keep what was folded into the provisional node
                 final = self._refold(final)
+                for key in pending.overridden:        # remembered since: the newer value
+                    final.state_variables.pop(key, None)
                 self._dirty.discard(final.node_id)    # it is written just below
             nodes.append(final)
             node = final
@@ -1103,13 +1153,16 @@ class AgentMemory:
 
     def _adopt(self, node: StateNode) -> None:
         """Make ``node`` the newest node.  The caller holds the lock."""
-        self.head = node
-        self.nodes_created += 1
+        value_note = _is_value_note(node)
+        if not value_note:
+            self.head = node
+            self.nodes_created += 1
         self.graph[node.node_id] = node
         for parent in node.parent_node_ids:
             self.children.setdefault(parent, set()).add(node.node_id)
         self._stored_status[node.node_id] = node.status
-        self.hot.append(node)
+        if not value_note:
+            self.hot.append(node)
         # A node that leaves the hot set is folded into the oldest node that stays, here and now,
         # in memory only (a cheap pure function, no write), so the notes always show the hot
         # nodes and what they absorbed.  The daemon writes the result to storage later.  Without
@@ -1153,9 +1206,13 @@ class AgentMemory:
         store = self._get_store()
         self._register_for_maintenance(store)
         self._ensure_resumed(store)
-        self.wait_pending()
+        with self._state_write:
+            return self._remember(key, value, pin)
+
+    def _remember(self, key: str, value: Any, pin: bool) -> StateNode:
         with self._lock:
-            conversation_id, turn, parent = self.conversation_id, self.turn, self.head
+            conversation_id, turn = self.conversation_id, self.turn
+            parent = self._deferred[-1] if self._deferred else self.head
             self.turn += 1
         node = StateNode(
             workflow_id=self.workflow_id, agent_id=self.agent_id,
@@ -1163,13 +1220,38 @@ class AgentMemory:
             parent_node_ids=[parent.node_id] if parent is not None else [],
             topic=parent.topic if parent is not None else "",
             intent=parent.intent if parent is not None else "",
-            summary=f"Remembered {key}.")
+            summary="" if pin else f"Remembered {key}.")
         node.set_state(key, value, pinned=pin)
         self._commit([node], [])
         with self._lock:
-            if conversation_id == self.conversation_id:
+            if conversation_id != self.conversation_id:
+                return node
+            for pending in self._pending:
+                pending.overridden.add(key)
+            if _is_value_note(node):            # takes no place among the notes: no need to wait
+                for earlier in self._deferred:
+                    earlier.state_variables.pop(key, None)
                 self._adopt(node)
+                return node
+            if not self._pending:
+                self._adopt_deferred()
+                self._adopt(node)
+                return node
+            # A state block is still arriving.  Do not wait for it: the value counts at once,
+            # the block must not overwrite it, and the node joins the graph after the turn it
+            # followed is complete (so that turn is not folded away while it is unfinished).
+            self._deferred.append(node)
+            if value is None:
+                self.variables.pop(key, None)
+            else:
+                self.variables[key] = dict(node.state_variables[key])
         return node
+
+    def _adopt_deferred(self) -> None:
+        """Take the remembered nodes into the graph.  The caller holds the lock."""
+        deferred, self._deferred = self._deferred, []
+        for node in deferred:
+            self._adopt(node)
 
     # ------------------------------------------------------------------
     # Maintenance: decay, relevance and merging, run by the daemon
@@ -1213,7 +1295,8 @@ class AgentMemory:
             return
         with self._lock:
             # nodes folded in memory and waiting to be written, and any left over beyond the cap
-            behind = len(self._marks) + max(0, len(self.graph) - self.config.hot_node_cap)
+            turns = sum(1 for n in self.graph.values() if not _is_value_note(n))
+            behind = len(self._marks) + max(0, turns - self.config.hot_node_cap)
             # Normally a pass waits until no send is in its critical part.  An agent that is
             # called back to back would never get one, so when far behind it goes ahead
             # (each step still lets a running send finish first).
@@ -1263,16 +1346,25 @@ class AgentMemory:
         with self._lock:
             if not self._marks and not self._dirty:
                 return 0
+            conversation_id = self.conversation_id
             pending_ids = {p.node.node_id for p in self._pending}
             marks = list(self._marks)
             dirty = [self.graph[i] for i in self._dirty if i in self.graph and i not in pending_ids]
-            try:
-                store.commit(nodes=marks + dirty)              # one transaction
-            except Exception as exc:
-                logger.debug("A merge could not be stored: %s", exc)
-                return 0
-            self._marks = []
-            self._dirty -= {n.node_id for n in dirty}
+        # Written without the lock: a slow disk must not hold up the agent.  The order of the
+        # writes stays right because only one pass writes at a time (``_maintain_lock``) and
+        # whatever is folded meanwhile is written by a later one.
+        try:
+            store.commit(nodes=marks + dirty)                  # one transaction
+        except Exception as exc:
+            logger.debug("A merge could not be stored: %s", exc)
+            return 0
+        with self._lock:
+            if conversation_id == self.conversation_id:
+                written = {id(n) for n in marks}
+                self._marks = [n for n in self._marks if id(n) not in written]
+                for node in dirty:
+                    if self.graph.get(node.node_id) is node:   # not folded into again since
+                        self._dirty.discard(node.node_id)
         return len(marks)
 
     def _fold_departed(self, store: MemoryStore, config: MaintenanceConfig) -> int:
@@ -1281,30 +1373,51 @@ class AgentMemory:
         The nodes are folded oldest first, so a chain collapses into the one node that stays;
         only that node gets a new version (with what the others held), and each folded node gets
         a new version marked ``merged``.  Nothing is deleted.  The newest node and a node whose
-        state block is still arriving are never rewritten.
+        state block is still arriving are never rewritten.  As in :meth:`_persist_folds` the
+        write is made without the lock, and memory changes only if the write succeeded.
         """
         with self._lock:
-            now = self.turn
+            conversation_id, now = self.conversation_id, self.turn
             ordered = sorted(self.graph.values(), key=lambda n: (n.turn_end, n.seq))
             cap = self.config.hot_node_cap
-            if len(ordered) <= cap:
+            turns = [i for i, n in enumerate(ordered) if not _is_value_note(n)]
+            if len(turns) <= cap:
                 return 0
-            departed, keep = ordered[:-cap], ordered[-cap:]
-            target = keep[0]
+            # What is older than the oldest turn that stays is folded into it, value notes too.
+            first_kept = turns[-cap]
+            departed, target = ordered[:first_kept], ordered[first_kept]
+            if not departed:
+                return 0
             pending_ids = {p.node.node_id for p in self._pending}
             if target.node_id in pending_ids or any(n.node_id in pending_ids for n in departed):
                 return 0                                       # try again when the block has arrived
-            merged = departed[0]                               # each step folds into the next node
-            for following in departed[1:] + [target]:
-                merged = merge_into_child(merged, following, now, config)
-            marked = [mark_merged(old, target.node_id) for old in departed]
-            try:
-                store.commit(nodes=marked + [merged])          # one transaction
-            except Exception as exc:
-                logger.debug("A merge could not be stored: %s", exc)
-                return 0
-            self._apply_fold(departed, merged)
-            self._dirty.discard(merged.node_id)                # it was written with the merge
+        merged = departed[0]                                   # each step folds into the next node
+        for following in departed[1:] + [target]:
+            merged = merge_into_child(merged, following, now, config)
+        marked = [mark_merged(old, target.node_id) for old in departed]
+        try:
+            store.commit(nodes=marked + [merged])              # one transaction
+        except Exception as exc:
+            logger.debug("A merge could not be stored: %s", exc)
+            return 0
+        with self._lock:
+            if conversation_id != self.conversation_id:
+                return len(departed)
+            if self.graph.get(target.node_id) is target:
+                self._apply_fold(departed, merged)
+                self._dirty.discard(merged.node_id)            # it was written with the merge
+            else:
+                # A send folded the target into a newer node while it was being written: what
+                # was just merged into it moves on to that node, which a later pass writes.
+                holders = {m.node_id: m.merged_into for m in self._marks}
+                holder = target.node_id
+                while holder not in self.graph or holder == target.node_id:
+                    holder = holders.get(holder)
+                    if holder is None:
+                        return len(departed)
+                moved = merge_into_child(merged, self.graph[holder], self.turn, config)
+                self._apply_fold(departed + [merged], moved)
+                self._dirty.add(holder)
             for old in departed:
                 self._absorbed.pop(old.node_id, None)
                 self._dirty.discard(old.node_id)

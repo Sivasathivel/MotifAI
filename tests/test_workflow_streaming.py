@@ -461,3 +461,54 @@ def test_an_error_in_a_stream_is_raised_and_reported():
     with pytest.raises(ConnectionError):
         list(wf.stream("A", "hi"))
     assert [type(e).__name__ for e in events.events] == ["AgentCallStart", "AgentCallError"]
+
+
+# ---------------------------------------------------------------------------
+# remember() while the state block is still arriving
+# ---------------------------------------------------------------------------
+
+def test_remember_does_not_wait_for_the_block():
+    gate = threading.Event()
+    wf, _ = make(StreamLLM(gate=gate))
+    wf.send("A", "hello")
+    start = time.monotonic()
+    wf.remember("A", "code", "QZ-1")
+    assert time.monotonic() - start < 1
+    assert wf.get_memory_state("A")["state_variables"]["code"]["value"] == "QZ-1"
+    gate.set()
+    assert wf.agent_states["A"].memory.wait_pending(10)
+
+
+def test_a_block_that_arrives_later_does_not_overwrite_what_was_remembered():
+    gate = threading.Event()
+    fields = {"summary": "model summary", "state_variables": {
+        "code": {"value": "from the model"}, "other": {"value": "kept"}}}
+    wf, llm = make(StreamLLM(reply_fn=lambda n, m: (f"Answer {n}.", fields if n == 1 else {}),
+                             gate=gate))
+    wf.send("A", "hello")
+    wf.remember("A", "code", "explicit")
+    gate.set()
+    memory_ = wf.agent_states["A"].memory
+    assert memory_.wait_pending(10)
+    state = wf.get_memory_state("A")["state_variables"]
+    assert (state["code"]["value"], state["other"]["value"]) == ("explicit", "kept")
+    assert memory_.variables["code"]["value"] == "explicit"
+    wf.send("A", "next")
+    assert "explicit" in llm.calls[1][0].content and "from the model" not in llm.calls[1][0].content
+
+
+def test_many_values_remembered_while_the_block_is_arriving_leave_the_turn_intact():
+    gate = threading.Event()
+    wf, llm = make(StreamLLM(gate=gate))
+    wf.send("A", "hello")
+    for i in range(8):                       # more than the hot set holds
+        wf.remember("A", f"k{i}", i)
+    gate.set()
+    memory_ = wf.agent_states["A"].memory
+    assert memory_.wait_pending(10)
+    wf.send("A", "next")
+    prompt = llm.calls[1][0].content
+    assert all(f"k{i} = {i}" in prompt for i in range(8))
+    # The unfinished turn was completed with the model's own node, not folded away half done.
+    first = [n for n in wf.memory_store.replay("wf", "A").values() if n.turn_start == 0]
+    assert first and not any(n.provisional for n in first)

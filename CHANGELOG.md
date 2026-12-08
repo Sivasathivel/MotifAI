@@ -30,12 +30,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - AgentOS integration (`motif_ai.agentos`): when `MOTIF_AGENTOS_STATE_DB_BACKEND` / `MOTIF_AGENTOS_EMBEDDER_BACKEND` are set, memory uses AgentOS gRPC services (`GrpcMemoryBackend`, `GrpcEmbedder`) instead of local SQLite and the bundled model. TLS by default, API key call credentials, service definitions in `motif_ai/agentos/v1/*.proto`, `scripts/generate_agentos_proto.sh`. New dependencies: `grpcio>=1.74`, `protobuf>=6.31.1`
 - `MemoryStoreError`; design spec in `docs/design/agent-memory.md`; `benchmarks/retrieval_eval.py`
 
+#### Fixed
+- `Workflow.remember()` no longer waits for the previous reply's state block (up to `block_wait_timeout`); a block that arrives later does not overwrite the remembered value
+- `Workflow.get_memory_state()`, `get_history()` and `MemoryStore.current_state()` / `get_messages()` no longer write the queued commits on the caller's thread; they add what is not yet written to what is stored
+- Pinned values stored with `remember()` no longer take a place among the recent notes, so many of them cannot push out the model's summary of the conversation
+- An input is embedded once, for both the search and storage (it was done twice at the same time, which made long inputs run into the vector timeout); background embedding holds off while a search question is embedded; a long input is searched by its last piece instead of its first
+- The embedding model starts loading in the background when a `Workflow` is built, not in the first `send()`
+- The background embedding queue is bounded (`MemoryConfig(embedding_queue_size=1000)`, `None` for no limit; also on `MemoryStore`) without ever blocking a commit: what does not fit is embedded once the queue has drained. A failed embedding is retried (`embedding_retries=2`) and no longer takes the rest of its batch with it; `MemoryStore.embedding_status()` reports pending, limit, deferred and failed
+- A slow disk no longer freezes the event loop in `send_async` / `stream_async` (storage writes, the recall search and tool records run in a thread), and maintenance no longer holds an agent's lock while it writes
+
 #### Changed (breaking)
 - `ChoreoError` renamed to `MotifError`; `CHOREO_*` environment variables renamed to `MOTIF_*`
 - OpenTelemetry, `sqlite-vec` and `fastembed` are installed by default; the `otel` and `tools` extras are gone
 
 #### Removed (breaking)
-- LangGraph, CrewAI and AutoGen conversion, to be distributed separately: the `motif_ai` CLI, `motif_ai.core.ast_parser`, templates, `ConversionError`, `examples/foo2.py`, the conversion tests, the `jinja2` dependency and the framework extras
+- LangGraph, CrewAI and AutoGen conversion (the SDK no longer converts to other runtimes; the feature is moving to its own repository): the `motif_ai` CLI, `motif_ai.core.ast_parser`, templates, `ConversionError`, `examples/foo2.py`, the conversion tests, the `jinja2` dependency and the framework extras
 
 ### Earlier unreleased entries (written before the removal above)
 

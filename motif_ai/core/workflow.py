@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import queue
 import threading
 import time
@@ -45,6 +46,7 @@ import tracemalloc
 import weakref
 from typing import Any, AsyncIterator, Dict, Generator, List, Optional, Sequence
 
+from motif_ai.core import memory as memory_module
 from motif_ai.core.agent_memory import (
     DEFAULT_MEMORY,
     AgentMemory,
@@ -140,6 +142,19 @@ class AgentState:
 # Workflow
 # ---------------------------------------------------------------------------
 
+async def _off_loop(function, *args):
+    """Run memory work (storage writes, a search) in a thread, so that a slow disk does not
+    freeze the event loop.  It runs to the end even if the caller is cancelled meanwhile."""
+    return await asyncio.shield(asyncio.to_thread(function, *args))
+
+
+def _load_embedder() -> None:
+    try:
+        memory_module.default_embedder()
+    except Exception:       # reported by the memory store, where memory is first needed
+        pass
+
+
 class Workflow:
     """Base class for all motif-ai agentic workflows.
 
@@ -230,6 +245,11 @@ class Workflow:
         self._observability: Optional[ObservabilityHook] = observability
         self.trace_id: str = new_trace_id()
 
+        # Load the embedding model now, in the background, not in the first send().
+        if memory is not None and memory.store is None \
+                and not os.getenv("MOTIF_AGENTOS_EMBEDDER_BACKEND"):
+            threading.Thread(target=_load_embedder, name="motif-load-embedder").start()
+
     # ------------------------------------------------------------------
     # Node registration
     # ------------------------------------------------------------------
@@ -315,6 +335,8 @@ class Workflow:
                             retry=config.retry,
                             journal="auto" if config.durable else False,
                             fsync=config.fsync,
+                            embedding_queue_size=config.embedding_queue_size,
+                            embedding_retries=config.embedding_retries,
                         )
                     except MemoryInUseError as exc:
                         raise MemoryStoreError(
@@ -400,10 +422,14 @@ class Workflow:
         expanded: List[Dict[str, str]] = []
         for ref in refs or ():
             if isinstance(ref, str):
-                latest = self.latest_node(ref)
-                if latest is None:
+                state = self._get_agent_state(ref)
+                if state.memory is None:
+                    raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+                newest = state.memory.newest_refs()
+                if not newest:
                     raise WorkflowError(f"Agent {ref!r} has no notes yet to refer to.")
-                ref = latest
+                expanded.extend(newest)
+                continue
             elif isinstance(ref, StateNode):
                 ref = {"agent_id": ref.agent_id, "node_id": ref.node_id}
             elif not (isinstance(ref, dict) and "node_id" in ref):
@@ -601,7 +627,7 @@ class Workflow:
                 response = await state.agent.execute_async(context=context)
         except Exception as exc:
             if prepared is not None:
-                state.memory.fail_turn(prepared, exc)
+                await _off_loop(state.memory.fail_turn, prepared, exc)
             latency = time.time() - start
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
@@ -624,7 +650,7 @@ class Workflow:
             memory_used = sum(s.size_diff for s in snap_after.compare_to(snap_before, "lineno"))
 
         if prepared is not None and not early:
-            state.memory.finish(prepared, response, span_id, transcript)
+            await _off_loop(state.memory.finish, prepared, response, span_id, transcript)
         self._record(agent_name, state, response, latency, memory_used)
         if prepared is not None:
             state.history[:] = state.memory.window()
@@ -691,11 +717,11 @@ class Workflow:
         reader = self._open_reader(state, prepared, state.memory.config.protocol.recall)
         visible = await asyncio.wrap_future(reader.visible)
         if visible.recall_query is not None:
-            prepared = state.memory.recall_turn(prepared, visible.recall_query)
+            prepared = await _off_loop(state.memory.recall_turn, prepared, visible.recall_query)
             reader = self._open_reader(state, prepared, False)
             visible = await asyncio.wrap_future(reader.visible)
-        return self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
-                               parent_span_id, start)
+        return await _off_loop(self._hand_over, state, agent_name, prepared, visible.text, reader,
+                               span_id, parent_span_id, start)
 
     def _recall_sync(self, state, prepared, response):
         """If a complete reply is a request for notes, look them up and ask once more."""
@@ -711,7 +737,7 @@ class Workflow:
         query = parse_recall_request(response.content, state.memory.config.protocol)
         if query is None:
             return response, prepared
-        prepared = state.memory.recall_turn(prepared, query)
+        prepared = await _off_loop(state.memory.recall_turn, prepared, query)
         transcript.clear()
         if tool_journal is not None:
             tool_journal.restart()
@@ -841,20 +867,22 @@ class Workflow:
                     yield piece
                 visible = reader.visible.result()
                 if visible.recall_query is not None:
-                    prepared = state.memory.recall_turn(prepared, visible.recall_query)
+                    prepared = await _off_loop(state.memory.recall_turn, prepared, visible.recall_query)
                     reader, pieces = open_reader(prepared, False)
                     while (piece := await pieces.get()) is not done:
                         yield piece
                     visible = reader.visible.result()
-                response = self._hand_over(state, agent_name, prepared, visible.text, reader,
-                                           span_id, _parent_span_id, start)
+                finished, reader = reader, None     # stored below even if cancelled here
+                response = await _off_loop(
+                    self._hand_over, state, agent_name, prepared, visible.text, finished,
+                    span_id, _parent_span_id, start)
         except (GeneratorExit, asyncio.CancelledError):
             self._finish_in_background(state, agent_name, prepared, reader, span_id,
                                        _parent_span_id, start)
             raise
         except Exception as exc:
             if prepared is not None:
-                state.memory.fail_turn(prepared, exc)
+                await _off_loop(state.memory.fail_turn, prepared, exc)
             self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
             raise
         self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)

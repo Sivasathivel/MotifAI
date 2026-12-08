@@ -773,8 +773,20 @@ Code: `motif_ai/core/streaming.py` (`StreamSplitter`, `StreamedReply`), `AgentMe
   A reader thread collects the rest. The turn's node exists at once as a provisional node (an
   excerpt of the reply) and the user's message is stored; when the block has arrived the node gets a
   second version with the model's own content and the assistant message is stored. The agent's next
-  call (and `get_history`, `remember`, `get_memory_state`, `close`) waits for a block that is still
-  arriving, up to `block_wait_timeout` (15 s); after that the provisional node stands. If the block
+  call (and `get_history`, `close`) waits for a block that is still arriving, up to
+  `block_wait_timeout` (15 s); after that the provisional node stands. `remember` and
+  `get_memory_state` do not wait: a remembered value counts at once, joins the graph when the turn
+  is complete, and is not overwritten by the block; `get_memory_state` shows what is known so far.
+  Reads add the commits not yet written to what is stored, instead of writing them first.
+  Background embedding has a bounded queue (`embedding_queue_size`); a commit never waits for
+  room, and what does not fit is read back from storage when the queue has drained.
+  `embedding_status()` reports it.
+  The async calls do storage and search work in a thread, and maintenance writes without holding
+  the agent's lock. `send()` and `remember()` still wait for the journal: that is what makes a
+  turn survive a crash.
+  A pinned value stored with `remember` is not a turn: its node takes no place among the hot nodes
+  and is not the branch head, and it is folded into a later turn's node by maintenance. A reference
+  to an agent covers its newest turn and the values remembered since. If the block
   never comes (a dropped connection, no block), the node stays provisional and the raw reply
   received is stored. Reader threads are not daemon threads, so at exit Python waits for them and
   the block is stored before the memory store closes.

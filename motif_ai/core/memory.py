@@ -42,7 +42,7 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, Set
 
 import apsw
 
@@ -459,6 +459,34 @@ def _scope(workflow_id: str, agent_id: str) -> str:
     return json.dumps([workflow_id, agent_id])
 
 
+def _put_entry(state: Dict[str, Any], kind: str, subject: str, key: str, value: Any,
+               confidence: Optional[float], decay: Optional[float], pinned: Any, seq: int) -> None:
+    """Set one entry of a ``current_state`` result, unless it already holds a newer one."""
+    beliefs = state["beliefs"]
+    if kind == "state":
+        entries, decays = state["state_variables"], None
+    elif kind == "level1":
+        entries, decays = beliefs["level1"], beliefs["level1_decay"]
+    else:
+        entries = beliefs["level2"].setdefault(subject, {})
+        decays = beliefs["level2_decay"].get(subject)
+    if key in entries and (entries[key].get("updated_seq") or 0) >= seq:
+        return
+    entry: Dict[str, Any] = {"value": value, "updated_seq": seq}
+    entries.pop(key, None)                  # keys stay in the order they were last written
+    if kind == "state":
+        entry["pinned"] = bool(pinned)
+    else:
+        entry["confidence"] = confidence
+        if decay is not None:
+            if decays is None:
+                decays = beliefs["level2_decay"].setdefault(subject, {})
+            decays[key] = decay
+        elif decays is not None:
+            decays.pop(key, None)
+    entries[key] = entry
+
+
 class SQLiteBackend:
     """SQLite + FTS5 backend.
 
@@ -681,22 +709,9 @@ class SQLiteBackend:
         rows = self._read(sql + " GROUP BY kind, subject, key ORDER BY MAX(seq)", params)
 
         state: Dict[str, Any] = {"state_variables": {}, "beliefs": _empty_beliefs()}
-        beliefs = state["beliefs"]
         for kind, subject, key, value, confidence, decay, pinned, seq in rows:
-            entry: Dict[str, Any] = {"value": json.loads(value), "updated_seq": seq}
-            if kind == "state":
-                entry["pinned"] = bool(pinned)
-                state["state_variables"][key] = entry
-                continue
-            entry["confidence"] = confidence
-            if kind == "level1":
-                beliefs["level1"][key] = entry
-                if decay is not None:
-                    beliefs["level1_decay"][key] = decay
-            else:
-                beliefs["level2"].setdefault(subject, {})[key] = entry
-                if decay is not None:
-                    beliefs["level2_decay"].setdefault(subject, {})[key] = decay
+            _put_entry(state, kind, subject, key, json.loads(value), confidence, decay,
+                       pinned, seq)
         return state
 
     def latest_nodes(
@@ -998,7 +1013,8 @@ class RetryPolicy:
 _WARNING_INTERVAL = 60.0  # seconds between repeats of the same warning
 _MAX_PARALLEL_QUERIES = 4
 _QUERY_CACHE_SIZE = 128
-_EMBED_BATCH = 8
+DEFAULT_EMBEDDING_QUEUE_SIZE = 1000   # messages
+_EMBED_RETRY_DELAY = 0.2               # seconds, times the number of the retry
 _RRF_K = 60
 
 
@@ -1096,6 +1112,12 @@ class MemoryStore:
     fsync:
         ``"never"`` (default): a commit survives a crash of the process, not a loss of power.
         ``"commit"``: a commit is on disk before :meth:`commit` returns (a disk flush each).
+    embedding_queue_size:
+        Most messages waiting to be embedded in the background (``None``: no limit).  A commit
+        never waits for room: the rest are embedded once the queue has drained.
+    embedding_retries:
+        How often a message whose embedding failed is tried again; after that it is left until
+        the store is reopened.  See :meth:`embedding_status`.
     """
 
     def __init__(
@@ -1108,7 +1130,19 @@ class MemoryStore:
         retry: Optional[RetryPolicy] = None,
         journal: Union[bool, str] = False,
         fsync: str = "never",
+        embedding_queue_size: Optional[int] = DEFAULT_EMBEDDING_QUEUE_SIZE,
+        embedding_retries: int = 2,
     ) -> None:
+        if embedding_queue_size is not None and embedding_queue_size < 1:
+            raise ValueError("embedding_queue_size must be at least 1, or None for no limit")
+        if embedding_retries < 0:
+            raise ValueError("embedding_retries must not be negative")
+        self.embedding_queue_size = embedding_queue_size
+        self.embedding_retries = embedding_retries
+        self._embed_pending = 0
+        self._embed_deferred = False
+        self._embed_deferred_count = 0
+        self._embed_failed: Set[int] = set()
         created_backend = backend is None
         if backend is None:
             from motif_ai.agentos import backend_from_env
@@ -1165,6 +1199,8 @@ class MemoryStore:
         self._written = threading.Condition(self._lock)
         self._submitted = 0
         self._completed = 0
+        # Batches not yet in the database, oldest first: reads add them to what they find there.
+        self._unwritten: Dict[int, Tuple[List[StateNode], List[MessageRecord]]] = {}
         self._error: Optional[BaseException] = None
         self._closed = False
         self._queue: "queue.Queue[Any]" = queue.Queue()
@@ -1183,6 +1219,11 @@ class MemoryStore:
         # a retry or a recall pass, does not embed it again).  Not shared with stored text.
         self._search_vectors: "OrderedDict[str, Sequence[float]]" = OrderedDict()
         self._query_slots = threading.BoundedSemaphore(_MAX_PARALLEL_QUERIES)
+        # A search is waited for, stored messages are not: background embedding holds off while
+        # a search question is being embedded, and takes that vector instead of making its own.
+        self._searching = threading.Condition()
+        self._searches = 0
+        self._in_flight: Dict[str, threading.Event] = {}
         self._stopping = threading.Event()
         self._embed_queue: "queue.Queue[Any]" = queue.Queue()
         self._embed_idle = threading.Condition()
@@ -1257,9 +1298,31 @@ class MemoryStore:
     # ------------------------------------------------------------------
 
     def _submit_embedding(self, job: Any) -> None:
+        """Queue the messages of a written batch (or ``_BACKFILL``).  Never blocks: what does
+        not fit is left in storage and picked up when the queue has drained."""
+        if job is _BACKFILL:
+            with self._embed_idle:
+                self._embed_outstanding += 1
+            self._embed_queue.put(_BACKFILL)
+            return
+        self._offer([m for m in job if _embeddable_text(m)])
+
+    def _offer(self, messages: Sequence[MessageRecord]) -> None:
         with self._embed_idle:
-            self._embed_outstanding += 1
-        self._embed_queue.put(job)
+            limit = self.embedding_queue_size
+            room = len(messages) if limit is None else max(0, limit - self._embed_pending)
+            taken = messages[:room]
+            self._embed_pending += len(taken)
+            self._embed_outstanding += len(taken)
+            for message in taken:
+                self._embed_queue.put((message, 0))
+            left = len(messages) - len(taken)
+            if left:
+                self._embed_deferred = True
+                self._embed_deferred_count += left
+        if left:
+            self._warn("queue", f"The embedding queue is full ({limit}); {left} message(s) will "
+                                "be embedded later and cannot be found by meaning until then.")
 
     def _embed_loop(self) -> None:
         while True:
@@ -1267,39 +1330,70 @@ class MemoryStore:
             if job is _STOP:
                 return
             try:
-                messages = self.backend.unembedded_messages() if job is _BACKFILL else job
-                for message in messages:
-                    if self._stopping.is_set():
-                        break
-                    self._embed_message(message)
+                if self._stopping.is_set():
+                    pass                        # what is left is embedded on reopening
+                elif job is _BACKFILL:
+                    self._offer([m for m in self.backend.unembedded_messages()
+                                 if _embeddable_text(m) and m.seq not in self._embed_failed])
+                else:
+                    self._try_message(*job)
             except Exception as exc:
                 self._warn("embed", f"Embedding messages failed: {exc}")
             finally:
                 with self._embed_idle:
                     self._embed_outstanding -= 1
+                    if job is not _BACKFILL:
+                        self._embed_pending -= 1
+                    refill = (self._embed_deferred and not self._embed_pending
+                              and not self._stopping.is_set())
+                    if refill:                  # counted before anyone can see "all done"
+                        self._embed_deferred = False
+                        self._embed_outstanding += 1
+                        self._embed_queue.put(_BACKFILL)
                     self._embed_idle.notify_all()
 
-    def _embed_message(self, message: MessageRecord) -> None:
+    def _try_message(self, message: MessageRecord, attempt: int) -> None:
         try:
-            text = _embeddable_text(message)
-            if not text:
-                return
-            chunks = self._embedder.chunk(text)
-            cached = None
-            if chunks == [text]:
-                with self._query_cache_lock:
-                    cached = self._query_cache.get(text)
-            if cached is not None:
-                vectors = [cached]
-            else:
-                vectors = []
-                for start in range(0, len(chunks), _EMBED_BATCH):
-                    vectors += self._embedder.embed_documents(
-                        chunks[start:start + _EMBED_BATCH]
-                    )
-            self.backend.add_embeddings(message, vectors)
+            self._embed_message(message)
         except Exception as exc:
             self._warn("embed", f"Embedding message {message.seq} failed: {exc}")
+            if attempt >= self.embedding_retries:
+                self._embed_failed.add(message.seq)     # tried again when the store is reopened
+            elif not self._stopping.wait(_EMBED_RETRY_DELAY * (attempt + 1)):
+                with self._embed_idle:                  # to the back of the queue
+                    self._embed_pending += 1
+                    self._embed_outstanding += 1
+                    self._embed_queue.put((message, attempt + 1))
+
+    def _embed_message(self, message: MessageRecord) -> None:
+        text = _embeddable_text(message)
+        if not text:
+            return
+        vectors = []
+        for chunk in self._embedder.chunk(text):    # one at a time, so a search can get in between
+            vectors.append(self._document_vector(chunk))
+        self.backend.add_embeddings(message, vectors)
+
+    def embedding_status(self) -> Dict[str, Optional[int]]:
+        """How background embedding is doing: ``pending`` messages in the queue, its ``limit``
+        (``None``: no limit), how many were ``deferred`` because it was full (they are embedded
+        later), and how many ``failed`` after every retry."""
+        with self._embed_idle:
+            return {"pending": self._embed_pending, "limit": self.embedding_queue_size,
+                    "deferred": self._embed_deferred_count, "failed": len(self._embed_failed)}
+
+    def _document_vector(self, chunk: str) -> Sequence[float]:
+        with self._searching:
+            in_flight = self._in_flight.get(chunk)
+        if in_flight is not None:
+            in_flight.wait(30)
+        with self._query_cache_lock:
+            cached = self._query_cache.get(chunk)       # filled only by symmetric embedders
+        if cached is not None:
+            return cached
+        with self._searching:
+            self._searching.wait_for(lambda: not self._searches, 1.0)
+        return self._embedder.embed_documents([chunk])[0]
 
     def wait_for_embeddings(self, timeout: Optional[float] = None) -> None:
         """Block until messages committed before this call have been embedded."""
@@ -1364,6 +1458,7 @@ class MemoryStore:
             for snapshot in node_copies:
                 self._pending[(snapshot.workflow_id, snapshot.node_id)] = snapshot
             self._submitted += 1
+            self._unwritten[id(node_copies)] = (node_copies, message_copies)
             self._queue.put((node_copies, message_copies))
             daemon = self._daemon
         if daemon is not None:
@@ -1388,6 +1483,7 @@ class MemoryStore:
             error = exc
         with self._lock:
             if error is None:
+                self._unwritten.pop(id(nodes), None)
                 for node in nodes:
                     key = (node.workflow_id, node.node_id)
                     if self._pending.get(key) is node:
@@ -1564,11 +1660,23 @@ class MemoryStore:
         turn_start: Optional[int] = None,
         turn_end: Optional[int] = None,
     ) -> List[MessageRecord]:
-        """Raw messages in write order, optionally limited to a turn range."""
-        self.flush()
-        return self.backend.get_messages(
+        """Raw messages in write order, optionally limited to a turn range.  Includes what is
+        committed but not yet written, without waiting for the write."""
+        with self._lock:        # before reading: a batch written meanwhile is then in both
+            queued = [
+                MessageRecord(**asdict(m))
+                for _, messages in self._unwritten.values() for m in messages
+                if m.workflow_id == workflow_id and m.agent_id == agent_id
+                and (conversation_id is None or m.conversation_id == conversation_id)
+                and (turn_start is None or m.turn >= turn_start)
+                and (turn_end is None or m.turn <= turn_end)
+            ]
+        found = list(self.backend.get_messages(
             workflow_id, agent_id, conversation_id, turn_start, turn_end
-        )
+        ))
+        written = {m.seq for m in found}
+        found.extend(m for m in queued if m.seq not in written)
+        return sorted(found, key=lambda m: m.seq)
 
     def messages_for_node(self, node: StateNode) -> List[MessageRecord]:
         """The raw messages a node links to."""
@@ -1620,9 +1728,20 @@ class MemoryStore:
         self, workflow_id: str, agent_id: str, up_to_seq: Optional[int] = None
     ) -> Dict[str, Any]:
         """The latest state variables and beliefs of an agent, without loading
-        its graph.  The latest write to each key wins."""
-        self.flush()
-        return self.backend.current_state(workflow_id, agent_id, up_to_seq)
+        its graph.  The latest write to each key wins.  Includes what is committed but not yet
+        written, without waiting for the write."""
+        with self._lock:
+            rows = [
+                row for nodes, _ in self._unwritten.values() for node in nodes
+                if node.workflow_id == workflow_id and node.agent_id == agent_id
+                and (up_to_seq is None or node.seq <= up_to_seq)
+                for row in SQLiteBackend._new_entry_rows(node)
+            ]
+        state = self.backend.current_state(workflow_id, agent_id, up_to_seq)
+        for seq, _, _, _, kind, subject, key, value, confidence, decay, pinned in rows:
+            _put_entry(state, kind, subject, key, json.loads(value), confidence, decay,
+                       pinned, seq)
+        return state
 
     # ------------------------------------------------------------------
     # Hybrid search
@@ -1755,24 +1874,49 @@ class MemoryStore:
             self._warn("busy", "Vector search is busy; using keyword search only.")
             return None
 
-        def work() -> List[MessageRecord]:
+        # A model reads only so much text.  A long input is searched by its last piece (where
+        # the question usually is), which is also one of the pieces stored for the message.
+        try:
+            pieces = self._embedder.chunk(query)
+        except Exception:
+            pieces = []
+        piece = pieces[-1] if pieces else query
+        embedded = threading.Event()
+        with self._searching:                   # here, so background work sees it at once
+            self._searches += 1
+            if self._embedder.symmetric:
+                self._in_flight[piece] = embedded
+
+        def question_vector() -> Sequence[float]:
             try:
                 with self._query_cache_lock:
-                    vector = self._search_vectors.get(query)
+                    vector = self._search_vectors.get(piece)
                     if vector is not None:
-                        self._search_vectors.move_to_end(query)
+                        self._search_vectors.move_to_end(piece)
                 if vector is None:
-                    vector = self._embedder.embed_query(query)
+                    vector = self._embedder.embed_query(piece)
                     with self._query_cache_lock:
-                        self._search_vectors[query] = vector
+                        self._search_vectors[piece] = vector
                         while len(self._search_vectors) > _QUERY_CACHE_SIZE:
                             self._search_vectors.popitem(last=False)
                 if self._embedder.symmetric:
                     # Reused when this text is stored as a message.
                     with self._query_cache_lock:
-                        self._query_cache[query] = vector
+                        self._query_cache[piece] = vector
                         while len(self._query_cache) > _QUERY_CACHE_SIZE:
                             self._query_cache.popitem(last=False)
+                return vector
+            finally:
+                embedded.set()
+                with self._searching:
+                    self._searches -= 1
+                    if self._in_flight.get(piece) is embedded:
+                        del self._in_flight[piece]
+                    self._searching.notify_all()
+
+        def work() -> List[MessageRecord]:
+            try:
+                vector = question_vector()
                 found: List[MessageRecord] = []
                 for name in agents:
                     found.extend(self.backend.vector_search(workflow_id, name, vector, limit))

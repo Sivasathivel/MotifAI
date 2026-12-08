@@ -614,3 +614,44 @@ def test_old_macos_hint(version, hinted):
 
     with mock.patch.object(platform, "mac_ver", return_value=(version, ("", "", ""), "")):
         assert bool(memory._old_macos_hint()) is hinted
+
+
+# ---------------------------------------------------------------------------
+# Reads do not do the writing
+# ---------------------------------------------------------------------------
+
+def test_reads_do_not_wait_for_queued_writes_and_still_see_them(monkeypatch):
+    store = MemoryStore(embedder=FakeEmbedder())
+    gate = threading.Event()
+    real = store.backend.write
+
+    def held(nodes, messages):
+        assert gate.wait(10)
+        real(nodes, messages)
+
+    monkeypatch.setattr(store.backend, "write", held)
+    for turn, value in enumerate(("old", "new")):
+        node = StateNode(workflow_id="w", agent_id="a", conversation_id="c",
+                         turn_start=turn, turn_end=turn)
+        node.set_state("k", value, pinned=True)
+        store.commit(nodes=[node],
+                     messages=[MessageRecord("w", "a", "c", turn, "user", value)])
+    result = {}
+
+    def read():
+        result["state"] = store.current_state("w", "a")
+        result["messages"] = store.get_messages("w", "a")
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(2)
+    blocked = thread.is_alive()
+    gate.set()
+    thread.join(10)
+    assert not blocked, "a read waited for the queued writes"
+    assert result["state"]["state_variables"]["k"]["value"] == "new"
+    assert [m.content for m in result["messages"]] == ["old", "new"]
+    store.flush()
+    assert store.current_state("w", "a") == result["state"]
+    assert [m.content for m in store.get_messages("w", "a")] == ["old", "new"]
+    store.close()
