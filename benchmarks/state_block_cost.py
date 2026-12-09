@@ -26,14 +26,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import state_protocol_compliance as spc  # noqa: E402
 from motif_ai import MemoryConfig  # noqa: E402
+from motif_ai.core.state_protocol import CLOSE_TAG as CLOSE, OPEN_TAG as OPEN  # noqa: E402
 from motif_ai.core.state_protocol import StateProtocolConfig, parse_reply  # noqa: E402
 
 OUTPUT = []                                  # completion tokens of each non-streamed call
-_post = requests.post
+_post = requests.Session.post
 
 
-def _recording_post(*args, **kwargs):
-    response = _post(*args, **kwargs)
+def _recording_post(self, *args, **kwargs):
+    response = _post(self, *args, **kwargs)
     if not kwargs.get("stream"):
         try:
             OUTPUT.append(response.json().get("usage", {}).get("completion_tokens", 0))
@@ -42,10 +43,21 @@ def _recording_post(*args, **kwargs):
     return response
 
 
-requests.post = _recording_post
+requests.Session.post = _recording_post
+
+COMPACT = f"""\
+End every reply with one state block: {OPEN}{{"topic": "", "summary": "", "state_variables": {{"key": {{"value": "", "pinned": false}}}}}}{CLOSE}
+JSON only, no fence, never mentioned to the user. Use the fewest tokens: topic 2-4 words; summary only if this turn added a fact, one terse line with just the new facts (else ""); omit every empty or unchanged part; "pinned": true only for what the user asks you to remember."""
+
+def _old():
+    ns = {"OPEN_TAG": OPEN, "CLOSE_TAG": CLOSE}
+    exec(open(os.environ["OLD_INSTR"]).read(), ns)
+    return ns["_INSTRUCTION"]
+
 
 VARIANTS = {
     "default": StateProtocolConfig(),
+    **({"previous": StateProtocolConfig(instruction=_old())} if os.getenv("OLD_INSTR") else {}),
     "tight limits": replace(StateProtocolConfig(), max_summary_chars=250, max_changes=6,
                             max_value_chars=120, max_topic_chars=60, max_intent_chars=80),
 }

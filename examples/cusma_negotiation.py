@@ -77,6 +77,7 @@ os.environ.setdefault("MOTIF_AI_DATA_DIR", tempfile.mkdtemp(prefix="motif-demo-"
 
 from motif_ai.core.agent_memory import MemoryConfig
 from motif_ai.core.episode import Episode
+from motif_ai.core.facts import pin_facts
 from motif_ai.core.llm import LLM, CustomLLM
 from motif_ai.core.nodes import AgentNode
 from motif_ai.core.observability import CompositeHook, JsonFileHook, StdoutHook
@@ -715,32 +716,6 @@ _DEMO_RESPONSES: Dict[str, List[str]] = {
 }
 
 
-_FACT = re.compile(r"[$€]?\b[\w-]*\d(?:[\w.,-]*\w)?%?")
-
-
-def pin_facts(wf, agent: str, source: str, text: str, round_n: int) -> None:
-    """Pin the figures and identifiers in ``text``, each with the few words before it.
-
-    What counts as a fact is the application's decision.  This simple rule takes anything
-    with a digit in it; facts written only in words are not caught.  ``source`` says whether
-    the agent was told it or said it.  A ``[Name]`` line says whose section follows.  Each pin
-    records the round the fact first appeared in; a repeat does not overwrite it.
-    """
-    known = set(wf.get_memory_state(agent)["state_variables"])
-    section = ""
-    for line in text.splitlines():
-        header = re.fullmatch(r"\[(\w+)\]", line.strip())
-        if header:
-            section = f" about {header.group(1)}"
-            continue
-        for found in _FACT.finditer(line):
-            words = line[max(0, found.start() - 50):found.end()].strip()
-            key = f"{source}{section}: {found.group(0)}"[:64]
-            if key not in known:
-                known.add(key)
-                wf.remember(agent, key, f"round {round_n}: {words}")
-
-
 def _make_country_llm(country: str, demo: bool = False) -> Any:
     """Create a dedicated LLM instance for one country (own trace in observability)."""
     if demo:
@@ -832,8 +807,8 @@ class _CountryWorkflow(Workflow):
             f"State your updated position in the required three-section format."
         )
         reply = self.send(self.agent_name, prompt).content
-        pin_facts(self, self.agent_name, "told", prompt, round_n)
-        pin_facts(self, self.agent_name, "said", reply, round_n)
+        pin_facts(self, self.agent_name, "told", prompt, f"round {round_n}")
+        pin_facts(self, self.agent_name, "said", reply, f"round {round_n}")
         return reply
 
 

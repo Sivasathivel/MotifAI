@@ -177,7 +177,14 @@ class _MCPClient(BaseToolClient):
                     self._session, self._connected = None, False
 
         self._owner = asyncio.create_task(hold())
-        await ready
+        try:
+            await ready
+        except BaseException:
+            # Cancelled, or the server did not start: leave nothing half open.
+            self._owner.cancel()
+            await asyncio.wait([self._owner], timeout=5)
+            self._owner = None
+            raise
 
     async def list_tools(self) -> List["ToolSchema"]:
         from motif_ai.core.llm import ToolSchema

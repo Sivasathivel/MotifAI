@@ -7,6 +7,7 @@ from motif_ai.core.llm import LLM, CustomLLM, Message, ToolSchema, ToolCallReque
 from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detector, max_rounds_terminator
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
+from motif_ai.core.facts import pin_facts
 from motif_ai.core.embedding import Embedder, FastEmbedEmbedder
 from motif_ai.core.memory import (
     MemoryBackend,
@@ -60,7 +61,7 @@ from motif_ai.core.observability import (
     CompositeHook,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __author__ = "Sivasathivel Kandasamy"
 
 __all__ = [
@@ -110,6 +111,7 @@ __all__ = [
     "LLMPool",
     # MCP server
     "WorkflowMCPServer",
+    "pin_facts",
     # Exceptions
     "MotifError",
     "WorkflowError",

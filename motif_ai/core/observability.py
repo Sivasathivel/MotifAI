@@ -37,9 +37,11 @@ Quick start::
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -59,6 +61,54 @@ def new_trace_id() -> str:
 def new_span_id() -> str:
     """Generate a 16-hex-char span ID (64-bit, OTEL-compatible)."""
     return uuid.uuid4().hex[:16]
+
+
+# ---------------------------------------------------------------------------
+# The call an LLM request or a tool call belongs to
+# ---------------------------------------------------------------------------
+
+class CallContext:
+    """What the code below an agent call needs to report on its behalf: where to send events,
+    the trace and span of the call, and a tally of what its model requests used."""
+
+    def __init__(self, hook: Any, trace_id: str, span_id: str) -> None:
+        self.hook = hook
+        self.trace_id = trace_id
+        self.span_id = span_id
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.llm_calls = 0
+        self.tool_calls = 0
+
+    def add_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+        self.prompt_tokens += prompt_tokens
+        self.completion_tokens += completion_tokens
+        self.llm_calls += 1
+
+
+_call: "contextvars.ContextVar[Optional[CallContext]]" = contextvars.ContextVar(
+    "motif_call", default=None)
+
+
+def current_call() -> Optional[CallContext]:
+    """The agent call this code runs for, or ``None``."""
+    return _call.get()
+
+
+def bind_call(hook: Any, trace_id: str, span_id: str) -> Optional["CallContext"]:
+    """Make the current context (thread, task) work for this call.  ``None`` without a hook."""
+    if hook is None:
+        return None
+    call = CallContext(hook, trace_id, span_id)
+    _call.set(call)
+    return call
+
+
+def call_context(hook: Any, trace_id: str, span_id: str):
+    """A new :class:`contextvars.Context` working for this call, to run things in without
+    touching the caller's own context: ``(context, CallContext or None)``."""
+    context = contextvars.copy_context()
+    return context, context.run(bind_call, hook, trace_id, span_id)
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +160,12 @@ class AgentCallEnd(ObservabilityEvent):
     latency_s: float = 0.0
     memory_bytes: float = 0.0
     response_preview: str = ""  # first 200 chars of the response
+    # What the model requests of this call used.  With early return the last tokens are still
+    # arriving when this is emitted: see AgentStateStored and LLMRequestEnd for the whole.
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    llm_calls: int = 0
+    tool_calls: int = 0
 
 
 @dataclass
@@ -138,6 +194,8 @@ class AgentStateStored(ObservabilityEvent):
     latency_s: float = 0.0       # from the start of the call until the whole reply was read
     usable: bool = True          # False: no usable block, the node stays provisional
     recalled: bool = False       # the model asked for notes and the call was repeated
+    prompt_tokens: int = 0       # of the whole call, once its reply has been read
+    completion_tokens: int = 0
 
 
 # -- LLM HTTP events ---------------------------------------------------------
@@ -162,6 +220,11 @@ class LLMRequestEnd(ObservabilityEvent):
     attempt: int = 0
     status_code: int = 200
     latency_s: float = 0.0
+    prompt_tokens: int = 0     # 0 when the server did not say
+    completion_tokens: int = 0
+    finish_reason: str = ""    # stop, length, tool_calls, ...
+    stream: bool = False
+    ttft_s: float = 0.0        # streamed: time until the first text arrived
 
 
 @dataclass
@@ -175,6 +238,29 @@ class LLMRetry(ObservabilityEvent):
     status_code: int = 0       # 0 for connection / timeout errors
     delay_s: float = 0.0
     reason: str = ""
+
+
+# -- Tool events ---------------------------------------------------------------
+
+@dataclass
+class ToolCallStart(ObservabilityEvent):
+    """Emitted before a tool is called.  ``span_id`` is the tool call's own; ``parent_span_id``
+    is the agent call that asked for it."""
+
+    event_type: str = "tool_call_start"
+    tool_name: str = ""
+    arguments_preview: str = ""   # first 200 chars of the arguments as JSON
+
+
+@dataclass
+class ToolCallEnd(ObservabilityEvent):
+    """Emitted when a tool call has ended, with a result or an error."""
+
+    event_type: str = "tool_call_end"
+    tool_name: str = ""
+    latency_s: float = 0.0
+    is_error: bool = False         # raised, or the server reported a failed call
+    result_preview: str = ""       # first 200 chars of the result, or of the error
 
 
 # -- LLM pool events ---------------------------------------------------------
@@ -394,6 +480,21 @@ class StdoutHook:
                 + f"  {event.model}"
                 + f"  status={event.status_code}"
                 + f"  latency={event.latency_s:.3f}s"
+                + (f"  first={event.ttft_s:.3f}s" if event.ttft_s else "")
+                + (f"  tokens={event.prompt_tokens}+{event.completion_tokens}"
+                   if event.prompt_tokens or event.completion_tokens else "")
+                + (f"  {event.finish_reason}" if event.finish_reason not in ("", "stop") else "")
+            )
+
+        elif isinstance(event, ToolCallStart):
+            line = f"{prefix} " + _c("⚙ tool", _DIM, color=self.color) + f"  {event.tool_name}"
+
+        elif isinstance(event, ToolCallEnd):
+            line = (
+                f"{prefix} "
+                + _c("⚙ tool", _RED if event.is_error else _DIM, color=self.color)
+                + f"  {event.tool_name}  latency={event.latency_s:.3f}s"
+                + ("  ERROR" if event.is_error else "")
             )
 
         elif isinstance(event, LLMPoolRoute):
@@ -447,6 +548,10 @@ def _fmt_bytes(n: float) -> str:
     return f"{n / 1024 ** 2:.1f}MB"
 
 
+# Fields that hold text of a prompt, a reply or a tool call.
+_PREVIEW_FIELDS = ("prompt_preview", "response_preview", "arguments_preview", "result_preview")
+
+
 class JsonFileHook:
     """Newline-delimited JSON (NDJSON) log file.
 
@@ -460,24 +565,32 @@ class JsonFileHook:
         wf = MyWorkflow(observability=JsonFileHook("run.ndjson", append=False))
     """
 
-    def __init__(self, path: str, append: bool = True) -> None:
+    def __init__(self, path: str, append: bool = True, previews: bool = True) -> None:
         self._path = path
         self._mode = "a" if append else "w"
+        self._previews = previews      # False: no text of prompts, replies or tools is written
 
     def on_event(self, event: ObservabilityEvent) -> None:
         record = dataclasses.asdict(event)
+        if not self._previews:
+            for name in _PREVIEW_FIELDS:
+                if name in record:
+                    record[name] = ""
         with open(self._path, self._mode, encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str) + "\n")
         self._mode = "a"   # always append after the first write
 
 
 class OTLPHook:
-    """OpenTelemetry spans exported via OTLP/gRPC.
+    """OpenTelemetry spans, exported over OTLP (gRPC or HTTP) or to any span exporter.
 
-    Creates one span per ``wf.send()`` call and one span per episode step.
-    All spans belonging to one ``Workflow`` instance share the same ``trace_id``
-    so you can reconstruct the full call graph in Jaeger, Grafana Tempo,
-    Honeycomb, or any OTLP-compatible backend.
+    One span per agent call (named ``<workflow>.<agent>``), with a child span for each model
+    request (``chat <model>``, with the OpenTelemetry GenAI attributes: model, token counts,
+    finish reason) and for each tool call (``tool <name>``), and one span per episode step.
+
+    The spans of one ``Workflow`` instance are one trace: their trace ID is the workflow's
+    ``trace_id``, and the span ID of an agent call is the ``call_id`` of the reply and of the
+    stored messages, so a stored conversation can be found in the trace and the other way round.
 
     Usage::
 
@@ -489,38 +602,87 @@ class OTLPHook:
     service_name:
         Service name tag applied to all exported spans.
     endpoint:
-        OTLP/gRPC collector endpoint.  Defaults to ``http://localhost:4317``
-        (the standard OpenTelemetry Collector default).
+        OTLP collector endpoint.  Defaults to ``http://localhost:4317`` (gRPC); for
+        ``protocol="http"`` use the collector's HTTP address, e.g. ``http://localhost:4318``.
+    protocol:
+        ``"grpc"`` (default) or ``"http"`` (OTLP over HTTP/protobuf).
+    exporter:
+        Any OpenTelemetry ``SpanExporter``, instead of OTLP.
+    headers:
+        Headers sent with every export, e.g. ``{"Authorization": "Basic ..."}`` for a hosted
+        platform.  Read them from the environment; do not put keys in code.
+    previews:
+        ``False`` keeps the text of prompts, replies, tool arguments and tool results out of the
+        spans (the first 200 characters of each are exported by default).
     """
 
     def __init__(
         self,
         service_name: str = "motif-ai",
         endpoint: str = "http://localhost:4317",
+        protocol: str = "grpc",
+        exporter: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        previews: bool = True,
     ) -> None:
+        if protocol not in ("grpc", "http"):
+            raise ValueError('protocol must be "grpc" or "http"')
         try:
             from opentelemetry import trace
             from opentelemetry.sdk.resources import Resource
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
-            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+            from opentelemetry.sdk.trace.id_generator import IdGenerator
+            if exporter is None and protocol == "http":
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                    OTLPSpanExporter)
+            elif exporter is None:
+                from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+                    OTLPSpanExporter)
         except ImportError as exc:
             raise ImportError(
                 "OTLPHook requires the OpenTelemetry packages: pip install motif-ai"
             ) from exc
 
-        resource = Resource.create({"service.name": service_name})
-        provider = TracerProvider(resource=resource)
-        exporter = OTLPSpanExporter(endpoint=endpoint)
-        provider.add_span_processor(BatchSpanProcessor(exporter))
-        trace.set_tracer_provider(provider)
-
-        self._tracer = trace.get_tracer("motif-ai")
+        self._ids = _Ids(IdGenerator)
+        provider = TracerProvider(
+            resource=Resource.create({"service.name": service_name}), id_generator=self._ids)
+        provider.add_span_processor(BatchSpanProcessor(
+            exporter if exporter is not None else OTLPSpanExporter(
+                endpoint=endpoint, headers=headers)))
+        self._provider = provider
+        # Not made the global provider: a library must not take that over from the application.
+        self._tracer = provider.get_tracer("motif-ai")
         self._trace_mod = trace
-        self._open_spans: Dict[str, Any] = {}   # span_id → span + ctx_token
+        self._open_spans: Dict[str, Any] = {}   # span_id → {"span": span}
+        self._llm_spans: Dict[str, Dict[int, Any]] = {}   # agent span_id → attempt → span
+        self._lock = threading.Lock()
+        self._previews = previews
+
+    # -- helpers --------------------------------------------------------------
+
+    def _start(self, name: str, trace_id: str, span_id: str, parent_span_id: str = "") -> Any:
+        """Start a span with the trace and span IDs of the event, under its parent if it is open."""
+        parent = self._open_spans.get(parent_span_id) if parent_span_id else None
+        context = self._trace_mod.set_span_in_context(parent["span"]) if parent else None
+        with self._ids.fixed(trace_id, span_id):
+            return self._tracer.start_span(name, context=context)
+
+    def flush(self, timeout_s: float = 10.0) -> bool:
+        """Export what is waiting.  Call before the process ends."""
+        return self._provider.force_flush(int(timeout_s * 1000))
+
+    def shutdown(self) -> None:
+        self._provider.shutdown()
+
+    # -- events ---------------------------------------------------------------
 
     def on_event(self, event: ObservabilityEvent) -> None:
-        trace = self._trace_mod
+        with self._lock:
+            self._on_event(event)
+
+    def _on_event(self, event: ObservabilityEvent) -> None:
+        from opentelemetry.trace import StatusCode
 
         if isinstance(event, (AgentCallStart, EpisodeStepStart)):
             span_name = (
@@ -528,24 +690,16 @@ class OTLPHook:
                 if isinstance(event, AgentCallStart)
                 else f"episode.step.{event.round_number}"
             )
-            ctx = None
-            if event.parent_span_id and event.parent_span_id in self._open_spans:
-                parent_entry = self._open_spans[event.parent_span_id]
-                ctx = trace.set_span_in_context(parent_entry["span"])
-
-            span = self._tracer.start_span(span_name, context=ctx)
-            token = trace.use_span(span, end_on_exit=False)  # manual lifecycle
-            self._open_spans[event.span_id] = {"span": span, "token": token}
-
-            span.set_attribute("trace_id", event.trace_id)
-            span.set_attribute("span_id", event.span_id)
+            span = self._start(span_name, event.trace_id, event.span_id, event.parent_span_id)
+            self._open_spans[event.span_id] = {"span": span}
+            span.set_attribute("agent.name" if isinstance(event, AgentCallStart) else "episode.id",
+                               event.agent_name if isinstance(event, AgentCallStart)
+                               else event.episode_id)
             if isinstance(event, AgentCallStart):
-                span.set_attribute("agent.name", event.agent_name)
                 span.set_attribute("workflow.name", event.workflow_name)
-                if event.prompt_preview:
+                if event.prompt_preview and self._previews:
                     span.set_attribute("prompt.preview", event.prompt_preview)
             else:
-                span.set_attribute("episode.id", event.episode_id)
                 span.set_attribute("round", event.round_number)
 
         elif isinstance(event, (AgentCallEnd, EpisodeStepEnd)):
@@ -555,8 +709,14 @@ class OTLPHook:
                 span.set_attribute("latency_s", event.latency_s)
                 if isinstance(event, AgentCallEnd):
                     span.set_attribute("memory_bytes", event.memory_bytes)
-                    if event.response_preview:
+                    if event.response_preview and self._previews:
                         span.set_attribute("response.preview", event.response_preview)
+                    if event.llm_calls:
+                        span.set_attribute("gen_ai.usage.input_tokens", event.prompt_tokens)
+                        span.set_attribute("gen_ai.usage.output_tokens", event.completion_tokens)
+                        span.set_attribute("llm.calls", event.llm_calls)
+                    if event.tool_calls:
+                        span.set_attribute("tool.calls", event.tool_calls)
                 elif isinstance(event, EpisodeStepEnd):
                     for k, v in event.rewards.items():
                         span.set_attribute(f"reward.{k}", v)
@@ -564,25 +724,103 @@ class OTLPHook:
                 span.end()
 
         elif isinstance(event, AgentCallError):
+            for span in self._llm_spans.pop(event.span_id, {}).values():
+                span.set_status(StatusCode.ERROR, event.error_message)
+                span.end()
             entry = self._open_spans.pop(event.span_id, None)
             if entry:
-                from opentelemetry.trace import StatusCode
                 span = entry["span"]
                 span.set_status(StatusCode.ERROR, event.error_message)
                 span.set_attribute("error.type", event.error_type)
                 span.set_attribute("error.message", event.error_message)
                 span.end()
 
+        elif isinstance(event, LLMRequestStart):
+            span = self._start(f"chat {event.model}", event.trace_id, new_span_id(), event.span_id)
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.request.model", event.model)
+            span.set_attribute("url.full", event.endpoint)
+            span.set_attribute("attempt", event.attempt)
+            self._llm_spans.setdefault(event.span_id, {})[event.attempt] = span
+
+        elif isinstance(event, LLMRequestEnd):
+            span = self._llm_spans.get(event.span_id, {}).pop(event.attempt, None)
+            if span:
+                span.set_attribute("gen_ai.usage.input_tokens", event.prompt_tokens)
+                span.set_attribute("gen_ai.usage.output_tokens", event.completion_tokens)
+                span.set_attribute("gen_ai.response.finish_reasons", [event.finish_reason])
+                span.set_attribute("http.response.status_code", event.status_code)
+                span.set_attribute("stream", event.stream)
+                if event.ttft_s:
+                    span.set_attribute("time_to_first_token_s", event.ttft_s)
+                if event.finish_reason in ("length", "content_filter"):
+                    span.set_status(StatusCode.ERROR, f"reply cut short ({event.finish_reason})")
+                span.end()
+
         elif isinstance(event, LLMRetry):
-            # Add as an event on the parent agent-call span if open.
-            parent = self._open_spans.get(event.span_id)
-            if parent:
-                parent["span"].add_event(
-                    "llm_retry",
-                    attributes={
-                        "attempt": event.attempt,
-                        "status_code": event.status_code,
-                        "delay_s": event.delay_s,
-                        "reason": event.reason,
-                    },
-                )
+            span = self._llm_spans.get(event.span_id, {}).pop(event.attempt, None)
+            if span:
+                span.add_event("llm_retry", attributes={
+                    "status_code": event.status_code, "delay_s": event.delay_s,
+                    "reason": event.reason})
+                span.set_status(StatusCode.ERROR, event.reason or "retry")
+                span.end()
+
+        elif isinstance(event, ToolCallStart):
+            span = self._start(f"tool {event.tool_name}", event.trace_id, event.span_id,
+                               event.parent_span_id)
+            span.set_attribute("tool.name", event.tool_name)
+            if self._previews:
+                span.set_attribute("tool.arguments", event.arguments_preview)
+            self._open_spans[event.span_id] = {"span": span}
+
+        elif isinstance(event, ToolCallEnd):
+            entry = self._open_spans.pop(event.span_id, None)
+            if entry:
+                span = entry["span"]
+                span.set_attribute("latency_s", event.latency_s)
+                if self._previews:
+                    span.set_attribute("tool.result", event.result_preview)
+                if event.is_error:
+                    span.set_status(StatusCode.ERROR,
+                                    event.result_preview if self._previews else "tool error")
+                span.end()
+
+
+class _Ids:
+    """OpenTelemetry id generator that can be told which ids the next span takes, so that a
+    span has the trace and span IDs motif-ai gave its call."""
+
+    def __new__(cls, base: Any):
+        class Ids(base):
+            def __init__(self) -> None:
+                self._local = threading.local()
+
+            def fixed(self, trace_id: str, span_id: str):
+                return _Fixed(self._local, trace_id, span_id)
+
+            def generate_trace_id(self) -> int:
+                return getattr(self._local, "trace", None) or int(uuid.uuid4().hex, 16)
+
+            def generate_span_id(self) -> int:
+                return getattr(self._local, "span", None) or int(uuid.uuid4().hex[:16], 16)
+        return Ids()
+
+
+class _Fixed:
+    def __init__(self, local: Any, trace_id: str, span_id: str) -> None:
+        self.local = local
+        self.ids = (_as_int(trace_id), _as_int(span_id))
+
+    def __enter__(self) -> None:
+        self.local.trace, self.local.span = self.ids
+
+    def __exit__(self, *exc: Any) -> None:
+        self.local.trace = self.local.span = None
+
+
+def _as_int(value: str) -> Optional[int]:
+    try:
+        return int(value, 16) or None
+    except (TypeError, ValueError):
+        return None

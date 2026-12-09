@@ -37,11 +37,11 @@ OPEN_TAG = "<motif_state>"
 CLOSE_TAG = "</motif_state>"
 
 _INSTRUCTION = f"""\
-End every reply with one state block, after everything else:
-{OPEN_TAG}{{"topic": "", "intent": "", "summary": "", "beliefs": {{"level1": {{"key": {{"value": "", "confidence": 0.8}}}}, "level2": {{"agent": {{"key": {{"value": ""}}}}}}}}, "state_variables": {{"key": {{"value": "", "pinned": false}}}}}}{CLOSE_TAG}
-JSON only, no code fence. The user never sees the block; do not mention it.
-topic: a few words. intent: what the user is trying to achieve. summary: a rolling summary: your previous summary updated with what is new this turn, keeping every fact the user gave, in a few sentences.
-Otherwise report only what changed this turn and leave out empty parts. Set "pinned": true for anything the user asks you to remember. A null value removes an entry."""
+End every reply with one state block: {OPEN_TAG}{{"topic": "", "summary": "", "state_variables": {{"key": {{"value": "", "pinned": false}}}}}}{CLOSE_TAG}
+JSON only, no code fence, never mentioned to the user. Use the fewest tokens: topic 2-4 words; summary only if this turn added a fact, one terse line with just the new facts (else ""); omit every empty or unchanged part; "pinned": true only for what the user asks you to remember; a null value removes an entry."""
+# Measured with gpt-4.1-mini (CUSMA-style recall run): the earlier, longer instruction (rolling
+# summary, intent, beliefs) cost 104 output tokens a call; this one 63, with the same recall.
+# The parser still accepts intent and beliefs, so a custom ``instruction`` may ask for them.
 # The recall failsafe: a model that notices its notes lack something it needs asks for it,
 # instead of telling the user it does not know.
 _RECALL = ("If you need something from earlier that your notes do not contain, begin your reply with "
@@ -156,6 +156,16 @@ class ParsedReply:
     text: str
     delta: Optional[StateDelta]
     problems: List[str] = field(default_factory=list)
+
+
+def _first_object(body: str) -> Any:
+    """The JSON object at the start of ``body`` when stray text (often an extra brace) follows
+    it; ``None`` when there is no such object.  Models copy the template's braces loosely."""
+    try:
+        value, _ = json.JSONDecoder().raw_decode(body.lstrip())
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 _RECALL_AT_START = re.compile(r"\A\s*<motif_recall>(.*?)</motif_recall>", re.DOTALL)
@@ -332,7 +342,12 @@ def parse_reply(reply: Optional[str], config: Optional[StateProtocolConfig] = No
                 try:
                     data = json.loads(body)
                 except ValueError:
-                    problems.append("the state block is not valid JSON")
+                    data = _first_object(body)
+                    if data is None:
+                        problems.append("the state block is not valid JSON")
+                    else:
+                        problems.append("ignored text after the state block's JSON")
+                        delta = _parse_delta(data, config, problems)
                 else:
                     delta = _parse_delta(data, config, problems)
     text = _EMPTY_FENCE.sub("", strip_control_blocks(reply)).strip()

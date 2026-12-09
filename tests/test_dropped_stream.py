@@ -38,7 +38,7 @@ class Response:
 
 
 def serve(monkeypatch, lines):
-    monkeypatch.setattr("motif_ai.core.llm.requests.post", lambda *a, **k: Response(lines))
+    monkeypatch.setattr("motif_ai.core.llm.requests.Session.post", lambda *a, **k: Response(lines))
 
 
 def build(memory=True, **agent):
@@ -145,7 +145,7 @@ def serve_whole(monkeypatch, content, reason):
         def json(self):
             return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
 
-    monkeypatch.setattr("motif_ai.core.llm.requests.post", lambda *a, **k: Whole())
+    monkeypatch.setattr("motif_ai.core.llm.requests.Session.post", lambda *a, **k: Whole())
 
 
 @pytest.mark.parametrize("call", CALLS)

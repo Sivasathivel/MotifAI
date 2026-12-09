@@ -49,7 +49,7 @@ def posted(monkeypatch):
         return Posted.responses.pop(0)
 
     Posted.calls, Posted.responses = [], []
-    monkeypatch.setattr(llm_module.requests, "post", fake_post)
+    monkeypatch.setattr(llm_module.requests.Session, "post", staticmethod(fake_post))
     return Posted
 
 

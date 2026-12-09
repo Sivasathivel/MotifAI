@@ -284,7 +284,7 @@ class TestAgentNodeClose:
 
 
 # ---------------------------------------------------------------------------
-# execute() (sync) backward compat — toolset must not affect sync path
+# execute() (sync): without a toolset it is a plain call; with one it runs the tools
 # ---------------------------------------------------------------------------
 
 class TestExecuteSyncBackwardCompat:

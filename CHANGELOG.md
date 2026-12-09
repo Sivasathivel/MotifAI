@@ -10,6 +10,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Agent memory and packaging
 
 #### Added
+- `MemoryConfig(retrieval_mode="lagged")`: the pre-retrieval search runs in a background thread and its result feeds the next call; default `"sync"` unchanged
+- One `requests.Session` per LLM: connections are reused (about 36 ms saved per call against the real API)
+- `pin_facts` helper (`motif_ai.core.facts`), used by the CUSMA example and benchmark
+- The state-block parser accepts a stray closing brace or other text after the JSON (seen with gpt-4o-mini)
+- `JsonFileHook` and `OTLPHook` preview switches for message and tool content
+- Compact state-block instruction is the default: about 40% fewer output tokens per call (104 to 63) and ~0.4 s faster on gpt-4.1-mini with unchanged recall. The model reports topic, a terse summary of new facts only, and variables; intent and beliefs are still parsed. Override with `StateProtocolConfig(instruction=...)`
 - Agent memory storage layer (`motif_ai.core.memory`): `StateNode` graph with an `intent` field, raw messages, append-only versions, background writes, replay and `current_state()`
 - Hybrid search: FTS5 (porter stemming) plus `sqlite-vec` over embedded messages, with `require_vectors` and a time limit on vector search
 - `Embedder` interface (`motif_ai.core.embedding`) and the default `bge-small-en-v1.5` embedder
@@ -47,6 +53,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Tool calling against OpenAI-compatible APIs: the model's tool request and each result's ID were not sent back, so the second call of a tool turn was rejected
 - `send()` and `stream()` run an agent's tools, as `send_async()` does (before, they offered none)
 - Tool connections work from any event loop (they run on one SDK thread), are closed at exit, and an MCP server that was restarted is reconnected; a connection lost while a tool with effects runs raises `ToolOutcomeUnknownError`
+- Observability: LLM requests and tool calls are linked to the agent call that made them (they carried empty trace and span IDs); `LLMRequestEnd` reports token counts, finish reason and, streamed, time to first token; streamed requests are reported too; `ToolCallStart` / `ToolCallEnd` events; `AgentCallEnd` and `AgentStateStored` carry the token totals (`LLM(stream_usage=...)`: token counts of a stream are asked for on api.openai.com by default). `OTLPHook` now puts all spans of a workflow in one trace (before, each call was a trace of its own: the workflow's trace ID was only an attribute), uses the call's span ID as the span ID (the `call_id` of the reply and of the stored messages), adds child spans for model requests (OpenTelemetry GenAI attributes) and tool calls, exports over HTTP (`protocol="http"`) or to any span exporter (`exporter=`), has `flush()` / `shutdown()`, and no longer sets the global tracer provider. A stream the caller abandons now ends its span
+- `Workflow.memory_health()`: what memory shortened, ignored or could not keep (pinned values cut to fit, ledger statements cut or dropped, replies whose state block was unusable and why, pinned values over the budget, embedding queue). A pinned value over 1500 characters was cut without a word; the limit is now `MemoryConfig(pinned_value_chars=1500)` and a warning names the value
+- A fact deep inside a long statement was lost: search found the statement, but only its first 160 characters were quoted. The quote is now the stretch holding the most words of the question (`MemoryConfig(excerpt_chars=160)`). Measured: a fact in the middle or at the end of a 9,000 and a 104,000 character input is found when the question shares words with it, with the prompt about 4,000 characters and `send()` in milliseconds
 - A failed MCP tool call reaches the model and the record as `Tool error: ...`
 - Tool and agent names are offered with only letters, digits, `_` and `-` (at most 64); names that become equal raise `ValueError`
 

@@ -187,6 +187,7 @@ def main():
     print(f"model: {args.model}")
     compliance(make_llm)
     recall(make_llm, MemoryConfig(**_BENCH), "memory on (default settings)")
+    recall(make_llm, MemoryConfig(retrieval_mode="lagged", **_BENCH), "memory on, lagged search")
     recall(make_llm, None, "memory off (full history)")
 
 

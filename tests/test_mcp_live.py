@@ -236,7 +236,7 @@ def test_the_tool_request_and_its_id_are_sent_back_to_the_model(server, monkeypa
                                      "finish_reason": "tool_calls" if first else "stop"}]}
         return Reply()
 
-    monkeypatch.setattr("motif_ai.core.llm.requests.post", post)
+    monkeypatch.setattr("motif_ai.core.llm.requests.Session.post", staticmethod(post))
     wf = Workflow("mcp-live", memory=None)
     AgentNode(wf, "B", role="r", llm=LLM(model="m", endpoint="http://x"), toolset=[server.stdio])
     assert wf.send("B", "go").content == "done"
@@ -244,3 +244,28 @@ def test_the_tool_request_and_its_id_are_sent_back_to_the_model(server, monkeypa
     assert request["tool_calls"] == [{"id": "c1", "type": "function", "function": {
         "name": "Trade_Analyst", "arguments": '{"message": "steel"}'}}]
     assert result == {"role": "tool", "content": "analysed steel", "tool_call_id": "c1"}
+
+
+def test_a_connection_cancelled_while_opening_leaves_no_server_behind(tmp_path):
+    from motif_ai.core.tool_clients import create_tool_client
+    slow = tmp_path / "slow.py"
+    slow.write_text(f"import os, time\nopen({str(tmp_path / 'slow.pid')!r}, 'w').write(str(os.getpid()))\n"
+                    "time.sleep(60)\n")
+    entry = {"name": "slow", "type": "mcp", "subtype": "stdio", "url": f"{sys.executable} {slow}"}
+    agent = AgentNode(None, "B", role="r", llm=Caller(), toolset=[entry])
+
+    async def run():
+        try:
+            await asyncio.wait_for(agent._ensure_connected_on_loop(entry), 1.5)
+        except asyncio.TimeoutError:
+            pass
+    asyncio.run(run())
+    pid = int((tmp_path / "slow.pid").read_text())
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    os.kill(pid, 9)
+    pytest.fail("the server process was left running")

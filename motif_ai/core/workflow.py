@@ -37,6 +37,7 @@ first argument registers automatically.  The workflow exposes:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import queue
@@ -74,6 +75,8 @@ from motif_ai.core.exceptions import (
     WorkflowError,
 )
 from motif_ai.core.observability import (
+    bind_call,
+    call_context,
     ObservabilityHook,
     AgentCallStart,
     AgentCallEnd,
@@ -145,6 +148,22 @@ class AgentState:
 # Workflow
 # ---------------------------------------------------------------------------
 
+def _unanswer(state: "AgentState", user_input: str) -> None:
+    """A call without memory failed: take its question out of the history, so that the next
+    call does not see two questions in a row."""
+    last = state.history[-1] if state.history else None
+    if last is not None and last.role == "user" and last.content == user_input:
+        state.history.pop()
+
+
+def _usage(call) -> Dict[str, int]:
+    """What the model requests and tool calls of ``call`` have used so far."""
+    if call is None:
+        return {}
+    return {"prompt_tokens": call.prompt_tokens, "completion_tokens": call.completion_tokens,
+            "llm_calls": call.llm_calls, "tool_calls": call.tool_calls}
+
+
 def _whole_reply(error: IncompleteReplyError) -> Message:
     """A cut reply of an agent with memory: if the limit fell inside the state block, what the
     user sees is complete.  Otherwise raise, with the visible text only."""
@@ -170,6 +189,16 @@ async def _execute_async(agent: AgentNode, **kwargs: Any) -> Message:
         return await agent.execute_async(**kwargs)
     except IncompleteReplyError as exc:
         return _whole_reply(exc)
+
+
+def _run_in(context, iterator):
+    """Iterate ``iterator`` inside ``context``, without binding anything in the caller's own."""
+    while True:
+        try:
+            piece = context.run(next, iterator)
+        except StopIteration:
+            return
+        yield piece
 
 
 async def _off_loop(function, *args):
@@ -405,6 +434,19 @@ class Workflow:
                 f"Workflow '{self.name}' was created with memory=None; nothing to remember into.")
         return state.memory.remember(key, value, pin)
 
+    def memory_health(self, agent_name: Optional[str] = None) -> Dict[str, Any]:
+        """What the memory of an agent (or of every agent) shortened, ignored or could not keep:
+        pinned values cut to fit, user statements the ledger cut or dropped, replies whose state
+        block was unusable, and the embedding queue.  See ``AgentMemory.health``."""
+        names = [agent_name] if agent_name else list(self.agent_states)
+        report: Dict[str, Any] = {}
+        for name in names:
+            state = self._get_agent_state(name)
+            if state.memory is None:
+                raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
+            report[name] = state.memory.health()
+        return report[agent_name] if agent_name else report
+
     def memory_graph(self, agent_name: Optional[str] = None) -> WorkflowGraph:
         """The state graph an agent is in (``MemoryConfig.graph``).
 
@@ -506,6 +548,13 @@ class Workflow:
             ``StateNode``.  They are shown in their own section, always, and count against the
             memory budget.  Only within one workflow.
         """
+        # In a context of its own: what is bound for this call (see observability.bind_call)
+        # does not leak into the caller's.
+        return contextvars.copy_context().run(
+            self._send, agent_name, user_input, _parent_span_id, refs)
+
+    def _send(self, agent_name: str, user_input: str, _parent_span_id: str,
+              refs: Optional[Sequence[Any]]) -> Message:
         state = self._get_agent_state(agent_name)
         refs = self._expand_refs(refs) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
@@ -516,6 +565,7 @@ class Workflow:
             if stored is not None:
                 return Message(role="assistant", content=stored)
         span_id = new_span_id()
+        call = bind_call(self._observability, self.trace_id, span_id)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -542,7 +592,8 @@ class Workflow:
         tool_journal = None
         try:
             if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
-                response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start)
+                response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start,
+                                             call)
                 early = True
             elif prepared is not None:
                 tool_journal = state.memory.tool_journal(prepared) if state.agent.toolset else None
@@ -556,6 +607,8 @@ class Workflow:
         except Exception as exc:
             if prepared is not None:
                 state.memory.fail_turn(prepared, exc)
+            else:
+                _unanswer(state, user_input)
             latency = time.time() - start
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
@@ -597,6 +650,7 @@ class Workflow:
                 latency_s=latency,
                 memory_bytes=memory_used,
                 response_preview=(response.content or "")[:200],
+                **_usage(call),
             ))
 
         return response
@@ -616,6 +670,12 @@ class Workflow:
         which resolves tool calls when the agent has a ``toolset`` configured.  ``refs`` as for
         :meth:`send`.
         """
+        # A task copies the context: what is bound for this call does not leak into the caller's.
+        return await asyncio.create_task(
+            self._send_async(agent_name, user_input, _parent_span_id, refs))
+
+    async def _send_async(self, agent_name: str, user_input: str, _parent_span_id: str,
+                          refs: Optional[Sequence[Any]]) -> Message:
         state = self._get_agent_state(agent_name)
         refs = (await asyncio.to_thread(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
@@ -624,6 +684,7 @@ class Workflow:
             if stored is not None:
                 return Message(role="assistant", content=stored)
         span_id = new_span_id()
+        call = bind_call(self._observability, self.trace_id, span_id)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -652,7 +713,7 @@ class Workflow:
         try:
             if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
                 response = await self._stream_turn_async(
-                    state, agent_name, prepared, span_id, _parent_span_id, start)
+                    state, agent_name, prepared, span_id, _parent_span_id, start, call)
                 early = True
             elif prepared is not None:
                 tool_journal = state.memory.tool_journal(prepared) if state.agent.toolset else None
@@ -666,6 +727,8 @@ class Workflow:
         except Exception as exc:
             if prepared is not None:
                 await _off_loop(state.memory.fail_turn, prepared, exc)
+            else:
+                _unanswer(state, user_input)
             latency = time.time() - start
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
@@ -705,6 +768,7 @@ class Workflow:
                 latency_s=latency,
                 memory_bytes=memory_used,
                 response_preview=(response.content or "")[:200],
+                **_usage(call),
             ))
 
         return response
@@ -720,7 +784,7 @@ class Workflow:
             detect_recall=detect_recall, on_text=on_text)
 
     def _hand_over(self, state, agent_name, prepared, visible_text, reader, span_id,
-                   parent_span_id, start) -> Message:
+                   parent_span_id, start, call=None) -> Message:
         """The visible reply is complete: store what is known, let the reader finish the
         state block in the background, and return the reply."""
         pending = state.memory.begin_early(prepared, visible_text, span_id)
@@ -732,14 +796,17 @@ class Workflow:
                     trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
                     workflow_name=self.name, agent_name=agent_name,
                     latency_s=time.time() - start, usable=pending.usable,
-                    recalled=bool(prepared.recalls)))
+                    recalled=bool(prepared.recalls),
+                    prompt_tokens=call.prompt_tokens if call else 0,
+                    completion_tokens=call.completion_tokens if call else 0))
 
         reader.when_finished(block_arrived)
         if not state.memory.config.early_return:
             pending.done.wait()
         return Message(role="assistant", content=visible_text.strip())
 
-    def _stream_turn(self, state, agent_name, prepared, span_id, parent_span_id, start) -> Message:
+    def _stream_turn(self, state, agent_name, prepared, span_id, parent_span_id, start,
+                     call=None) -> Message:
         """One turn, read as a stream: return when the state block starts."""
         reader = self._open_reader(state, prepared, state.memory.config.protocol.recall)
         visible = reader.visible.result()
@@ -748,10 +815,10 @@ class Workflow:
             reader = self._open_reader(state, prepared, False)
             visible = reader.visible.result()
         return self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
-                               parent_span_id, start)
+                               parent_span_id, start, call)
 
     async def _stream_turn_async(self, state, agent_name, prepared, span_id, parent_span_id,
-                                 start) -> Message:
+                                 start, call=None) -> Message:
         reader = self._open_reader(state, prepared, state.memory.config.protocol.recall)
         visible = await asyncio.wrap_future(reader.visible)
         if visible.recall_query is not None:
@@ -759,7 +826,7 @@ class Workflow:
             reader = self._open_reader(state, prepared, False)
             visible = await asyncio.wrap_future(reader.visible)
         return await _off_loop(self._hand_over, state, agent_name, prepared, visible.text, reader,
-                               span_id, parent_span_id, start)
+                               span_id, parent_span_id, start, call)
 
     def _recall_sync(self, state, prepared, response, transcript, tool_journal=None):
         """If a complete reply is a request for notes, look them up and ask once more."""
@@ -814,6 +881,7 @@ class Workflow:
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
+        context, call = call_context(self._observability, self.trace_id, span_id)
         done = object()
         reader = prepared = None
         try:
@@ -821,7 +889,7 @@ class Workflow:
                 state.history.append(Message(role="user", content=user_input))
                 parts: List[str] = []
                 try:
-                    for piece in state.agent.stream_execute(state.history.copy()):
+                    for piece in _run_in(context, state.agent.stream_execute(state.history.copy())):
                         parts.append(piece)
                         yield piece
                 except IncompleteReplyError as exc:
@@ -831,8 +899,9 @@ class Workflow:
             else:
                 prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
                 pieces: "queue.Queue[Any]" = queue.Queue()
-                reader = self._open_reader(
-                    state, prepared, state.memory.config.protocol.recall, on_text=pieces.put)
+                reader = context.run(
+                    self._open_reader, state, prepared, state.memory.config.protocol.recall,
+                    on_text=pieces.put)
                 reader.visible.add_done_callback(lambda _f: pieces.put(done))
                 while (piece := pieces.get()) is not done:
                     yield piece
@@ -840,24 +909,29 @@ class Workflow:
                 if visible.recall_query is not None:
                     prepared = state.memory.recall_turn(prepared, visible.recall_query)
                     pieces = queue.Queue()
-                    reader = self._open_reader(state, prepared, False, on_text=pieces.put)
+                    reader = context.run(
+                        self._open_reader, state, prepared, False, on_text=pieces.put)
                     reader.visible.add_done_callback(lambda _f: pieces.put(done))
                     while (piece := pieces.get()) is not done:
                         yield piece
                     visible = reader.visible.result()
                 response = self._hand_over(state, agent_name, prepared, visible.text, reader,
-                                           span_id, _parent_span_id, start)
+                                           span_id, _parent_span_id, start, call)
         except GeneratorExit:
             # The caller stopped reading.  The turn is still stored, once the reply is in.
+            if state.memory is None:
+                _unanswer(state, user_input)     # with no memory the reply is lost
             self._finish_in_background(state, agent_name, prepared, reader, span_id,
-                                       _parent_span_id, start)
+                                       _parent_span_id, start, call)
             raise
         except Exception as exc:
             if prepared is not None:
                 state.memory.fail_turn(prepared, exc)
+            else:
+                _unanswer(state, user_input)
             self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
             raise
-        return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
+        return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call)
 
     async def stream_async(
         self,
@@ -880,14 +954,15 @@ class Workflow:
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
+        context, call = call_context(self._observability, self.trace_id, span_id)
         loop = asyncio.get_running_loop()
         done = object()
         reader = prepared = None
 
         def open_reader(prepared, detect_recall):
             pieces: "asyncio.Queue[Any]" = asyncio.Queue()
-            reader = self._open_reader(
-                state, prepared, detect_recall,
+            reader = context.run(
+                self._open_reader, state, prepared, detect_recall,
                 on_text=lambda text: loop.call_soon_threadsafe(pieces.put_nowait, text))
             reader.visible.add_done_callback(
                 lambda _f: loop.call_soon_threadsafe(pieces.put_nowait, done))
@@ -900,7 +975,7 @@ class Workflow:
                 stream = state.agent.stream_execute(state.history.copy())
                 try:
                     while True:
-                        piece = await asyncio.to_thread(next, stream, done)
+                        piece = await asyncio.to_thread(context.run, next, stream, done)
                         if piece is done:
                             break
                         parts.append(piece)
@@ -925,22 +1000,29 @@ class Workflow:
                 finished, reader = reader, None     # stored below even if cancelled here
                 response = await _off_loop(
                     self._hand_over, state, agent_name, prepared, visible.text, finished,
-                    span_id, _parent_span_id, start)
+                    span_id, _parent_span_id, start, call)
         except (GeneratorExit, asyncio.CancelledError):
+            if state.memory is None:
+                _unanswer(state, user_input)
             self._finish_in_background(state, agent_name, prepared, reader, span_id,
-                                       _parent_span_id, start)
+                                       _parent_span_id, start, call)
             raise
         except Exception as exc:
             if prepared is not None:
                 await _off_loop(state.memory.fail_turn, prepared, exc)
+            else:
+                _unanswer(state, user_input)
             self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
             raise
-        self._end_stream(state, agent_name, response, span_id, _parent_span_id, start)
+        self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call)
 
     def _finish_in_background(self, state, agent_name, prepared, reader, span_id,
-                              parent_span_id, start) -> None:
-        """A stream was abandoned: store the turn anyway when its reply has been read."""
+                              parent_span_id, start, call=None) -> None:
+        """A stream was abandoned: store the turn anyway when its reply has been read, and end
+        its span."""
         if reader is None or prepared is None:
+            self._emit_error(agent_name, span_id, parent_span_id, start,
+                             RuntimeError("The caller stopped reading before the reply began"))
             return
 
         def store(visible_future) -> None:
@@ -948,9 +1030,11 @@ class Workflow:
                 visible = visible_future.result()
             except Exception as exc:
                 state.memory.fail_turn(prepared, exc)
+                self._emit_error(agent_name, span_id, parent_span_id, start, exc)
                 return  # the call itself failed: nothing to store
-            self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
-                            parent_span_id, start)
+            response = self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
+                                       parent_span_id, start, call)
+            self._emit_end(agent_name, span_id, parent_span_id, start, response, call)
 
         reader.visible.add_done_callback(store)
 
@@ -967,17 +1051,22 @@ class Workflow:
                 workflow_name=self.name, agent_name=agent_name, latency_s=time.time() - start,
                 error_type=type(exc).__name__, error_message=str(exc)))
 
-    def _end_stream(self, state, agent_name, response, span_id, parent_span_id, start) -> Message:
+    def _emit_end(self, agent_name, span_id, parent_span_id, start, response, call) -> None:
+        if self._observability:
+            _safe_emit(self._observability, AgentCallEnd(
+                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                workflow_name=self.name, agent_name=agent_name, latency_s=time.time() - start,
+                memory_bytes=0.0, response_preview=(response.content or "")[:200],
+                **_usage(call)))
+
+    def _end_stream(self, state, agent_name, response, span_id, parent_span_id, start,
+                    call=None) -> Message:
         latency = time.time() - start
         self._record(agent_name, state, response, latency, 0.0)
         if state.memory is not None:
             state.history[:] = state.memory.window()
         response.call_id = span_id
-        if self._observability:
-            _safe_emit(self._observability, AgentCallEnd(
-                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
-                workflow_name=self.name, agent_name=agent_name, latency_s=latency,
-                memory_bytes=0.0, response_preview=(response.content or "")[:200]))
+        self._emit_end(agent_name, span_id, parent_span_id, start, response, call)
         return response
 
     # ------------------------------------------------------------------

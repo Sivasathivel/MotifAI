@@ -25,13 +25,16 @@ import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass, field, replace
+import re
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
+    _STOPWORDS,
     DEFAULT_EMBEDDING_QUEUE_SIZE,
     DEFAULT_VECTOR_TIMEOUT,
     MemoryStore,
@@ -62,8 +65,8 @@ from motif_ai.core.state_protocol import (
 logger = logging.getLogger(__name__)
 
 _LINE_CHARS = 600      # one rendered node
-_EXCERPT_CHARS = 160   # what the user said, shown for a retrieved node
-_PINNED_CHARS = 1500   # pinned values are shown whole, up to this length
+_EXCERPT_COMMON = 100   # a word in the question that occurs more often in a statement is not used to place the quote
+_EXCERPT_TERMS = 30    # words of the question a quote is looked for by
 _RECENT_FOLDS = 16     # folded, unwritten nodes that retrieval treats as already in the notes
 
 
@@ -87,6 +90,13 @@ class MemoryConfig:
         Most recent user/assistant exchanges sent verbatim.
     pre_retrieval, retrieval_limit:
         Search older nodes for the user's input and add the relevant ones.
+    retrieval_mode:
+        ``"sync"`` (default): the search runs before the model is called, so the notes match
+        the current input; it adds about 100 ms to ``send()``.  ``"lagged"``: the search for
+        this input runs in a background thread while the model works, and its result goes into
+        the *next* call's notes.  ``send()`` is not slowed by it; a question about something
+        old is answered from the ledger, the pinned variables, or the recall failsafe, not from
+        a search of the same turn.
     min_similarity:
         Vector matches below this cosine similarity are not added.  The default, 0.40,
         favours recall over tokens: on the benchmark it found every relevant note, and
@@ -162,6 +172,7 @@ class MemoryConfig:
     graph: str = "workflow"
     raw_turns: int = 2
     pre_retrieval: bool = True
+    retrieval_mode: str = "sync"         # "sync": search before the call; "lagged": see below
     retrieval_limit: int = 3
     early_return: bool = True
     block_wait_timeout: float = 15.0
@@ -181,6 +192,8 @@ class MemoryConfig:
     search_scope: str = "agent"
     ledger_tokens: int = 6000
     ledger_statement_chars: int = 2000   # AgentNode(ledger_statement_chars=) overrides it
+    pinned_value_chars: int = 1500       # a pinned value is shown whole up to this length
+    excerpt_chars: int = 160             # what the user said, quoted for a retrieved node
 
     @property
     def resumes(self) -> bool:
@@ -195,6 +208,8 @@ class MemoryConfig:
             raise ValueError("embedding_retries must not be negative")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+        if self.retrieval_mode not in ("sync", "lagged"):
+            raise ValueError('retrieval_mode must be "sync" or "lagged"')
         if self.search_scope not in ("agent", "graph"):
             raise ValueError('search_scope must be "agent" or "graph"')
         if self.token_budget < 0 or self.raw_turns < 0:
@@ -209,6 +224,10 @@ class MemoryConfig:
             raise ValueError("ledger_tokens must not be negative")
         if self.ledger_statement_chars < 1:
             raise ValueError("ledger_statement_chars must be at least 1")
+        if self.pinned_value_chars < 1:
+            raise ValueError("pinned_value_chars must be at least 1")
+        if self.excerpt_chars < 1:
+            raise ValueError("excerpt_chars must be at least 1")
 
 
 DEFAULT_MEMORY = MemoryConfig()
@@ -220,9 +239,56 @@ def estimate_tokens(text: str) -> int:
     return (len(text) + 3) // 4
 
 
+def _as_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, default=str)
+
+
 def _show(value: Any, limit: int = 120) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = _as_text(value)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _excerpt(text: str, query: str, limit: int) -> str:
+    """At most ``limit`` characters of ``text``: the stretch holding the most of the words of
+    ``query``, so that a fact deep inside a long statement is quoted, not the start of it.  The
+    start when nothing matches."""
+    if len(text) <= limit:
+        return text
+    terms = list(dict.fromkeys(
+        w for w in re.findall(r"\w+", query.lower()) if len(w) > 1 and w not in _STOPWORDS))
+    low = text.lower()
+    # A word that occurs hundreds of times cannot say where the answer is: look for the rarer ones.
+    seen = {t: low.count(t) for t in terms}
+    rare = [t for t in terms if 0 < seen[t] <= _EXCERPT_COMMON]
+    terms = rare or sorted((t for t in terms if seen[t]), key=seen.get)[:3]
+    if not terms:
+        return _show(text, limit)
+    pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, terms[:_EXCERPT_TERMS])) + r")\b",
+                         re.IGNORECASE)
+    found = [(m.start(), m.group().lower()) for m in pattern.finditer(text)]
+    if not found:
+        return _show(text, limit)
+    # One pass: for a window starting a little before each match, how many different words of
+    # the question lie inside it.  Both ends of the window only move forward.
+    counts: Dict[str, int] = {}
+    low = high = 0
+    best_start, best_score = 0, 0
+    for position, _ in found:
+        start = max(0, position - limit // 4)
+        while high < len(found) and found[high][0] < start + limit:
+            word = found[high][1]
+            counts[word] = counts.get(word, 0) + 1
+            high += 1
+        while low < high and found[low][0] < start:
+            word = found[low][1]
+            counts[word] -= 1
+            if not counts[word]:
+                del counts[word]
+            low += 1
+        if len(counts) > best_score:
+            best_start, best_score = start, len(counts)
+    end = min(len(text), best_start + limit - (1 if best_start else 0) - 1)
+    return ("…" if best_start else "") + text[best_start:end] + ("…" if end < len(text) else "")
 
 
 def _is_value_note(node: StateNode) -> bool:
@@ -438,6 +504,12 @@ class AgentMemory:
         # decided once, between remember() and a state block that is being completed.
         self._state_write = threading.Lock()
         self._maintain_lock = threading.Lock()   # one maintenance pass at a time
+        # What was shortened or ignored: see health().
+        self._health: Dict[str, Any] = {
+            "turns": 0, "blocks_usable": 0, "blocks_unusable": 0, "pinned_values_cut": 0,
+            "ledger_statements_cut": 0, "ledger_statements_dropped": 0, "pinned_tokens": 0}
+        self._problems: Deque[str] = deque(maxlen=5)
+        self._warned_pinned_cut: Set[str] = set()
         self._busy = 0                           # sends in their time-critical parts
         self._passes = 0
         self._persisted: Dict[str, Tuple[float, Optional[int], int]] = {}
@@ -471,6 +543,8 @@ class AgentMemory:
         self.variables: Dict[str, Dict[str, Any]] = {}
         self.recent: Deque[Tuple[Message, Message]] = deque(maxlen=self.config.raw_turns)
         self._said: Dict[int, str] = {}          # turn -> what the user said (the ledger)
+        self._lagged: Optional[Future] = None    # background search of the last input
+        self._lagged_pool: Optional[ThreadPoolExecutor] = None
         self.ledger_complete = True              # False once the ledger had to drop statements
         self._warned_ledger = False
 
@@ -546,8 +620,12 @@ class AgentMemory:
             return ""
         lines: List[str] = []
         used = 0
+        with self._lock:
+            self._health["ledger_statements_cut"] = 0
         for t, text in reversed(said):
             if len(text) > limit:
+                with self._lock:
+                    self._health["ledger_statements_cut"] += 1
                 self._ledger_lapsed(
                     f"A statement of {len(text)} characters was cut to {limit} "
                     "(ledger_statement_chars) in the "
@@ -562,6 +640,8 @@ class AgentMemory:
                 break
             lines.append(line)
             used += cost
+        with self._lock:
+            self._health["ledger_statements_dropped"] = len(said) - len(lines)
         if not lines:
             return ""
         return ("Everything the user said earlier in this conversation, word for word, oldest "
@@ -771,7 +851,11 @@ class AgentMemory:
             # nodes folded into a hot node but not yet written (the newest few: bounded work)
             shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
         retrieved: List[str] = []
-        if self.config.pre_retrieval and search_worthwhile and not store.is_empty:
+        lagged = self.config.retrieval_mode == "lagged"
+        if lagged:
+            retrieved, found = self._take_lagged(shown, hot)
+            shown |= found
+        elif self.config.pre_retrieval and search_worthwhile and not store.is_empty:
             retrieved, found = self._retrieve(store, user_input, shown, turn)
             shown |= found
         # Stored after the search (so that embedding it does not compete with the search) and
@@ -789,6 +873,8 @@ class AgentMemory:
                 stored.append(MessageRecord(
                     self.workflow_id, self.agent_id, conversation_id, turn, "episode_tag", tag))
             self._commit([], stored)
+        if lagged and self.config.pre_retrieval and search_worthwhile and not store.is_empty:
+            self._start_lagged(store, user_input, set(shown), turn)
         memory_text = self._render(hot, variables, retrieved, head, turn, ref_nodes)
         if self.config.ledger_tokens:
             with self._lock:
@@ -813,6 +899,31 @@ class AgentMemory:
             tool_pool=resumed_open["pool"] if resumed_open else {},
             tool_unknown=resumed_open["unknown"] if resumed_open else {},
             refs=[{"agent_id": n.agent_id, "node_id": n.node_id} for n in ref_nodes])
+
+    def _start_lagged(self, store: MemoryStore, query: str, exclude: Set[str], turn: int) -> None:
+        """Search for ``query`` in the background; :meth:`_take_lagged` collects it next turn."""
+        def work() -> Tuple[List[str], Set[str]]:
+            return self._retrieve(store, query, exclude, turn)
+        with self._lock:
+            if self._lagged_pool is None:
+                self._lagged_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="motif-search")
+            self._lagged = self._lagged_pool.submit(work)
+
+    def _take_lagged(self, shown: Set[str], hot: Sequence[Any]) -> Tuple[List[str], Set[str]]:
+        """The finished search of the previous turn, if there is one; never waits."""
+        with self._lock:
+            future, self._lagged = self._lagged, None
+        if future is None or not future.done():
+            if future is not None:
+                with self._lock:
+                    if self._lagged is None:
+                        self._lagged = future   # not finished: offer it next turn
+            return [], set()
+        try:
+            lines, ids = future.result()
+        except Exception:  # _retrieve never raises; this is only a guard
+            return [], set()
+        return lines, ids
 
     def _retrieve(
         self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
@@ -861,7 +972,7 @@ class AgentMemory:
                             if m.role == "user" and m.content
                         ]
                 for words in said[:2]:
-                    line += f' | the user said: "{_show(words, _EXCERPT_CHARS)}"'
+                    line += f' | the user said: "{_excerpt(words, query, self.config.excerpt_chars)}"'
                 lines.append(line)
                 ids.add(node.node_id)
             self._note_access(ids, turn)
@@ -912,10 +1023,23 @@ class AgentMemory:
         used = 0
 
         if pinned:
+            limit = self.config.pinned_value_chars
+            cut = [k for k, v in pinned.items() if len(_as_text(v["value"])) > limit]
+            with self._lock:
+                self._health["pinned_values_cut"] = len(cut)
+            for key in cut:
+                if key not in self._warned_pinned_cut:
+                    self._warned_pinned_cut.add(key)
+                    logger.warning(
+                        "The pinned value %r of agent %r is longer than %d characters and is "
+                        "shown cut; raise MemoryConfig(pinned_value_chars=...) to show it whole.",
+                        key, self.agent_id, limit)
             text = "Pinned (true until changed): " + "; ".join(
-                f"{k} = {_show(v['value'], _PINNED_CHARS)}" for k, v in pinned.items())
+                f"{k} = {_show(v['value'], limit)}" for k, v in pinned.items())
             sections.append(text)
             used += estimate_tokens(text)
+            with self._lock:
+                self._health["pinned_tokens"] = used
             if used > budget and not self._warned_budget:
                 self._warned_budget = True
                 logger.warning(
@@ -991,6 +1115,7 @@ class AgentMemory:
         if parsed.problems:
             logger.debug("State block of agent %r, turn %d: %s",
                          self.agent_id, prepared.turn, "; ".join(parsed.problems))
+        self._count_block(parsed)
         with self._lock:
             current = prepared.conversation_id == self.conversation_id
             parent = self.head if current else None
@@ -1103,6 +1228,7 @@ class AgentMemory:
         if parsed.problems:
             logger.debug("State block of agent %r, turn %d: %s",
                          self.agent_id, prepared.turn, "; ".join(parsed.problems))
+        self._count_block(parsed)
         nodes: List[StateNode] = []
         if parsed.delta is not None:
             final = node_from_reply(
@@ -1508,6 +1634,32 @@ class AgentMemory:
             for m in records
             if m.role in ("user", "assistant") and m.turn in answered and m.turn not in failed
         ]
+
+    def _count_block(self, parsed: Any) -> None:
+        with self._lock:
+            self._health["turns"] += 1
+            self._health["blocks_usable" if parsed.delta is not None else "blocks_unusable"] += 1
+            self._problems.extend(parsed.problems)
+
+    def health(self) -> Dict[str, Any]:
+        """What this agent's memory shortened, ignored or could not keep, since it was created.
+
+        ``pinned_values_cut``, ``ledger_statements_cut`` and ``ledger_statements_dropped`` describe
+        the latest prompt; ``blocks_unusable`` counts replies whose state block was missing or
+        was ignored (``last_problems`` says why); ``embedding`` is the state of background
+        embedding.  Nothing in it is a failure of a call: each is a limit reached.
+        """
+        with self._lock:
+            report = dict(self._health)
+            report["last_problems"] = list(self._problems)
+        report["token_budget"] = self.config.token_budget
+        report["pinned_over_budget"] = report["pinned_tokens"] > self.config.token_budget
+        report["ledger_complete"] = self.ledger_complete
+        try:
+            report["embedding"] = self._get_store().embedding_status()
+        except Exception:
+            report["embedding"] = None
+        return report
 
     def summary(self) -> Dict[str, Any]:
         with self._lock:

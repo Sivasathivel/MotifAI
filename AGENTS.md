@@ -32,6 +32,6 @@ python3 -m twine upload dist/*           # publish to PyPI
 - `dev` — active development; PR into main when ready to release
 
 ## PyPI / release
-- Package: `motif-ai` version `0.3.0`
+- Package: `motif-ai` version `0.3.1`
 - Rebuild dist after any rename: `rm dist/* && python3 -m build`
 - GitHub release tag: `v0.3.0 — "No Nash Required"`

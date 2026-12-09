@@ -55,17 +55,6 @@ def demo_responses():
     raise SystemExit("examples/cusma_negotiation.py has no _DEMO_RESPONSES")
 
 
-def example_pin_facts():
-    """The demo's ``pin_facts``, read the same way."""
-    tree = ast.parse((ROOT / "examples" / "cusma_negotiation.py").read_text(encoding="utf-8"))
-    wanted = [n for n in tree.body
-              if (isinstance(n, ast.FunctionDef) and n.name == "pin_facts")
-              or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_FACT")]
-    names = {"re": re}
-    exec(compile(ast.Module(body=wanted, type_ignores=[]), "pin_facts", "exec"), names)
-    return names["pin_facts"]
-
-
 def round_input(country, n, rounds, offers):
     text = f"=== CUSMA Negotiation — Round {n} of {rounds} ===\n"
     if n == 1:
@@ -169,12 +158,11 @@ def child(args):
             del history[:-2]
         return wf.send(country, text).content
 
-    pin_facts = example_pin_facts()
-
     def pin(country, told, said, n):
         if args.variant == "pins":
-            pin_facts(workflows[country], country, "told", told, n)
-            pin_facts(workflows[country], country, "said", said, n)
+            from motif_ai.core.facts import pin_facts
+            pin_facts(workflows[country], country, "told", told, f"round {n}")
+            pin_facts(workflows[country], country, "said", said, f"round {n}")
 
     def settle():
         for wf in workflows.values():                    # a real model call gives this time

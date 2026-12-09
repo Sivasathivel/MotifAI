@@ -20,6 +20,7 @@ See ``docs/design/agent-memory.md``.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 import threading
@@ -228,7 +229,10 @@ class StreamedReply:
         self.finished_at: Optional[float] = None
         # Not a daemon thread: at exit Python waits for it, so a state block that is still
         # arriving is stored before the memory store is closed.
-        self._thread = threading.Thread(target=self._run, name="motif-stream-reader", daemon=False)
+        # Runs in a copy of the caller's context, so the events of its model request belong to the call.
+        self._thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(self._run,),
+            name="motif-stream-reader", daemon=False)
         self._thread.start()
 
     def _run(self) -> None:

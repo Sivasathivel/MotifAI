@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Generator, List, Optional, Union
@@ -25,12 +26,18 @@ from motif_ai.core.exceptions import IncompleteReplyError
 # Observability is imported lazily-ish to avoid a circular import:
 # observability.py does not import llm.py, so this is safe.
 from motif_ai.core.observability import (
+    current_call,
     ObservabilityHook,
     LLMRequestStart,
     LLMRequestEnd,
     LLMRetry,
     _safe_emit,
 )
+
+
+def _emit_all(hooks: List[Any], event: Any) -> None:
+    for hook in hooks:
+        _safe_emit(hook, event)
 
 
 @dataclass
@@ -120,6 +127,7 @@ class LLM:
         max_retries: int = 2,
         retry_base_delay: float = 1.0,
         observability: Optional[ObservabilityHook] = None,
+        stream_usage: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
         self.api_key = api_key
@@ -138,6 +146,40 @@ class LLM:
         self.max_retries = max(0, max_retries)
         self.retry_base_delay = max(0.0, retry_base_delay)
         self._observability: Optional[ObservabilityHook] = observability
+        #: Ask a streaming server to report token counts (``stream_options``).  ``None``: only for
+        #: api.openai.com, which supports it; other servers may reject the option.
+        self.stream_usage: Optional[bool] = stream_usage
+        self._http: Optional[requests.Session] = None
+        self._http_lock = threading.Lock()
+
+    def _hooks(self, trace_id: str, span_id: str):
+        """Where to send events, and for which trace and span: the hook of this LLM and that of
+        the workflow call it runs for, which also holds the tally of tokens."""
+        call = current_call()
+        hooks = [h for h in (self._observability, call.hook if call else None) if h is not None]
+        if len(hooks) == 2 and hooks[0] is hooks[1]:
+            hooks.pop()
+        return (hooks, trace_id or (call.trace_id if call else ""),
+                span_id or (call.span_id if call else ""), call)
+
+    def _session(self) -> requests.Session:
+        """One session for all requests of this LLM, so that a connection (and its TLS
+        handshake) is reused instead of opened for every call."""
+        session = self._http
+        if session is None:
+            with self._http_lock:
+                if self._http is None:
+                    adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=32)
+                    self._http = requests.Session()
+                    self._http.mount("https://", adapter)
+                    self._http.mount("http://", adapter)
+                session = self._http
+        return session
+
+    def _wants_stream_usage(self) -> bool:
+        if self.stream_usage is not None:
+            return self.stream_usage
+        return (self.endpoint or "").startswith("https://api.openai.com")
 
     def _serialize_tools(self, tools: List[ToolSchema]) -> List[Dict[str, Any]]:
         return [
@@ -214,6 +256,7 @@ class LLM:
         Returns a plain string for normal replies, or a :class:`ToolCallMessage`
         when the model's ``finish_reason`` is ``"tool_calls"``.
         """
+        hooks, _trace_id, _span_id, call = self._hooks(_trace_id, _span_id)
         payload: Dict[str, Any] = {"model": self.model, "messages": messages}
         # strip internal kwargs before forwarding to API
         payload.update({k: v for k, v in kwargs.items()
@@ -230,14 +273,15 @@ class LLM:
         last_exc: Exception = RuntimeError("No attempts made.")
 
         for attempt in range(self.max_retries + 1):
-            if self._observability:
-                _safe_emit(self._observability, LLMRequestStart(
+            if hooks:
+                _emit_all(hooks, LLMRequestStart(
                     trace_id=_trace_id, span_id=_span_id,
                     endpoint=url, model=model_name, attempt=attempt,
                 ))
             req_start = time.time()
             try:
-                resp = requests.post(url, json=payload, headers=hdrs, timeout=self.timeout)
+                resp = self._session().post(
+                    url, json=payload, headers=hdrs, timeout=self.timeout)
             except requests.ConnectionError as exc:
                 delay = self._retry_delay(attempt, None)
                 last_exc = RuntimeError(
@@ -245,8 +289,8 @@ class LLM:
                     "Check hostname, network, VPN, or firewall settings."
                 )
                 if attempt < self.max_retries:
-                    if self._observability:
-                        _safe_emit(self._observability, LLMRetry(
+                    if hooks:
+                        _emit_all(hooks, LLMRetry(
                             trace_id=_trace_id, span_id=_span_id,
                             endpoint=url, model=model_name, attempt=attempt,
                             delay_s=delay, reason="ConnectionError",
@@ -261,8 +305,8 @@ class LLM:
                     f"(attempt {attempt + 1}/{self.max_retries + 1})."
                 )
                 if attempt < self.max_retries:
-                    if self._observability:
-                        _safe_emit(self._observability, LLMRetry(
+                    if hooks:
+                        _emit_all(hooks, LLMRetry(
                             trace_id=_trace_id, span_id=_span_id,
                             endpoint=url, model=model_name, attempt=attempt,
                             delay_s=delay, reason="Timeout",
@@ -274,12 +318,6 @@ class LLM:
             req_latency = time.time() - req_start
 
             if resp.ok:
-                if self._observability:
-                    _safe_emit(self._observability, LLMRequestEnd(
-                        trace_id=_trace_id, span_id=_span_id,
-                        endpoint=url, model=model_name, attempt=attempt,
-                        status_code=resp.status_code, latency_s=req_latency,
-                    ))
                 break
 
             detail = self._extract_error_detail(resp)
@@ -288,8 +326,8 @@ class LLM:
                     f"API error {resp.status_code}: {detail}", response=resp
                 )
                 delay = self._retry_delay(attempt, resp)
-                if self._observability:
-                    _safe_emit(self._observability, LLMRetry(
+                if hooks:
+                    _emit_all(hooks, LLMRetry(
                         trace_id=_trace_id, span_id=_span_id,
                         endpoint=url, model=model_name, attempt=attempt,
                         status_code=resp.status_code, delay_s=delay,
@@ -306,9 +344,21 @@ class LLM:
             # Exhausted all retries on a retryable error.
             raise last_exc
 
-        choice = resp.json()["choices"][0]
+        body = resp.json()
+        choice = body["choices"][0]
         msg = choice["message"]
         reason = choice.get("finish_reason")
+        usage = body.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        if call is not None:
+            call.add_usage(prompt_tokens, completion_tokens)
+        if hooks:
+            _emit_all(hooks, LLMRequestEnd(
+                trace_id=_trace_id, span_id=_span_id, endpoint=url, model=model_name,
+                attempt=attempt, status_code=resp.status_code, latency_s=req_latency,
+                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                finish_reason=reason or ""))
         if reason in ("length", "content_filter"):
             raise IncompleteReplyError(
                 f"The server cut the reply short ({reason})", partial=msg.get("content") or "",
@@ -393,29 +443,44 @@ class LLM:
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
     ) -> Generator[str, None, None]:
+        hooks, trace_id, span_id, call = self._hooks("", "")
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             **kwargs,
         }
+        if self._wants_stream_usage():
+            payload.setdefault("stream_options", {"include_usage": True})
         hdrs: Dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
             hdrs["Authorization"] = f"Bearer {self.api_key}"
         hdrs.update(self._extra_headers)
 
         url = f"{self.endpoint}/v1/chat/completions"
+        model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
         resp = None
+        started = time.time()
         for attempt in range(self.max_retries + 1):
+            if hooks:
+                _emit_all(hooks, LLMRequestStart(
+                    trace_id=trace_id, span_id=span_id,
+                    endpoint=url, model=model_name, attempt=attempt))
+            started = time.time()
             try:
-                resp = requests.post(
+                resp = self._session().post(
                     url, json=payload, headers=hdrs, timeout=self.timeout, stream=True
                 )
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
-                    time.sleep(self._retry_delay(attempt, None))
+                    delay = self._retry_delay(attempt, None)
+                    if hooks:
+                        _emit_all(hooks, LLMRetry(
+                            trace_id=trace_id, span_id=span_id, endpoint=url, model=model_name,
+                            attempt=attempt, delay_s=delay, reason=type(exc).__name__))
+                    time.sleep(delay)
                     continue
                 raise
             if resp.ok:
@@ -425,7 +490,13 @@ class LLM:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
                 )
-                time.sleep(self._retry_delay(attempt, resp))
+                delay = self._retry_delay(attempt, resp)
+                if hooks:
+                    _emit_all(hooks, LLMRetry(
+                        trace_id=trace_id, span_id=span_id, endpoint=url, model=model_name,
+                        attempt=attempt, status_code=resp.status_code, delay_s=delay,
+                        reason=detail[:120]))
+                time.sleep(delay)
                 continue
             raise requests.HTTPError(
                 f"API error {resp.status_code}: {detail}", response=resp
@@ -434,6 +505,21 @@ class LLM:
             raise last_exc
 
         complete = False
+        first_text: Optional[float] = None
+        reason = ""
+        prompt_tokens = completion_tokens = 0
+
+        def finished(status: int = 200) -> None:
+            if call is not None:
+                call.add_usage(prompt_tokens, completion_tokens)
+            if hooks:
+                _emit_all(hooks, LLMRequestEnd(
+                    trace_id=trace_id, span_id=span_id, endpoint=url, model=model_name,
+                    attempt=attempt, status_code=status, latency_s=time.time() - started,
+                    prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                    finish_reason=reason, stream=True,
+                    ttft_s=(first_text - started) if first_text else 0.0))
+
         with resp:
             for raw_line in resp.iter_lines():
                 if not raw_line:
@@ -450,12 +536,19 @@ class LLM:
                             raise IncompleteReplyError(
                                 f"The server reported an error mid-stream: {chunk['error']}",
                                 endpoint=url, model=self.model)
+                        usage = chunk.get("usage") if isinstance(chunk, dict) else None
+                        if usage:
+                            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                            completion_tokens = int(usage.get("completion_tokens") or 0)
                         choice = chunk["choices"][0]
                         text = choice.get("delta", {}).get("content")
                         if text:
+                            if first_text is None:
+                                first_text = time.time()
                             yield text
-                        reason = choice.get("finish_reason")
+                        reason = choice.get("finish_reason") or reason
                         if reason in ("length", "content_filter"):
+                            finished()
                             raise IncompleteReplyError(
                                 f"The server cut the reply short ({reason})", reason=reason,
                                 endpoint=url, model=self.model)
@@ -466,6 +559,7 @@ class LLM:
         if not complete:
             raise IncompleteReplyError(
                 "The stream closed before the reply was finished", endpoint=url, model=self.model)
+        finished()
 
     def chat(
         self,

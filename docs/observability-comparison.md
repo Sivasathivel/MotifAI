@@ -32,40 +32,34 @@ exported to it, and today most are not exported by `OTLPHook`:
 * `LLMPoolRoute` / `LLMPoolFallback` - which backend was chosen, and why it changed
 * `AgentStateStored` - whether the memory state block was usable, and whether a recall happened
 
-## Gaps found in `OTLPHook` and the event model
+## Gaps found in `OTLPHook` and the event model, and their status
 
-Observed by exporting one episode of two agents to an in-memory exporter, and by reading the code:
+Observed by exporting one episode of two agents to an in-memory exporter, and by reading the code.
+Fixed means checked with tests against an in-memory span exporter; **not yet checked against
+Langfuse or LangSmith themselves**.
 
-1. **Spans are not linked.** Each agent call and each episode step became a separate
-   OpenTelemetry trace with no parent. motif-ai's `trace_id` is only a span attribute, so a
-   backend does not group the calls of a workflow, although the `OTLPHook` docstring says it does.
-2. **No LLM spans, model names or token counts.** Only retries are exported from the LLM layer.
-3. **Streaming calls emit no LLM events.** With memory on (the default), an `LLM` with an
-   endpoint is streamed, and `LLMRequestStart` / `LLMRequestEnd` / `LLMRetry` are only emitted
-   on the non-streaming path.
-4. **The hook is not passed to models.** LLM events need `LLM(..., observability=hook)` as well
-   as the workflow's hook.
-5. **No `gen_ai.*` attributes**, the names both platforms map to model, prompt and usage fields.
-6. **gRPC only**, so sending to either platform needs an OpenTelemetry Collector in between.
-7. **Prompt and response previews** (first 200 characters) are exported with no switch to turn
-   them off.
+| # | Gap | Status |
+|---|-----|--------|
+| 1 | Spans were not linked: each agent call and episode step was a separate OpenTelemetry trace, `trace_id` was only an attribute | Fixed: all spans of a workflow share its trace ID, and the span ID of an agent call is the `call_id` of the reply and of the stored messages |
+| 2 | No LLM spans, model names or token counts | Fixed: a child span per model request, with model, token counts, finish reason, time to first token |
+| 3 | Streaming calls emitted no LLM events | Fixed |
+| 4 | The hook was not passed to models (`LLM(..., observability=hook)` was also needed) | Fixed: LLM requests and tool calls report to the hook of the workflow call they belong to |
+| 5 | No `gen_ai.*` attributes | Fixed for model, operation, token usage and finish reasons; prompt and completion content is not exported |
+| 6 | gRPC only | Fixed: `OTLPHook(protocol="http")`, or any span exporter |
+| 7 | Prompt and response previews (first 200 characters) are exported with no switch to turn them off | **Open** |
 
-## Using motif-ai with them today
+New in the same change: tool calls (`ToolCallStart` / `ToolCallEnd`, a child span each), and a
+stream the caller abandons now ends its span.
 
-Run an OpenTelemetry Collector that receives gRPC from `OTLPHook` and forwards with the
-`otlphttp` exporter to Langfuse (`/api/public/otel`) or LangSmith
-(`https://api.smith.langchain.com/otel`) with their authentication headers. Expect flat,
-separate agent spans without tokens or cost. This path has not been tested against either service.
+## Using motif-ai with them
 
-## Suggested order of work
+Point `OTLPHook(protocol="http", endpoint=...)` at the platform's OTLP/HTTP endpoint with its
+authentication headers, or run an OpenTelemetry Collector in between. Langfuse accepts OTLP/HTTP at
+`/api/public/otel` and LangSmith at `https://api.smith.langchain.com/otel`. This has not been tried
+against either service. Cost is not computed: the spans carry token counts and the model name.
 
-1. Parent agent spans under episode steps, and group a workflow's calls in one trace.
-2. Emit LLM events on the streaming path, and capture token usage.
-3. Export LLM spans with `gen_ai.*` attributes.
-4. Add an OTLP/HTTP option, and a switch for previews.
-
-After these, "bring your own backend" is a fair claim. Building a trace UI or evaluation product
-inside the SDK is not recommended: both platforms already do that well.
+Building a trace UI or evaluation product inside the SDK is not recommended: both platforms
+already do that well.
 
 ## Sources
 

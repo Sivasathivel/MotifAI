@@ -314,7 +314,7 @@ class TestLLMObservability:
         hook = CapturingHook()
         llm = LLM(api_key="k", endpoint="https://api.openai.com", model="m",
                   max_retries=0, observability=hook)
-        with patch("requests.post", return_value=_ok_resp()):
+        with patch("requests.Session.post", return_value=_ok_resp()):
             llm.chat([Message(role="user", content="hi")])
         assert hook.of_type(LLMRequestStart)
         assert hook.of_type(LLMRequestEnd)
@@ -323,7 +323,7 @@ class TestLLMObservability:
         hook = CapturingHook()
         llm = LLM(api_key="k", endpoint="https://api.openai.com", model="m",
                   max_retries=1, retry_base_delay=0.0, observability=hook)
-        with patch("requests.post", side_effect=[_err_resp(503), _ok_resp()]):
+        with patch("requests.Session.post", side_effect=[_err_resp(503), _ok_resp()]):
             with patch("time.sleep"):
                 llm.chat([Message(role="user", content="hi")])
         retries = hook.of_type(LLMRetry)
@@ -336,7 +336,7 @@ class TestLLMObservability:
                   max_retries=1, retry_base_delay=2.0, observability=hook)
         err = _err_resp(429)
         err.headers = {"retry-after": "7"}
-        with patch("requests.post", side_effect=[err, _ok_resp()]):
+        with patch("requests.Session.post", side_effect=[err, _ok_resp()]):
             with patch("time.sleep"):
                 llm.chat([Message(role="user", content="hi")])
         retry = hook.first(LLMRetry)
@@ -346,7 +346,7 @@ class TestLLMObservability:
         hook = CapturingHook()
         llm = LLM(api_key="k", endpoint="https://api.openai.com", model="m",
                   max_retries=0, observability=hook)
-        with patch("requests.post", return_value=_ok_resp()):
+        with patch("requests.Session.post", return_value=_ok_resp()):
             llm.chat([Message(role="user", content="hi")])
         end = hook.first(LLMRequestEnd)
         assert end.latency_s >= 0.0
@@ -354,7 +354,7 @@ class TestLLMObservability:
     def test_no_events_without_hook(self):
         llm = LLM(api_key="k", endpoint="https://api.openai.com", model="m",
                   max_retries=0)
-        with patch("requests.post", return_value=_ok_resp()):
+        with patch("requests.Session.post", return_value=_ok_resp()):
             result = llm.chat([Message(role="user", content="hi")])
         assert result.content == "ok"
 

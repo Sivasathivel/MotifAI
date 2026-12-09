@@ -14,13 +14,17 @@ Three concrete node types are provided:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
+from motif_ai.core.observability import (
+    ToolCallEnd, ToolCallStart, _safe_emit, current_call, new_span_id)
 from motif_ai.core.tool_clients import BaseToolClient, create_tool_client, is_connection_lost
 
 logger = logging.getLogger(__name__)
@@ -204,10 +208,13 @@ class AgentNode(BaseNode):
         async with self._connecting:             # two turns at once open one connection
             if client_name not in self._tool_clients:
                 client = create_tool_client(config)
+                tool_runtime.register(client)       # closed at exit even if the caller gives up
                 await client.connect()
-                tool_runtime.register(client)
                 self._tool_clients[client_name] = client
         return self._tool_clients[client_name]
+
+    async def _ensure_connected_on_loop(self, config: Dict[str, Any]) -> BaseToolClient:
+        return await tool_runtime.on_tool_loop(self._ensure_connected(config))
 
     async def _drop_client(self, client_name: str) -> None:
         client = self._tool_clients.pop(client_name, None)
@@ -282,6 +289,32 @@ class AgentNode(BaseNode):
                 ) from exc
             return await (await self._ensure_connected(config)).call_tool(original, arguments)
 
+    async def _observed_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+        """:meth:`invoke_tool`, reported to the hook of the agent call it belongs to."""
+        call = current_call()
+        if call is None:
+            return await self.invoke_tool(tool_name, arguments)
+        span_id = new_span_id()
+        original = self._tool_original.get(tool_name, tool_name)
+        call.tool_calls += 1
+        _safe_emit(call.hook, ToolCallStart(
+            trace_id=call.trace_id, span_id=span_id, parent_span_id=call.span_id,
+            tool_name=original, arguments_preview=json.dumps(arguments, default=str)[:200]))
+        started = time.time()
+        failed, shown = True, ""
+        try:
+            result = await self.invoke_tool(tool_name, arguments)
+            failed, shown = result.startswith("Tool error:"), result
+            return result
+        except Exception as exc:
+            shown = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            _safe_emit(call.hook, ToolCallEnd(
+                trace_id=call.trace_id, span_id=span_id, parent_span_id=call.span_id,
+                tool_name=original, latency_s=time.time() - started, is_error=failed,
+                result_preview=shown[:200]))
+
     def tool_has_effects(self, tool_name: str) -> bool:
         """Whether a tool is marked as having effects (a payment, an email, a write).
 
@@ -340,6 +373,10 @@ class AgentNode(BaseNode):
         **kwargs:
             Forwarded to the underlying LLM (e.g. ``temperature``, ``max_tokens``).
         """
+        if self.toolset:
+            # Tools are called on the SDK's tool loop, as in execute_async.
+            return tool_runtime.run_sync(self.execute_async(
+                context, system_prompt=system_prompt, **kwargs))
         if self.llm is None:
             raise ValueError(
                 f"Agent '{self.name}' has no LLM configured. "
@@ -456,7 +493,7 @@ class AgentNode(BaseNode):
                 if tool_journal is not None and self.tool_has_effects(req.tool_name):
                     result = tool_journal.lookup(req.tool_name, req.arguments)
                 if result is None:
-                    result = await self.invoke_tool(req.tool_name, req.arguments)
+                    result = await self._observed_tool_call(req.tool_name, req.arguments)
                 if tool_journal is not None:
                     await asyncio.shield(asyncio.to_thread(
                         tool_journal.result, req.tool_call_id, result))

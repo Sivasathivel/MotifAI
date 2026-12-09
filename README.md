@@ -278,7 +278,7 @@ for s in pool.stats:
 
 ## Observability and tracing
 
-The SDK emits typed events at workflow, episode, pool and LLM boundaries. Pass a hook to any workflow, episode, pool or `LLM` (streaming LLM calls do not emit request events yet). It is instrumentation, not a tracing platform: see [how it compares with Langfuse and LangSmith](docs/observability-comparison.md).
+The SDK emits typed events at workflow, episode, pool and LLM boundaries. Pass a hook to any workflow, episode, pool or `LLM` (model requests, streamed or not, and tool calls are reported with token counts). It is instrumentation, not a tracing platform: see [how it compares with Langfuse and LangSmith](docs/observability-comparison.md).
 
 ```python
 from motif_ai import StdoutHook, JsonFileHook, CompositeHook, OTLPHook
@@ -389,6 +389,16 @@ Memory tidies itself, like context compaction but in the background and without 
 **Memory survives crashes and restarts.** By default the SDK keeps a workflow's memory in a file of its own (one per workflow name, in a folder only you can use; the SDK chooses the place), and every turn is journaled before `send()` goes on. After a crash, a `kill` or a restart, each agent carries on its newest conversation on first use: same turn count, notes, variables and recent turns, with nothing you were told about lost. Nothing for you to call. If the process stopped in the middle of a model call, that turn is finished when you send the same input again (once, not twice); other input sets it aside; an input that keeps stopping the process is given up after `max_attempts` (2) and raises `PoisonTurnError` once, so a restart loop ends. `clear_history()` is not undone by a restart. A workflow name can be open in one place at a time (a second raises a clear error). `MemoryConfig(durable=False)` keeps memory in the process only; `MemoryConfig(fsync="commit")` also forces each turn to disk, which survives a loss of power on Linux and Windows (default: a crash of the process; on macOS the system call does not flush the drive's own cache, as with SQLite's default). This does not apply when AgentOS holds the state.
 
 **Recall does not depend on a search.** Besides its notes, every prompt carries a ledger: everything the user said in the conversation, word for word, oldest first (`MemoryConfig(ledger_tokens=6000)`, about 300 statements; it survives a restart). An agent therefore answers from what it was told whatever the wording of the question. With gpt-4.1-mini, 24 facts among 120 turns and notes holding no facts, search alone answered 20 of 24 and the ledger 24 of 24, for about 1,300 more prompt tokens. When a conversation outgrows the limit the newest statements are kept, `memory.ledger_complete` turns `False` and a warning is logged once; raise `ledger_tokens` for long conversations or set it to `0` to rely on search alone. A single statement is kept whole up to 2000 characters (`MemoryConfig(ledger_statement_chars=2000)`, or per agent with `AgentNode(ledger_statement_chars=...)`); the total still has to fit `ledger_tokens`. The ledger holds what this agent's user said, not what other agents know (refs and `search_scope="graph"` are searches).
+
+**Long statements.** The ledger keeps the first 2000 characters of a statement. The rest is found by search, which quotes the stretch of the statement that holds the words of the question (`excerpt_chars=160`). So a fact deep in a long input is found when the question shares words with it. A question that shares none ("remind me what I told you") sees only the first 2000 characters, unless the model asks for notes (the recall failsafe) or you raise `ledger_statement_chars`.
+
+**Latency: `retrieval_mode`.** By default the search for older notes runs before the model call (`"sync"`, about 100 ms per `send()`), so the notes match the current input. `MemoryConfig(retrieval_mode="lagged")` runs it in a background thread while the model works and uses the result in the next call: `send()` is not slowed by it, but a question about something old is answered from the ledger, pinned variables or the recall failsafe, not from a search of the same turn. Embedding of stored messages already runs in the background either way, so checkpoints can be searched by description.
+
+**Pinning facts.** `pin_facts(wf, agent, {...})` (see `examples/cusma_negotiation.py`) pins facts from an agent's own input so they survive any number of rounds; in the CUSMA benchmark it raised own-fact recall from 1/3 (8 rounds) and 0/3 (16 rounds) to 3/3.
+
+**State block size.** The instruction asks the model for the fewest tokens (topic, a terse line of new facts, variables), about 40% fewer output tokens than the earlier format on gpt-4.1-mini and about 75% fewer on gpt-4o-mini, with the same recall. Replace it with `StateProtocolConfig(instruction=...)`.
+
+**What the memory shortened or ignored.** `wf.memory_health()` (or `wf.memory_health("Agent")`) reports, per agent: pinned values cut to fit (`MemoryConfig(pinned_value_chars=1500)`), pinned values over `token_budget`, user statements the ledger cut or dropped, replies whose state block was missing or ignored (`last_problems` says why), and the embedding queue. Check it in tests and log it in production: each entry is a limit that was reached, not a failed call.
 
 **Agents can pass notes to each other.** `wf.send("B", "what did A find?", refs=["A"])` puts A's newest note in front of B in its own section (a node id works too; `wf.latest_node("A")` gives one). The agents of a workflow share one state graph by default, so refs work without any setup; they do not cross workflows (that needs AgentOS). `MemoryConfig(search_scope="graph")` also lets an agent's search find the notes of every agent sharing its graph, and `AgentNode(..., graph="agent")` gives one agent a graph of its own. In a local test with the facts spread over 3 agents, searching the whole graph found 92% of them in the top 3, against 25% from an agent's own notes; the model was shown about 500 tokens a turn where a full history reached 5,400 at 400 turns. Searching other agents' notes works with the local SQLite store only.
 
@@ -523,16 +533,6 @@ python examples/llm_pool_scheduling.py
 
 ## License
 
-This project is released under the [MotifAI Source License](LICENSE).
+motif-ai is released under the [Elastic License 2.0](LICENSE) with an Additional Use Grant: you may use it in production, including as part of a hosted or managed service, while your organisation's total annual gross revenue stays at or below USD 1,000,000; above that, a commercial licence is needed (contact details are in LICENSE). The grant never allows offering motif-ai itself as a competing hosted or managed multi-agent orchestration service, whatever the revenue. The Elastic License 2.0 also forbids offering the software to third parties as a managed service that exposes a substantial part of its functionality, removing or circumventing license-key functionality, and removing licensing notices. Read [LICENSE](LICENSE) for the exact terms; this paragraph is a summary, not the license.
 
-**Allowed:**
-- Use as a library or dependency in any project, including commercial applications
-- Modify and contribute back
-- Keep your larger application closed-source when it only depends on motif-ai
-
-**Not allowed:**
-- Building and selling a product or SaaS where motif-ai is the core value being offered
-- Distributing a modified derivative without releasing the derivative source under the same license
-- Selling paid access to motif-ai or a derivative API/service
-
-Citation is required in public materials. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution terms.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution terms.
