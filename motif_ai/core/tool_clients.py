@@ -38,15 +38,18 @@ toolset dict entry passed to AgentNode::
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import uuid
 from abc import ABC, abstractmethod
-from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import base64
 
 if TYPE_CHECKING:
     from motif_ai.core.llm import ToolSchema
+
+logger = logging.getLogger(__name__)
 
 
 class BaseToolClient(ABC):
@@ -102,50 +105,79 @@ class BaseToolClient(ABC):
 
 
 # ---------------------------------------------------------------------------
-# MCP SSE client
+# What the MCP transports share
 # ---------------------------------------------------------------------------
 
-class MCPSSEClient(BaseToolClient):
-    """Client for MCP servers that use the Server-Sent Events transport.
+def _result_text(result: Any) -> str:
+    text = "\n".join(
+        item.text if hasattr(item, "text") else str(item) for item in result.content)
+    # The server says the call failed: the model and the record must not take it for a result.
+    return f"Tool error: {text}" if getattr(result, "isError", False) is True else text
 
-    Used for type='mcp' with subtype='sse'. The url field should be the
-    full SSE endpoint URL, e.g. http://localhost:8000/sse.
-    Auth headers from config['credentials'] are forwarded with every request.
-    Requires the mcp package (pip install 'mcp>=1.0,<2').
+
+def is_connection_lost(exc: BaseException) -> bool:
+    """Whether a call failed because the connection to the MCP server is gone."""
+    import anyio
+    import httpx
+    from mcp.shared.exceptions import McpError
+
+    if isinstance(exc, McpError):
+        return exc.error.code == -32000            # CONNECTION_CLOSED
+    return isinstance(exc, (ConnectionError, httpx.NetworkError, httpx.RemoteProtocolError,
+                            anyio.ClosedResourceError, anyio.BrokenResourceError,
+                            anyio.EndOfStream))
+
+
+class _MCPClient(BaseToolClient):
+    """An MCP session held open by a task of its own.
+
+    The transports must be left by the task that entered them, so one task enters them, waits to
+    be told to stop, and leaves them.
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
-        self._exit_stack: AsyncExitStack = AsyncExitStack()
         self._session: Optional[Any] = None
+        self._owner: Optional["asyncio.Task[None]"] = None
+        self._stop: Optional[asyncio.Event] = None
+
+    def _transport(self) -> Any:
+        """The context manager that yields the read and write streams."""
+        raise NotImplementedError
 
     async def connect(self) -> None:
         if self._connected:
             return
         try:
-            from mcp.client.sse import sse_client
             from mcp import ClientSession
+            transport = self._transport()
         except ImportError as exc:
             raise ImportError(
-                "The 'mcp' package is required for MCP SSE tool support. "
+                "The 'mcp' package is required for MCP tool support. "
                 "Install it with: pip install 'mcp>=1.0,<2'"
             ) from exc
+        ready: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+        self._stop = stop = asyncio.Event()
 
-        auth_headers = self._auth_headers()
-        if auth_headers:
-            transport = await self._exit_stack.enter_async_context(
-                sse_client(self.url, headers=auth_headers)
-            )
-        else:
-            transport = await self._exit_stack.enter_async_context(
-                sse_client(self.url)
-            )
-        read, write = transport
-        self._session = await self._exit_stack.enter_async_context(
-            ClientSession(read, write)
-        )
-        await self._session.initialize()
-        self._connected = True
+        async def hold() -> None:
+            try:
+                async with transport as streams:
+                    async with ClientSession(*streams[:2]) as session:
+                        await session.initialize()
+                        self._session, self._connected = session, True
+                        ready.set_result(None)
+                        await stop.wait()
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                else:
+                    logger.debug("MCP connection %r ended", self.name, exc_info=True)
+            finally:
+                if self._stop is stop:             # not replaced by a newer connection
+                    self._session, self._connected = None, False
+
+        self._owner = asyncio.create_task(hold())
+        await ready
 
     async def list_tools(self) -> List["ToolSchema"]:
         from motif_ai.core.llm import ToolSchema
@@ -165,24 +197,44 @@ class MCPSSEClient(BaseToolClient):
     async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         if not self._connected:
             await self.connect()
-        result = await self._session.call_tool(tool_name, arguments)
-        parts = [
-            item.text if hasattr(item, "text") else str(item)
-            for item in result.content
-        ]
-        return "\n".join(parts)
+        return _result_text(await self._session.call_tool(tool_name, arguments))
 
     async def close(self) -> None:
-        await self._exit_stack.aclose()
+        owner, self._owner = self._owner, None
+        if owner is not None:
+            self._stop.set()
+            await asyncio.wait([owner], timeout=5)
+            if not owner.done():
+                owner.cancel()
         self._connected = False
         self._session = None
+
+
+# ---------------------------------------------------------------------------
+# MCP SSE client
+# ---------------------------------------------------------------------------
+
+class MCPSSEClient(_MCPClient):
+    """Client for MCP servers that use the Server-Sent Events transport.
+
+    Used for type='mcp' with subtype='sse'. The url field should be the
+    full SSE endpoint URL, e.g. http://localhost:8000/sse.
+    Auth headers from config['credentials'] are forwarded with every request.
+    Requires the mcp package (pip install 'mcp>=1.0,<2').
+    """
+
+    def _transport(self) -> Any:
+        from mcp.client.sse import sse_client
+
+        headers = self._auth_headers()
+        return sse_client(self.url, headers=headers) if headers else sse_client(self.url)
 
 
 # ---------------------------------------------------------------------------
 # MCP Stdio / FastMCP client
 # ---------------------------------------------------------------------------
 
-class MCPStdioClient(BaseToolClient):
+class MCPStdioClient(_MCPClient):
     """Client for MCP servers launched as local sub-processes (stdio transport).
 
     Used for ``subtype='stdio'`` and ``subtype='fastmcp'``.
@@ -191,11 +243,6 @@ class MCPStdioClient(BaseToolClient):
 
     Requires the ``mcp`` package (``pip install 'mcp>=1.0,<2'``).
     """
-
-    def __init__(self, config: Dict[str, Any]) -> None:
-        super().__init__(config)
-        self._exit_stack: AsyncExitStack = AsyncExitStack()
-        self._session: Optional[Any] = None
 
     def _credential_env(self) -> Dict[str, str]:
         """Build subprocess env vars from credentials."""
@@ -215,17 +262,8 @@ class MCPStdioClient(BaseToolClient):
             return {"MOTIF_API_KEY": creds.get("api_key", "")}
         return {}
 
-    async def connect(self) -> None:
-        if self._connected:
-            return
-        try:
-            from mcp.client.stdio import stdio_client, StdioServerParameters
-            from mcp import ClientSession
-        except ImportError as exc:
-            raise ImportError(
-                "The 'mcp' package is required for MCP stdio tool support. "
-                "Install it with: pip install 'mcp>=1.0,<2'"
-            ) from exc
+    def _transport(self) -> Any:
+        from mcp.client.stdio import stdio_client, StdioServerParameters
 
         parts = self.url.split()
         extra_env = self._credential_env()
@@ -239,45 +277,7 @@ class MCPStdioClient(BaseToolClient):
             args=parts[1:],
             env=subprocess_env,
         )
-        transport = await self._exit_stack.enter_async_context(
-            stdio_client(server_params)
-        )
-        read, write = transport
-        self._session = await self._exit_stack.enter_async_context(
-            ClientSession(read, write)
-        )
-        await self._session.initialize()
-        self._connected = True
-
-    async def list_tools(self) -> List["ToolSchema"]:
-        from motif_ai.core.llm import ToolSchema
-
-        if not self._connected:
-            await self.connect()
-        result = await self._session.list_tools()
-        return [
-            ToolSchema(
-                name=tool.name,
-                description=tool.description or "",
-                input_schema=getattr(tool, "inputSchema", {}),
-            )
-            for tool in result.tools
-        ]
-
-    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        if not self._connected:
-            await self.connect()
-        result = await self._session.call_tool(tool_name, arguments)
-        parts = [
-            item.text if hasattr(item, "text") else str(item)
-            for item in result.content
-        ]
-        return "\n".join(parts)
-
-    async def close(self) -> None:
-        await self._exit_stack.aclose()
-        self._connected = False
-        self._session = None
+        return stdio_client(server_params)
 
 
 # ---------------------------------------------------------------------------

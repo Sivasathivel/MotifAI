@@ -388,7 +388,7 @@ Memory tidies itself, like context compaction but in the background and without 
 
 **Memory survives crashes and restarts.** By default the SDK keeps a workflow's memory in a file of its own (one per workflow name, in a folder only you can use; the SDK chooses the place), and every turn is journaled before `send()` goes on. After a crash, a `kill` or a restart, each agent carries on its newest conversation on first use: same turn count, notes, variables and recent turns, with nothing you were told about lost. Nothing for you to call. If the process stopped in the middle of a model call, that turn is finished when you send the same input again (once, not twice); other input sets it aside; an input that keeps stopping the process is given up after `max_attempts` (2) and raises `PoisonTurnError` once, so a restart loop ends. `clear_history()` is not undone by a restart. A workflow name can be open in one place at a time (a second raises a clear error). `MemoryConfig(durable=False)` keeps memory in the process only; `MemoryConfig(fsync="commit")` also forces each turn to disk, which survives a loss of power on Linux and Windows (default: a crash of the process; on macOS the system call does not flush the drive's own cache, as with SQLite's default). This does not apply when AgentOS holds the state.
 
-**Recall does not depend on a search.** Besides its notes, every prompt carries a ledger: everything the user said in the conversation, word for word, oldest first (`MemoryConfig(ledger_tokens=6000)`, about 300 statements; it survives a restart). An agent therefore answers from what it was told whatever the wording of the question. With gpt-4.1-mini, 24 facts among 120 turns and notes holding no facts, search alone answered 20 of 24 and the ledger 24 of 24, for about 1,300 more prompt tokens. When a conversation outgrows the limit the newest statements are kept, `memory.ledger_complete` turns `False` and a warning is logged once; raise `ledger_tokens` for long conversations or set it to `0` to rely on search alone. The ledger holds what this agent's user said, not what other agents know (refs and `search_scope="graph"` are searches).
+**Recall does not depend on a search.** Besides its notes, every prompt carries a ledger: everything the user said in the conversation, word for word, oldest first (`MemoryConfig(ledger_tokens=6000)`, about 300 statements; it survives a restart). An agent therefore answers from what it was told whatever the wording of the question. With gpt-4.1-mini, 24 facts among 120 turns and notes holding no facts, search alone answered 20 of 24 and the ledger 24 of 24, for about 1,300 more prompt tokens. When a conversation outgrows the limit the newest statements are kept, `memory.ledger_complete` turns `False` and a warning is logged once; raise `ledger_tokens` for long conversations or set it to `0` to rely on search alone. A single statement is kept whole up to 2000 characters (`MemoryConfig(ledger_statement_chars=2000)`, or per agent with `AgentNode(ledger_statement_chars=...)`); the total still has to fit `ledger_tokens`. The ledger holds what this agent's user said, not what other agents know (refs and `search_scope="graph"` are searches).
 
 **Agents can pass notes to each other.** `wf.send("B", "what did A find?", refs=["A"])` puts A's newest note in front of B in its own section (a node id works too; `wf.latest_node("A")` gives one). The agents of a workflow share one state graph by default, so refs work without any setup; they do not cross workflows (that needs AgentOS). `MemoryConfig(search_scope="graph")` also lets an agent's search find the notes of every agent sharing its graph, and `AgentNode(..., graph="agent")` gives one agent a graph of its own. In a local test with the facts spread over 3 agents, searching the whole graph found 92% of them in the top 3, against 25% from an agent's own notes; the model was shown about 500 tokens a turn where a full history reached 5,400 at 400 turns. Searching other agents' notes works with the local SQLite store only.
 
@@ -413,6 +413,31 @@ An explicit `backend=` or `embedder=` always wins. A variable that is set but un
 
 ---
 
+## Detecting cut-off replies: the `CustomLLM` limit
+
+A reply that is cut off (broken stream, token limit, content filter) raises
+`IncompleteReplyError`. This relies on the server saying how the reply ended. A `CustomLLM`, or
+a server that sends no `finish_reason` on a non-streaming call, gives nothing to check: **its
+replies are taken as complete**. A callable wrapped in `CustomLLM` should raise
+`IncompleteReplyError` itself when its backend reports a cut reply.
+
+---
+
+## System prompts and replay: best practice
+
+motif-ai stores the conversation (inputs, replies, tool calls and results), **not the system
+prompt**. A prompt written in code, or built by `AgentNode` from `role`, `backstory`, `tasks` and
+`goals`, is already versioned by git. To debug or replay a conversation later:
+
+- Keep prompt text and templates in the repository, and note the commit of each deployment.
+- If prompts come from a database or a prompt service (or are changed with `set_system_prompt()`),
+  version them there, never edit a version in place, and log the version in use.
+- Put changing values (dates, user data) in the input rather than the system prompt. Inputs are
+  stored; substituted prompts are not.
+- Model and model settings are chosen in your code; record them with the deployment too.
+
+---
+
 ## MCP server — expose your workflow to any MCP client
 
 ```python
@@ -430,6 +455,12 @@ What gets registered automatically:
 | **Tool** per `AgentNode` | Send a message to that agent and get its reply |
 | **Resource** `workflow://{name}/beliefs` | Live belief-state snapshot |
 | **Resource** `workflow://{name}/agents/{agent}/history` | Full conversation history |
+
+An agent is served under its name with anything but letters, digits, `_` and `-` replaced by `_`
+("Trade Analyst" becomes `Trade_Analyst`).
+
+**Limits:** the server has no authentication and keeps one conversation per agent, which all
+clients share and can read. Keep it on `127.0.0.1`, or put it behind your own access control.
 
 ---
 

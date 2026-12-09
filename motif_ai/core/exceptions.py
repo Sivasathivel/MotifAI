@@ -21,6 +21,7 @@ MotifError
 │   └── AgentRegistrationError
 ├── EpisodeError
 ├── LLMError
+│   └── IncompleteReplyError
 └── MemoryStoreError
 """
 
@@ -148,6 +149,25 @@ class LLMError(MotifError):
         self.status_code = status_code
         self.attempts = attempts
         super().__init__(message)
+
+
+class IncompleteReplyError(LLMError):
+    """A reply ended before the model finished it.
+
+    Attributes
+    ----------
+    partial:
+        The visible text received before the reply was cut.  It is not an answer.
+    reason:
+        ``"dropped"`` (the stream broke), ``"length"`` (the token limit was reached) or
+        ``"content_filter"``.
+    """
+
+    def __init__(self, message: str, partial: str = "", reason: str = "dropped",
+                 **details: Any) -> None:
+        self.partial = partial
+        self.reason = reason
+        super().__init__(message, **details)
 
 
 # ---------------------------------------------------------------------------

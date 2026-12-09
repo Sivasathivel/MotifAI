@@ -44,9 +44,12 @@ import threading
 import time
 import tracemalloc
 import weakref
+from dataclasses import replace
 from typing import Any, AsyncIterator, Dict, Generator, List, Optional, Sequence
 
 from motif_ai.core import memory as memory_module
+from motif_ai.core import tool_runtime
+from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.agent_memory import (
     DEFAULT_MEMORY,
     AgentMemory,
@@ -58,8 +61,8 @@ from motif_ai.core.context import next_episode_tag
 from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
-from motif_ai.core.state_protocol import parse_recall_request
-from motif_ai.core.streaming import StreamedReply
+from motif_ai.core.state_protocol import parse_recall_request, strip_control_blocks
+from motif_ai.core.streaming import STATE_OPEN, StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import Belief, BeliefState
 from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
@@ -141,6 +144,33 @@ class AgentState:
 # ---------------------------------------------------------------------------
 # Workflow
 # ---------------------------------------------------------------------------
+
+def _whole_reply(error: IncompleteReplyError) -> Message:
+    """A cut reply of an agent with memory: if the limit fell inside the state block, what the
+    user sees is complete.  Otherwise raise, with the visible text only."""
+    if STATE_OPEN in error.partial:
+        return Message(role="assistant", content=error.partial)
+    error.partial = strip_control_blocks(error.partial)
+    raise error
+
+
+def _execute(agent: AgentNode, **kwargs: Any) -> Message:
+    try:
+        if getattr(agent, "toolset", None):     # the same tool loop as send_async
+            return tool_runtime.run_sync(agent.execute_async(**kwargs))
+        for unused in ("transcript", "tool_journal"):
+            kwargs.pop(unused, None)
+        return agent.execute(**kwargs)
+    except IncompleteReplyError as exc:
+        return _whole_reply(exc)
+
+
+async def _execute_async(agent: AgentNode, **kwargs: Any) -> Message:
+    try:
+        return await agent.execute_async(**kwargs)
+    except IncompleteReplyError as exc:
+        return _whole_reply(exc)
+
 
 async def _off_loop(function, *args):
     """Run memory work (storage writes, a search) in a thread, so that a slow disk does not
@@ -305,8 +335,11 @@ class Workflow:
                 graph = self._shared_graph
             else:
                 graph = self._agent_graphs[agent.name] = WorkflowGraph(self.name, "agent")
+            config = self.memory_config
+            if agent.ledger_statement_chars is not None:
+                config = replace(config, ledger_statement_chars=agent.ledger_statement_chars)
             state.memory = AgentMemory(self.name, agent.name, self._get_memory_store,
-                                       self.memory_config, graph)
+                                       config, graph)
         self.agent_states[agent.name] = state
 
     # ------------------------------------------------------------------
@@ -505,16 +538,21 @@ class Workflow:
         snap_before = tracemalloc.take_snapshot() if self.enable_profiling else None
         start = time.time()
         early = False
+        transcript: List[Message] = []
+        tool_journal = None
         try:
             if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
                 response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start)
                 early = True
             elif prepared is not None:
-                response = state.agent.execute(
-                    context=context, system_prompt=prepared.system_prompt)
-                response, prepared = self._recall_sync(state, prepared, response)
+                tool_journal = state.memory.tool_journal(prepared) if state.agent.toolset else None
+                response = _execute(
+                    state.agent, context=context, system_prompt=prepared.system_prompt,
+                    transcript=transcript, tool_journal=tool_journal)
+                response, prepared = self._recall_sync(
+                    state, prepared, response, transcript, tool_journal)
             else:
-                response = state.agent.execute(context=context)
+                response = _execute(state.agent, context=context)
         except Exception as exc:
             if prepared is not None:
                 state.memory.fail_turn(prepared, exc)
@@ -541,7 +579,7 @@ class Workflow:
 
         if prepared is not None and not early:
             # Reads the state block, stores the turn, and strips the block from the reply.
-            state.memory.finish(prepared, response, span_id)
+            state.memory.finish(prepared, response, span_id, transcript)
         self._record(agent_name, state, response, latency, memory_used)
         if prepared is not None:
             state.history[:] = state.memory.window()
@@ -618,8 +656,8 @@ class Workflow:
                 early = True
             elif prepared is not None:
                 tool_journal = state.memory.tool_journal(prepared) if state.agent.toolset else None
-                response = await state.agent.execute_async(
-                    context=context, system_prompt=prepared.system_prompt,
+                response = await _execute_async(
+                    state.agent, context=context, system_prompt=prepared.system_prompt,
                     transcript=transcript, tool_journal=tool_journal)
                 response, prepared = await self._recall_async(
                     state, prepared, response, transcript, tool_journal)
@@ -723,15 +761,19 @@ class Workflow:
         return await _off_loop(self._hand_over, state, agent_name, prepared, visible.text, reader,
                                span_id, parent_span_id, start)
 
-    def _recall_sync(self, state, prepared, response):
+    def _recall_sync(self, state, prepared, response, transcript, tool_journal=None):
         """If a complete reply is a request for notes, look them up and ask once more."""
         if state.memory is None or parse_recall_request(
                 response.content, state.memory.config.protocol) is None:
             return response, prepared
         query = parse_recall_request(response.content, state.memory.config.protocol)
         prepared = state.memory.recall_turn(prepared, query)
-        return state.agent.execute(
-            context=prepared.context, system_prompt=prepared.system_prompt), prepared
+        transcript.clear()
+        if tool_journal is not None:
+            tool_journal.restart()
+        return _execute(
+            state.agent, context=prepared.context, system_prompt=prepared.system_prompt,
+            transcript=transcript, tool_journal=tool_journal), prepared
 
     async def _recall_async(self, state, prepared, response, transcript, tool_journal=None):
         query = parse_recall_request(response.content, state.memory.config.protocol)
@@ -741,8 +783,8 @@ class Workflow:
         transcript.clear()
         if tool_journal is not None:
             tool_journal.restart()
-        return await state.agent.execute_async(
-            context=prepared.context, system_prompt=prepared.system_prompt,
+        return await _execute_async(
+            state.agent, context=prepared.context, system_prompt=prepared.system_prompt,
             transcript=transcript, tool_journal=tool_journal), prepared
 
     def stream(
@@ -761,7 +803,7 @@ class Workflow:
         state block is read after the visible reply is complete; see ``early_return``.
         """
         state = self._get_agent_state(agent_name)
-        if not state.agent.can_stream:
+        if not state.agent.can_stream or state.agent.response_mode == "buffered":
             message = self.send(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
@@ -778,9 +820,13 @@ class Workflow:
             if state.memory is None:
                 state.history.append(Message(role="user", content=user_input))
                 parts: List[str] = []
-                for piece in state.agent.stream_execute(state.history.copy()):
-                    parts.append(piece)
-                    yield piece
+                try:
+                    for piece in state.agent.stream_execute(state.history.copy()):
+                        parts.append(piece)
+                        yield piece
+                except IncompleteReplyError as exc:
+                    exc.partial = "".join(parts)
+                    raise
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
@@ -823,7 +869,7 @@ class Workflow:
     ) -> AsyncIterator[str]:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
         state = self._get_agent_state(agent_name)
-        if not state.agent.can_stream:
+        if not state.agent.can_stream or state.agent.response_mode == "buffered":
             message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
@@ -852,12 +898,16 @@ class Workflow:
                 state.history.append(Message(role="user", content=user_input))
                 parts: List[str] = []
                 stream = state.agent.stream_execute(state.history.copy())
-                while True:
-                    piece = await asyncio.to_thread(next, stream, done)
-                    if piece is done:
-                        break
-                    parts.append(piece)
-                    yield piece
+                try:
+                    while True:
+                        piece = await asyncio.to_thread(next, stream, done)
+                        if piece is done:
+                            break
+                        parts.append(piece)
+                        yield piece
+                except IncompleteReplyError as exc:
+                    exc.partial = "".join(parts)
+                    raise
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = await asyncio.to_thread(

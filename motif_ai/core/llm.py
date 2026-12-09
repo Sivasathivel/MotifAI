@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Union
 
 import requests
 
+from motif_ai.core.exceptions import IncompleteReplyError
+
 # Observability is imported lazily-ish to avoid a circular import:
 # observability.py does not import llm.py, so this is safe.
 from motif_ai.core.observability import (
@@ -47,6 +49,21 @@ class Message:
     content: Optional[str]
     tool_call_id: Optional[str] = None
     call_id: Optional[str] = None
+    #: On an assistant message that asked for tools: what it asked for.
+    tool_calls: Optional[List["ToolCallRequest"]] = None
+
+
+def _wire(message: Message) -> Dict[str, Any]:
+    """A message as an OpenAI-compatible API takes it."""
+    sent: Dict[str, Any] = {"role": message.role, "content": message.content}
+    if message.tool_calls:
+        sent["tool_calls"] = [
+            {"id": c.tool_call_id, "type": "function",
+             "function": {"name": c.tool_name, "arguments": json.dumps(c.arguments)}}
+            for c in message.tool_calls]
+    if message.tool_call_id:
+        sent["tool_call_id"] = message.tool_call_id
+    return sent
 
 
 @dataclass
@@ -291,6 +308,11 @@ class LLM:
 
         choice = resp.json()["choices"][0]
         msg = choice["message"]
+        reason = choice.get("finish_reason")
+        if reason in ("length", "content_filter"):
+            raise IncompleteReplyError(
+                f"The server cut the reply short ({reason})", partial=msg.get("content") or "",
+                reason=reason, endpoint=url, model=model_name)
         if choice.get("finish_reason") == "tool_calls":
             tool_calls = [
                 ToolCallRequest(
@@ -326,7 +348,7 @@ class LLM:
                 "LLM.generate() requires 'endpoint' to be set. "
                 "Use CustomLLM for callable-based models with no HTTP endpoint."
             )
-        messages = [{"role": m.role, "content": m.content} for m in (context or [])]
+        messages = [_wire(m) for m in (context or [])]
         messages.append({"role": "user", "content": prompt})
         return self._post(messages, **kwargs)
 
@@ -346,7 +368,7 @@ class LLM:
             yield self.generate(prompt, context=context, **kwargs)
             return
 
-        messages = [{"role": m.role, "content": m.content} for m in (context or [])]
+        messages = [_wire(m) for m in (context or [])]
         messages.append({"role": "user", "content": prompt})
         yield from self._stream_messages(messages, **kwargs)
 
@@ -366,7 +388,7 @@ class LLM:
             yield self.chat(messages, **kwargs).content or ""
             return
         yield from self._stream_messages(
-            [{"role": m.role, "content": m.content} for m in messages], **kwargs)
+            [_wire(m) for m in messages], **kwargs)
 
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
@@ -411,6 +433,7 @@ class LLM:
         else:
             raise last_exc
 
+        complete = False
         with resp:
             for raw_line in resp.iter_lines():
                 if not raw_line:
@@ -419,15 +442,30 @@ class LLM:
                 if line.startswith("data: "):
                     data_str = line[6:].strip()
                     if data_str == "[DONE]":
+                        complete = True
                         break
                     try:
                         chunk = json.loads(data_str)
-                        delta = chunk["choices"][0].get("delta", {})
-                        text = delta.get("content")
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            raise IncompleteReplyError(
+                                f"The server reported an error mid-stream: {chunk['error']}",
+                                endpoint=url, model=self.model)
+                        choice = chunk["choices"][0]
+                        text = choice.get("delta", {}).get("content")
                         if text:
                             yield text
+                        reason = choice.get("finish_reason")
+                        if reason in ("length", "content_filter"):
+                            raise IncompleteReplyError(
+                                f"The server cut the reply short ({reason})", reason=reason,
+                                endpoint=url, model=self.model)
+                        if reason:
+                            complete = True
                     except (json.JSONDecodeError, KeyError, IndexError):
                         continue
+        if not complete:
+            raise IncompleteReplyError(
+                "The stream closed before the reply was finished", endpoint=url, model=self.model)
 
     def chat(
         self,
@@ -449,7 +487,7 @@ class LLM:
             prompt_parts = [m.content for m in messages if m.role in ("system", "user") and m.content]
             prompt = "\n".join(prompt_parts)
             return Message(role="assistant", content=self.generate(prompt, context=messages, **kwargs))
-        payload_messages = [{"role": m.role, "content": m.content} for m in messages]
+        payload_messages = [_wire(m) for m in messages]
         result = self._post(payload_messages, tools=tools, **kwargs)
         if isinstance(result, ToolCallMessage):
             return result

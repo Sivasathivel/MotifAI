@@ -59,6 +59,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Generator, List, Optional, Union
 
+from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message, ToolCallMessage, ToolSchema
 from motif_ai.core.observability import (
     LLMPoolFallback,
@@ -273,6 +274,18 @@ class LLMPool:
                 stats.successes += 1
                 stats.total_latency_s += latency
                 return result
+            except IncompleteReplyError as exc:
+                if exc.reason != "dropped":
+                    raise   # a limit of the request, not a fault of the candidate
+                stats.failures += 1
+                last_exc = exc
+                if not self.fallback or idx == len(ordered) - 1:
+                    raise
+                if self._observability:
+                    _safe_emit(self._observability, LLMPoolFallback(
+                        trace_id=self._trace_id, span_id=span_id, pool_name=self.name,
+                        failed_candidate=candidate.name, next_candidate=ordered[idx + 1].name,
+                        error_type=type(exc).__name__, error_message=str(exc)[:200]))
             except Exception as exc:
                 latency = time.time() - t0
                 stats.failures += 1

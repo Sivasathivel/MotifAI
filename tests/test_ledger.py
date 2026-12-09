@@ -3,6 +3,8 @@
 import json
 import logging
 
+import pytest
+
 from motif_ai import AgentNode, CustomLLM, MaintenanceConfig, MemoryConfig, Workflow
 
 
@@ -109,3 +111,27 @@ def test_after_a_restart_the_ledger_holds_what_was_said_before():
     system = model2.systems[-1]
     assert "the vault code is 4711" in system and "Priya approves purchases over 500" in system
     wf2.close_sync()
+
+
+@pytest.mark.parametrize("agent_limit, config_limit, kept", [
+    (None, 2000, False), (5000, 2000, True), (None, 5000, True), (100, 5000, False)])
+def test_the_statement_limit_can_be_set_for_all_agents_or_for_one(agent_limit, config_limit, kept):
+    seen = []
+
+    def model(prompt, context=None, **kwargs):
+        seen.append(context[0].content)
+        return "ok"
+
+    wf = Workflow("limit-wf", memory=MemoryConfig(
+        durable=False, ledger_statement_chars=config_limit, raw_turns=0, pre_retrieval=False))
+    AgentNode(wf, "A", role="r", llm=CustomLLM(model), ledger_statement_chars=agent_limit)
+    wf.send("A", "x " * 1500 + "the code is QZ-1")
+    wf.send("A", "next")
+    assert ("QZ-1" in seen[-1].split("<motif_state>")[0]) is kept
+
+
+def test_a_statement_limit_below_one_is_refused():
+    with pytest.raises(ValueError):
+        MemoryConfig(ledger_statement_chars=0)
+    with pytest.raises(ValueError):
+        AgentNode(None, "A", role="r", ledger_statement_chars=0)

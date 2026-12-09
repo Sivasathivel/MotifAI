@@ -9,7 +9,8 @@ Architecture
 ------------
 Each :class:`~motif_ai.core.nodes.AgentNode` becomes one MCP **tool**:
 
-* **Tool name** — the agent name (e.g. ``"Analyst"``)
+* **Tool name** — the agent name, with anything but letters, digits, ``_`` and ``-``
+  replaced by ``_`` (``"Trade Analyst"`` is served as ``Trade_Analyst``)
 * **Tool description** — the agent's system prompt / role
 * **Input** — ``{"message": str}``
 * **Output** — the agent's reply string
@@ -61,6 +62,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from motif_ai.core.tool_runtime import safe_tool_name
 from motif_ai.core.workflow import Workflow
 
 
@@ -134,7 +136,13 @@ class WorkflowMCPServer:
 
     def _register_tools(self) -> None:
         """Register one MCP tool per AgentNode in the workflow."""
+        named: dict = {}
         for agent_name in self.workflow.agent_states:
+            safe = safe_tool_name(agent_name)
+            if safe in named:
+                raise ValueError(f"Agents {named[safe]!r} and {agent_name!r} would both be "
+                                 f"served as the tool {safe!r}; rename one")
+            named[safe] = agent_name
             self._register_agent_tool(agent_name)
 
     def _register_agent_tool(self, agent_name: str) -> None:
@@ -157,7 +165,7 @@ class WorkflowMCPServer:
         _tool.__name__ = safe_name
         _tool.__doc__ = description
 
-        self.mcp.add_tool(_tool, name=agent_name, description=description)
+        self.mcp.add_tool(_tool, name=safe_tool_name(agent_name), description=description)
 
     def _register_resources(self) -> None:
         """Register belief snapshot and per-agent history as MCP resources."""
@@ -273,7 +281,7 @@ class WorkflowMCPServer:
 
     def remove_tool(self, name: str) -> None:
         """Remove a tool by name (including auto-generated agent tools)."""
-        self.mcp.remove_tool(name)
+        self.mcp.remove_tool(safe_tool_name(name))
 
     # ------------------------------------------------------------------
     # Repr

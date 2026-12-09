@@ -37,6 +37,7 @@ from motif_ai.core.exceptions import (
     AgentRegistrationError,
     EpisodeError,
     LLMError,
+    IncompleteReplyError,
     MemoryStoreError,
 )
 from motif_ai.core.observability import (
@@ -118,6 +119,7 @@ __all__ = [
     "AgentRegistrationError",
     "EpisodeError",
     "LLMError",
+    "IncompleteReplyError",
     "MemoryStoreError",
     # Observability
     "ObservabilityHook",

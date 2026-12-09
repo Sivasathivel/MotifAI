@@ -14,10 +14,16 @@ Three concrete node types are provided:
 from __future__ import annotations
 
 import asyncio
+import logging
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
+from motif_ai.core import tool_runtime
+from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
-from motif_ai.core.tool_clients import BaseToolClient, create_tool_client
+from motif_ai.core.tool_clients import BaseToolClient, create_tool_client, is_connection_lost
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -106,13 +112,26 @@ class AgentNode(BaseNode):
         llm: Optional[LLM] = None,
         toolset: Optional[List[Dict[str, Any]]] = None,
         graph: Optional[str] = None,
+        response_mode: str = "stream",
+        ledger_statement_chars: Optional[int] = None,
     ) -> None:
+        if ledger_statement_chars is not None and ledger_statement_chars < 1:
+            raise ValueError("ledger_statement_chars must be at least 1")
+        if response_mode not in ("stream", "buffered"):
+            raise ValueError('response_mode must be "stream" or "buffered"')
         super().__init__(name, "agent", properties, workflow=workflow)
         if graph not in (None, "workflow", "agent"):
             raise ValueError('graph must be "workflow", "agent" or None')
         #: ``"workflow"``: in the state graph the workflow's agents share; ``"agent"``: in one of
         #: its own; ``None`` (default): as ``MemoryConfig.graph`` says.
         self.graph: Optional[str] = graph
+        #: What ``Workflow.stream()`` delivers.  ``"stream"``: the text as it is written, which can
+        #: end in ``IncompleteReplyError`` after part of it was shown.  ``"buffered"``: the whole
+        #: reply in one piece, only once it is complete.
+        self.response_mode: str = response_mode
+        #: The longest user statement this agent keeps whole in every prompt; ``None``: as
+        #: ``MemoryConfig.ledger_statement_chars`` says.
+        self.ledger_statement_chars: Optional[int] = ledger_statement_chars
         self.role: Optional[str] = role
         self.tasks: List[str] = tasks or []
         self.goals: List[str] = goals or []
@@ -126,6 +145,9 @@ class AgentNode(BaseNode):
         self._tool_clients: Dict[str, BaseToolClient] = {}
         # maps tool name -> owning server name
         self._tool_owner: Dict[str, str] = {}
+        # maps the name a tool is offered under -> the name its server knows
+        self._tool_original: Dict[str, str] = {}
+        self._connecting: Optional[asyncio.Lock] = None      # used on the tool loop only
 
         if workflow is not None:
             workflow.add_agent(self)
@@ -177,32 +199,88 @@ class AgentNode(BaseNode):
     async def _ensure_connected(self, config: Dict[str, Any]) -> BaseToolClient:
         """Lazily create and cache the client for a single toolset entry."""
         client_name = config["name"]
-        if client_name not in self._tool_clients:
-            client = create_tool_client(config)
-            await client.connect()
-            self._tool_clients[client_name] = client
+        if self._connecting is None:
+            self._connecting = asyncio.Lock()
+        async with self._connecting:             # two turns at once open one connection
+            if client_name not in self._tool_clients:
+                client = create_tool_client(config)
+                await client.connect()
+                tool_runtime.register(client)
+                self._tool_clients[client_name] = client
         return self._tool_clients[client_name]
 
+    async def _drop_client(self, client_name: str) -> None:
+        client = self._tool_clients.pop(client_name, None)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                logger.debug("Could not close the connection %r", client_name, exc_info=True)
+
     async def get_tool_schemas(self) -> List[ToolSchema]:
-        """Connect all toolset entries and return the aggregated tool schemas."""
+        """Connect all toolset entries and return the aggregated tool schemas.
+
+        A tool is offered under :func:`~motif_ai.core.tool_runtime.safe_tool_name` of its name.
+        Two tools that end up with the same name raise ``ValueError``.
+        """
+        return await tool_runtime.on_tool_loop(self._get_tool_schemas())
+
+    async def _get_tool_schemas(self) -> List[ToolSchema]:
         schemas: List[ToolSchema] = []
+        owners: Dict[str, str] = {}
+        originals: Dict[str, str] = {}
         for config in self.toolset:
             client = await self._ensure_connected(config)
-            tools = await client.list_tools()
+            try:
+                tools = await client.list_tools()
+            except Exception as exc:
+                if not (config.get("type") == "mcp" and is_connection_lost(exc)):
+                    raise
+                await self._drop_client(config["name"])      # the server was restarted
+                tools = await (await self._ensure_connected(config)).list_tools()
             for tool in tools:
-                self._tool_owner[tool.name] = config["name"]
-            schemas.extend(tools)
+                name = tool_runtime.safe_tool_name(tool.name)
+                if name in owners:
+                    raise ValueError(
+                        f"Agent {self.name!r} has two tools called {name!r}: {originals[name]!r} "
+                        f"of {owners[name]!r} and {tool.name!r} of {config['name']!r}")
+                owners[name], originals[name] = config["name"], tool.name
+                schemas.append(replace(tool, name=name))
+        self._tool_owner, self._tool_original = owners, originals
         return schemas
 
     async def invoke_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        """Call a specific tool by name, routing to the correct client."""
+        """Call a specific tool by name, routing to the correct client.
+
+        If the connection to an MCP server is lost during the call, a tool without effects is
+        called once more on a new connection; a tool with effects raises
+        ``ToolOutcomeUnknownError``, since it may have run.
+        """
+        return await tool_runtime.on_tool_loop(self._invoke_tool(tool_name, arguments))
+
+    async def _invoke_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         client_name = self._tool_owner.get(tool_name)
         if client_name is None:
             raise KeyError(
                 f"Tool '{tool_name}' not found in any connected toolset client "
                 f"for agent '{self.name}'"
             )
-        return await self._tool_clients[client_name].call_tool(tool_name, arguments)
+        config = next(c for c in self.toolset if c.get("name") == client_name)
+        original = self._tool_original.get(tool_name, tool_name)
+        client = await self._ensure_connected(config)
+        try:
+            return await client.call_tool(original, arguments)
+        except Exception as exc:
+            if not (config.get("type") == "mcp" and is_connection_lost(exc)):
+                raise
+            await self._drop_client(client_name)
+            if self.tool_has_effects(tool_name):
+                raise ToolOutcomeUnknownError(
+                    f"The connection to {client_name!r} was lost while agent {self.name!r} called "
+                    f"{original!r}, so it is not known whether it ran. The SDK does not repeat a "
+                    "tool with effects on a guess: check what happened, then send the input again."
+                ) from exc
+            return await (await self._ensure_connected(config)).call_tool(original, arguments)
 
     def tool_has_effects(self, tool_name: str) -> bool:
         """Whether a tool is marked as having effects (a payment, an email, a write).
@@ -217,15 +295,20 @@ class AgentNode(BaseNode):
         for config in self.toolset:
             if config.get("name") == owner:
                 marked = config.get("effects", ())
-                return marked == "all" or tool_name in marked
+                original = self._tool_original.get(tool_name, tool_name)
+                return marked == "all" or tool_name in marked or original in marked
         return False
 
     async def close(self) -> None:
         """Close all cached tool-client connections."""
-        for client in self._tool_clients.values():
-            await client.close()
-        self._tool_clients.clear()
+        if self._tool_clients:
+            await tool_runtime.on_tool_loop(self._close_clients())
+
+    async def _close_clients(self) -> None:
+        for client_name in list(self._tool_clients):
+            await self._drop_client(client_name)
         self._tool_owner.clear()
+        self._tool_original.clear()
 
     # ------------------------------------------------------------------
     # Execution
@@ -359,7 +442,8 @@ class AgentNode(BaseNode):
             if not isinstance(response, ToolCallMessage):
                 return response
 
-            requested = Message(role="assistant", content=response.content)
+            requested = Message(role="assistant", content=response.content,
+                                tool_calls=response.tool_calls)
             messages.append(requested)
             if transcript is not None:
                 transcript.append(requested)

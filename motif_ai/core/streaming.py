@@ -28,6 +28,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, List, Optional
 
+from motif_ai.core.exceptions import IncompleteReplyError
+
 logger = logging.getLogger(__name__)
 
 STATE_OPEN = "<motif_state>"
@@ -193,7 +195,8 @@ class StreamedReply:
     block starts (or the stream ends, or a recall request is complete), so the caller can
     carry on while the thread collects the rest of the block.  If a recall request is
     seen, reading stops at once.  An error before that point is raised by ``visible``;
-    an error later is kept in ``error``.
+    an error later is kept in ``error``.  If text had already been released, the error raised is
+    :class:`~motif_ai.core.exceptions.IncompleteReplyError`, which carries that text.
 
     ``on_text`` receives each piece of visible text as it is released.  ``on_complete``
     is called on the reading thread when everything has been read, with this object;
@@ -272,8 +275,15 @@ class StreamedReply:
             self.state_text = splitter.state_text
             self.finished_at = time.perf_counter() - self.started_at
             if not self.visible.done():
-                if self.error is not None and not shown:
-                    self.visible.set_exception(self.error)
+                if self.error is not None:
+                    # The visible reply was not finished.  What arrived is not an answer.
+                    failure = self.error
+                    if shown:
+                        failure = IncompleteReplyError(
+                            f"The reply was cut off: {failure}", partial="".join(shown),
+                            reason=getattr(failure, "reason", "dropped"))
+                        failure.__cause__ = self.error
+                    self.visible.set_exception(failure)
                 else:
                     resolve()
             with self._callbacks_lock:

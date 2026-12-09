@@ -29,6 +29,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
+from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
     DEFAULT_EMBEDDING_QUEUE_SIZE,
@@ -141,7 +142,8 @@ class MemoryConfig:
     ledger_tokens:
         Recall must not depend on a search ranking the right note high enough, so the prompt
         also carries a ledger: everything the user said in this conversation, word for word,
-        oldest first (a statement over 2000 characters is cut, which is logged), up to this many tokens
+        oldest first (a statement over ``ledger_statement_chars`` is cut, which is logged),
+        up to this many tokens
         (default 6000, about 300 statements; ``0`` turns the ledger off).  Searching finds a
         fact only when the question resembles it to the embedding model; the ledger finds it
         whatever the wording.  When a conversation outgrows the limit the newest statements
@@ -178,6 +180,7 @@ class MemoryConfig:
     embedding_retries: int = 2
     search_scope: str = "agent"
     ledger_tokens: int = 6000
+    ledger_statement_chars: int = 2000   # AgentNode(ledger_statement_chars=) overrides it
 
     @property
     def resumes(self) -> bool:
@@ -204,12 +207,13 @@ class MemoryConfig:
             raise ValueError("retrieval_limit must not be negative")
         if self.ledger_tokens < 0:
             raise ValueError("ledger_tokens must not be negative")
+        if self.ledger_statement_chars < 1:
+            raise ValueError("ledger_statement_chars must be at least 1")
 
 
 DEFAULT_MEMORY = MemoryConfig()
 
 
-_LEDGER_STATEMENT_CHARS = 2000
 
 
 def estimate_tokens(text: str) -> int:
@@ -535,6 +539,7 @@ class AgentMemory:
         """Everything the user said before this turn, verbatim, oldest first, within the budget
         (newest kept when it does not fit)."""
         budget = self.config.ledger_tokens
+        limit = self.config.ledger_statement_chars
         with self._lock:
             said = sorted((t, text) for t, text in self._said.items() if t < turn)
         if budget <= 0 or not said:
@@ -542,11 +547,12 @@ class AgentMemory:
         lines: List[str] = []
         used = 0
         for t, text in reversed(said):
-            if len(text) > _LEDGER_STATEMENT_CHARS:
+            if len(text) > limit:
                 self._ledger_lapsed(
-                    f"A statement of {len(text)} characters was cut to {_LEDGER_STATEMENT_CHARS} "
-                    "in the ledger; the rest of it can only be found by search.")
-            line = "- " + _show(text, _LEDGER_STATEMENT_CHARS)
+                    f"A statement of {len(text)} characters was cut to {limit} "
+                    "(ledger_statement_chars) in the "
+                    "ledger; the rest of it can only be found by search.")
+            line = "- " + _show(text, limit)
             cost = estimate_tokens(line)
             if used + cost > budget:
                 self._ledger_lapsed(
@@ -607,8 +613,14 @@ class AgentMemory:
 
     def fail_turn(self, prepared: PreparedTurn, error: BaseException) -> None:
         """The call for this turn failed: say so in the record, so that the turn is not taken
-        for one a stop interrupted.  Never raises."""
+        for one a stop interrupted.  What arrived of a cut-off reply is kept whole under the
+        role ``assistant_partial``, which is never read back as a reply.  Never raises."""
         try:
+            partial = getattr(error, "partial", "")
+            if isinstance(error, IncompleteReplyError) and partial:
+                self._commit([], [MessageRecord(
+                    self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
+                    "assistant_partial", partial)])
             self._mark_turn(prepared.conversation_id, prepared.turn, "turn_failed",
                             f"{type(error).__name__}: {error}")
         except Exception:

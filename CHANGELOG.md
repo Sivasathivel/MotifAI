@@ -39,6 +39,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The background embedding queue is bounded (`MemoryConfig(embedding_queue_size=1000)`, `None` for no limit; also on `MemoryStore`) without ever blocking a commit: what does not fit is embedded once the queue has drained. A failed embedding is retried (`embedding_retries=2`) and no longer takes the rest of its batch with it; `MemoryStore.embedding_status()` reports pending, limit, deferred and failed
 - A slow disk no longer freezes the event loop in `send_async` / `stream_async` (storage writes, the recall search and tool records run in a thread), and maintenance no longer holds an agent's lock while it writes
 - A deadlock that stopped all background writes and maintenance of the process: a garbage-collected workflow could be closed on the thread that was writing its memory
+- A cut-off streamed reply was returned and stored as a complete one. It now raises `IncompleteReplyError` (with the partial text) and is stored as `assistant_partial`; `AgentNode(response_mode="buffered")` makes `stream()` deliver only complete replies
+- A reply stopped by the token limit or a content filter (`finish_reason`) now raises
+  `IncompleteReplyError` too (`reason` says which); `LLMPool` does not ask another model for it
+- The longest statement the ledger keeps whole (2000 characters) is now adjustable:
+  `MemoryConfig(ledger_statement_chars=...)`, or `AgentNode(ledger_statement_chars=...)` for one agent
+- Tool calling against OpenAI-compatible APIs: the model's tool request and each result's ID were not sent back, so the second call of a tool turn was rejected
+- `send()` and `stream()` run an agent's tools, as `send_async()` does (before, they offered none)
+- Tool connections work from any event loop (they run on one SDK thread), are closed at exit, and an MCP server that was restarted is reconnected; a connection lost while a tool with effects runs raises `ToolOutcomeUnknownError`
+- A failed MCP tool call reaches the model and the record as `Tool error: ...`
+- Tool and agent names are offered with only letters, digits, `_` and `-` (at most 64); names that become equal raise `ValueError`
 
 #### Changed (breaking)
 - `ChoreoError` renamed to `MotifError`; `CHOREO_*` environment variables renamed to `MOTIF_*`

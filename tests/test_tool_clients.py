@@ -112,12 +112,12 @@ class TestMCPSSEClient:
 
     @pytest.mark.asyncio
     async def test_close_resets_state(self, client):
-        mock_stack = AsyncMock()
-        client._exit_stack = mock_stack
+        client._stop = asyncio.Event()
+        client._owner = owner = asyncio.create_task(client._stop.wait())
         client._connected = True
         client._session = AsyncMock()
         await client.close()
-        mock_stack.aclose.assert_called_once()
+        assert owner.done()
         assert not client._connected
         assert client._session is None
 
