@@ -31,4 +31,4 @@ jobs:
 
       - name: Lint source (motif_ai package only)
         run: |
-          pylint motif_ai --ignore-patterns=".*_pb2(_grpc)?\.py" --disable=C0114,C0115,C0116,R0903 --fail-under=7.0
+          pylint motif_ai --fail-under=9.5

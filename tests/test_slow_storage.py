@@ -120,7 +120,7 @@ def test_maintenance_does_not_hold_the_agent_lock_while_it_writes(monkeypatch):
     agent.live_nodes()
     waited = time.perf_counter() - start
     writer.join(10)
-    assert waited < 0.3
+    assert waited < 0.3  # a stall of 1 s: waiting for it would take over 1 s
 
 
 def test_what_is_folded_while_maintenance_writes_is_stored_in_the_right_order(monkeypatch):

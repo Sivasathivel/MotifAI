@@ -346,15 +346,15 @@ def test_parse_never_raises_on_random_json_shapes():
         node(parsed)
 
 
-def test_a_large_reply_parses_quickly():
+def test_a_large_reply_parses_quickly(slowdown):
     reply = ("word " * 40000) + block(topic="t", summary="s")
     start = time.perf_counter()
     for _ in range(20):
         parse_reply(reply)
-    assert (time.perf_counter() - start) / 20 < 0.05
+    assert (time.perf_counter() - start) / 20 < 0.05 * slowdown
 
     plain = "word " * 40000
     start = time.perf_counter()
     for _ in range(200):
         parse_reply(plain)
-    assert (time.perf_counter() - start) / 200 < 0.001  # the common case does no work
+    assert (time.perf_counter() - start) / 200 < 0.001 * slowdown  # the common case does no work

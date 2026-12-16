@@ -65,11 +65,21 @@ def test_the_quote_length_is_a_setting():
         MemoryConfig(excerpt_chars=0)
 
 
-def test_quoting_is_fast_even_for_a_long_question_and_a_long_statement():
+def test_quoting_time_grows_linearly_with_the_text():
+    """A quadratic window search would take 16 times as long for 4 times the text; a linear one
+    about 4 times.  Comparing the two on the same machine does not depend on how fast it is."""
     import time
-    offer = ("Canada proposes a phased reduction of tariffs on dairy and lumber with a quota, "
-             "subject to review of the rules of origin for automotive parts and steel. ") * 400
-    start = time.perf_counter()
-    for _ in range(10):
-        _excerpt(offer, offer[-3000:], 160)
-    assert (time.perf_counter() - start) / 10 < 0.025
+    unit = ("Canada proposes a phased reduction of tariffs on dairy and lumber with a quota, "
+            "subject to review of the rules of origin for automotive parts and steel. ")
+
+    def best(copies):
+        text = unit * copies
+        runs = []
+        for _ in range(5):
+            start = time.perf_counter()
+            _excerpt(text, text[-3000:], 160)
+            runs.append(time.perf_counter() - start)
+        return min(runs)
+
+    small, large = best(100), best(400)
+    assert large < small * 9 + 0.005, (small, large)

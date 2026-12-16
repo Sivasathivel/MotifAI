@@ -11,16 +11,15 @@
 
 ---
 
-## What MotifAI does that others don't
+## What MotifAI does
 
-| Feature | LangGraph | CrewAI | AutoGen | **MotifAI** |
-|---------|-----------|--------|---------|-----------------|
-| Epistemic belief state per agent | ✗ | ✗ | ✗ | ✓ |
-| MARL episode loop + custom termination | ✗ | ✗ | ✗ | ✓ |
-| Cost-aware LLM pool with fallback | ✗ | ✗ | ✗ | ✓ |
-| OTEL-compatible tracing out of the box | ✗ | ✗ | ✗ | ✓ |
-| MCP server exposure (zero config) | ✗ | ✗ | ✗ | ✓ |
-| Any OpenAI-compatible endpoint | ✓ | ✓ | ✓ | ✓ |
+- **Agent memory:** a state graph, a ledger of what the user said, pinned facts, and search over older turns, so an agent keeps facts without resending the whole history
+- **Epistemic belief state** per agent, with decay over time
+- **MARL episode loop** with custom termination
+- **Cost-aware LLM pool** with fallback
+- **Observability:** OpenTelemetry traces (OTLP over gRPC or HTTP), token counts, and replay-ready logs
+- **MCP:** serve a workflow as an MCP server, and call MCP tools from agents
+- **Any OpenAI-compatible endpoint**
 
 ---
 

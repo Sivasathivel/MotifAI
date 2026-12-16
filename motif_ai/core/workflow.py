@@ -65,8 +65,8 @@ from motif_ai.core.maintenance import MaintenanceDaemon
 from motif_ai.core.state_protocol import parse_recall_request, strip_control_blocks
 from motif_ai.core.streaming import STATE_OPEN, StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
-from motif_ai.core.belief import Belief, BeliefState
-from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
+from motif_ai.core.belief import BeliefState
+from motif_ai.core.nodes import BaseNode, AgentNode
 from motif_ai.core.llm import Message
 from motif_ai.core.exceptions import (
     AgentNotFoundError,
@@ -1133,7 +1133,6 @@ class Workflow:
             wf.run("task")
             wf.close_sync()
         """
-        import asyncio
         asyncio.run(self.close())
 
     # ------------------------------------------------------------------

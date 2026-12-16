@@ -27,7 +27,7 @@ import os
 import struct
 import threading
 import zlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from motif_ai.core.exceptions import MemoryStoreError
 
@@ -81,7 +81,7 @@ class Journal:
                 fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:  # pragma: no cover - Windows
                 os.lseek(self._fd, 0, os.SEEK_SET)
-                msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)  # pylint: disable=used-before-assignment
         except OSError as exc:
             raise MemoryInUseError(
                 f"The memory journal {self.path!r} is in use by another process or store; "

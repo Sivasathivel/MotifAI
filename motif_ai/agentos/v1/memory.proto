@@ -1,3 +1,7 @@
+// STATUS: v1, experimental. Field numbers and RPC names already in use will not be changed or
+// reused within v1; new optional fields and RPCs may be added. A breaking change means a new
+// package version (v2) served side by side. See docs/agentos-protocol.md.
+//
 // State service that AgentOS implements. The SDK calls it when
 // MOTIF_AGENTOS_STATE_DB_BACKEND is set; otherwise it uses its local SQLite backend.
 // The methods mirror the MemoryBackend and VectorBackend protocols in

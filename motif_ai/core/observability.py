@@ -648,7 +648,7 @@ class OTLPHook:
         provider = TracerProvider(
             resource=Resource.create({"service.name": service_name}), id_generator=self._ids)
         provider.add_span_processor(BatchSpanProcessor(
-            exporter if exporter is not None else OTLPSpanExporter(
+            exporter if exporter is not None else OTLPSpanExporter(  # pylint: disable=possibly-used-before-assignment
                 endpoint=endpoint, headers=headers)))
         self._provider = provider
         # Not made the global provider: a library must not take that over from the application.
@@ -665,7 +665,7 @@ class OTLPHook:
         """Start a span with the trace and span IDs of the event, under its parent if it is open."""
         parent = self._open_spans.get(parent_span_id) if parent_span_id else None
         context = self._trace_mod.set_span_in_context(parent["span"]) if parent else None
-        with self._ids.fixed(trace_id, span_id):
+        with self._ids.fixed(trace_id, span_id):  # pylint: disable=no-member  (a @contextmanager)
             return self._tracer.start_span(name, context=context)
 
     def flush(self, timeout_s: float = 10.0) -> bool:

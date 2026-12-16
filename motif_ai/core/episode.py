@@ -70,7 +70,6 @@ import json
 import logging
 import os
 import time
-import uuid
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -534,6 +533,8 @@ def _load(records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if begin is None:
         return None
     first = records[begin]
+    # "open" starts as None and is checked before each use below; pylint infers only the None
+    # pylint: disable=unsubscriptable-object
     state: Dict[str, Any] = {"id": first["id"], "version": first.get("version", ""),
                              "env": first["env"], "rounds": [], "open": None, "ended": False}
     for record in records[begin + 1:]:

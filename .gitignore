@@ -49,3 +49,6 @@ models/
 *.safetensors
 *.mlx
 .cache/huggingface/
+
+# AgentOS contracts are not public
+docs/agentos/

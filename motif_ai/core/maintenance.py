@@ -171,7 +171,7 @@ def merge_into_child(
     merged.beliefs = {"level1": {}, "level1_decay": {}, "level2": {}, "level2_decay": {}}
     sources = {"old": old, "child": child}
     candidates: Dict[Tuple[str, str, str], List[Tuple[Dict[str, Any], Optional[float], StateNode]]] = {}
-    for label, node in sources.items():
+    for node in sources.values():
         for level, agent, key, entry, decay in beliefs_of(node):
             candidates.setdefault((level, agent, key), []).append((entry, decay, node))
     for (level, agent, key), versions in candidates.items():

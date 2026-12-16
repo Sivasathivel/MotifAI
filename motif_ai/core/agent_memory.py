@@ -853,7 +853,7 @@ class AgentMemory:
         retrieved: List[str] = []
         lagged = self.config.retrieval_mode == "lagged"
         if lagged:
-            retrieved, found = self._take_lagged(shown, hot)
+            retrieved, found = self._take_lagged()
             shown |= found
         elif self.config.pre_retrieval and search_worthwhile and not store.is_empty:
             retrieved, found = self._retrieve(store, user_input, shown, turn)
@@ -909,7 +909,7 @@ class AgentMemory:
                 self._lagged_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="motif-search")
             self._lagged = self._lagged_pool.submit(work)
 
-    def _take_lagged(self, shown: Set[str], hot: Sequence[Any]) -> Tuple[List[str], Set[str]]:
+    def _take_lagged(self) -> Tuple[List[str], Set[str]]:
         """The finished search of the previous turn, if there is one; never waits."""
         with self._lock:
             future, self._lagged = self._lagged, None

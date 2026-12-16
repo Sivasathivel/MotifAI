@@ -451,7 +451,7 @@ def test_parallel_sends_do_not_corrupt_memory():
     assert sorted(turns) == list(range(30))           # every turn number used once
 
 
-def test_building_the_context_is_fast_with_a_long_history():
+def test_building_the_context_is_fast_with_a_long_history(slowdown):
     wf, script = make(memory=MemoryConfig(min_similarity=None))
     for i in range(150):
         wf.send("A", f"message number {i} about shipping schedules")
@@ -462,7 +462,7 @@ def test_building_the_context_is_fast_with_a_long_history():
         start = time.perf_counter()
         memory_.prepare(f"what about schedule {i}", "base prompt")
         samples.append(time.perf_counter() - start)
-    assert sorted(samples)[len(samples) // 2] < 0.05      # median, with search, in seconds
+    assert sorted(samples)[len(samples) // 2] < 0.05 * slowdown   # median, with search, in seconds
 
 
 # ---------------------------------------------------------------------------

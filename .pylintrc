@@ -1,0 +1,17 @@
+# Lint settings used by CI (.github/workflows/pylint.yml) and locally: pylint motif_ai
+[MASTER]
+ignore-patterns=.*_pb2(_grpc)?\.py
+
+[FORMAT]
+max-line-length=120
+
+[TYPECHECK]
+# Generated protobuf modules create their classes at import time, which pylint cannot see.
+ignored-modules=motif_ai.agentos.v1.memory_pb2,motif_ai.agentos.v1.embedder_pb2
+generated-members=code
+
+[MESSAGES CONTROL]
+# C0114/5/6, R0903: docstring and size nags.
+# W0718 broad-exception-caught: deliberate where memory, hooks and exporters must never fail a call.
+# C0415 import-outside-toplevel: deliberate for optional dependencies and start-up time.
+disable=C0114,C0115,C0116,R0903,W0718,C0415

@@ -50,8 +50,8 @@ class AgentOSSettings:
         timeout = _env(ENV_TIMEOUT)
         try:
             seconds = float(timeout) if timeout else DEFAULT_TIMEOUT
-        except ValueError:
-            raise MemoryStoreError(f"{ENV_TIMEOUT} must be a number of seconds; got {timeout!r}.")
+        except ValueError as exc:
+            raise MemoryStoreError(f"{ENV_TIMEOUT} must be a number of seconds; got {timeout!r}.") from exc
         if seconds <= 0:
             raise MemoryStoreError(f"{ENV_TIMEOUT} must be greater than zero.")
         return cls(
