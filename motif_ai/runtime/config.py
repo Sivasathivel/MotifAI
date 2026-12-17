@@ -1,0 +1,275 @@
+"""Configuration (FR-CFG-01, spec section 18).
+
+Sources, lowest to highest precedence: defaults, ``[tool.motif-ai]`` in ``pyproject.toml``,
+``motif-ai.toml`` (project root; keys at top level), ``MOTIF_AI_*`` environment variables, CLI
+flags.  Every value is validated; an invalid value or an unknown key raises ``ConfigError``
+before the application starts (exit status 2).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - exercised on 3.10 only
+    import tomli as tomllib
+
+SCHEMA = 1
+ROOT_MARKERS = ("motif-ai.toml", "pyproject.toml")
+_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay"}
+
+
+class ConfigError(Exception):
+    """Invalid configuration; the CLI maps it to exit status 2."""
+
+
+# key -> (kind, allowed values / lower bound, environment variable)
+_KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
+    "schema": ("schema", None, None),
+    "name": ("str", None, "MOTIF_AI_NAME"),
+    "runtime.parallelism": ("enum", ("on", "off"), "MOTIF_AI_PARALLELISM"),
+    "runtime.window": ("int", 1, "MOTIF_AI_WINDOW"),
+    "runtime.max_inflight": ("int", 1, "MOTIF_AI_MAX_INFLIGHT"),
+    "runtime.cpu_reserve": ("cpu_reserve", 0, "MOTIF_AI_CPU_RESERVE"),
+    "runtime.shutdown_grace_s": ("num", 0, "MOTIF_AI_SHUTDOWN_GRACE_S"),
+    "runtime.providers": ("providers", None, None),
+    "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
+    "observability.redact_patterns": ("regexes", None, None),
+    "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
+    "hitl.mode": ("enum", ("auto", "interactive", "suspend", "ui"), None),
+    "hitl.approve": ("strs", None, None),
+    "hitl.pause_before": ("strs", None, None),
+    "hitl.pause_after": ("strs", None, None),
+    "hitl.pause_on": ("strs", None, None),
+    "replay.live_effects": ("enum", ("deny", "allow"), None),
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    name: Optional[str] = None
+    parallelism: str = "on"
+    window: int = 8
+    max_inflight: int = 64
+    cpu_reserve: Any = "auto"              # "auto" or an int
+    shutdown_grace_s: float = 15.0
+    providers: Mapping[str, int] = field(default_factory=dict)   # endpoint -> max_concurrency
+    capture: str = "full"
+    redact_patterns: Tuple[str, ...] = ()
+    runs_keep: int = 100
+    hitl_mode: str = "auto"
+    hitl_approve: Tuple[str, ...] = ()
+    hitl_pause_before: Tuple[str, ...] = ()
+    hitl_pause_after: Tuple[str, ...] = ()
+    hitl_pause_on: Tuple[str, ...] = ()
+    live_effects: str = "deny"
+    retention_source: str = "config"       # "config" or "agentos" (Run Retention Contract)
+    sources: Tuple[str, ...] = ()          # files that contributed
+
+    def hitl_declared(self) -> bool:
+        return bool(self.hitl_approve or self.hitl_pause_before or self.hitl_pause_after
+                    or self.hitl_pause_on)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "name": self.name,
+            "runtime": {
+                "parallelism": self.parallelism, "window": self.window,
+                "max_inflight": self.max_inflight, "cpu_reserve": self.cpu_reserve,
+                "shutdown_grace_s": self.shutdown_grace_s,
+                "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
+            },
+            "observability": {"capture": self.capture,
+                              "redact_patterns": list(self.redact_patterns)},
+            "runs": {"keep": self.runs_keep, "keep_source": self.retention_source},
+            "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
+                     "pause_before": list(self.hitl_pause_before),
+                     "pause_after": list(self.hitl_pause_after),
+                     "pause_on": list(self.hitl_pause_on)},
+            "replay": {"live_effects": self.live_effects},
+            "sources": list(self.sources),
+        }
+
+
+_FIELD_OF_KEY = {
+    "name": "name", "runtime.parallelism": "parallelism", "runtime.window": "window",
+    "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
+    "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",
+    "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
+    "runs.keep": "runs_keep", "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
+    "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
+    "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",
+}
+
+
+AGENTOS_RUNS_KEEP_ENV = "MOTIF_AGENTOS_RUNS_KEEP"
+
+
+def agentos_runs_keep(env: Optional[Mapping[str, str]] = None) -> Optional[int]:
+    """Run Retention Contract v1 (docs/agentos/run-retention-contract.md): the number of
+    finished runs to keep per application, or None when Agent OS sets none.  An invalid value
+    raises ``ConfigError`` rather than being ignored, so retention is never silently lost."""
+    env = os.environ if env is None else env
+    raw = env.get(AGENTOS_RUNS_KEEP_ENV)
+    if raw is None or raw.strip() == "":
+        return None
+    if not re.fullmatch(r"[0-9]+", raw.strip()) or int(raw) < 1:
+        raise ConfigError(f"{AGENTOS_RUNS_KEEP_ENV}: expected an integer >= 1 (got {raw!r})")
+    return int(raw)
+
+
+def _flatten(tree: Mapping[str, Any], prefix: str = "") -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in tree.items():
+        path = f"{prefix}{key}"
+        if isinstance(value, dict) and path in _SECTIONS:
+            out.update(_flatten(value, path + "."))
+        else:
+            out[path] = value
+    return out
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
+    kind, bound, _ = _KEYS[key]
+
+    def bad(why: str) -> ConfigError:
+        return ConfigError(f"{origin}: invalid value for {key!r}: {why} (got {value!r})")
+
+    if kind == "schema":
+        if value != SCHEMA or not _is_int(value):
+            raise bad(f"only schema {SCHEMA} is supported")
+        return value
+    if kind == "str":
+        if not isinstance(value, str) or not value.strip():
+            raise bad("expected a non-empty string")
+        return value
+    if kind == "enum":
+        if value not in bound:
+            raise bad("expected one of " + ", ".join(bound))
+        return value
+    if kind in ("int", "num", "cpu_reserve"):
+        if kind == "cpu_reserve" and value == "auto":
+            return "auto"
+        if from_text and isinstance(value, str):
+            try:
+                value = float(value) if kind == "num" else int(value)
+            except ValueError:
+                raise bad("expected a number") from None
+        ok = (isinstance(value, (int, float)) and not isinstance(value, bool)) if kind == "num" \
+            else _is_int(value)
+        if not ok:
+            raise bad('expected "auto" or an integer' if kind == "cpu_reserve"
+                      else "expected a number")
+        if value < bound:
+            raise bad(f"must be >= {bound}")
+        return float(value) if kind == "num" else value
+    if kind in ("strs", "regexes"):
+        if from_text and isinstance(value, str):
+            value = [part.strip() for part in value.split(",") if part.strip()]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise bad("expected a list of strings")
+        if kind == "regexes":
+            for pattern in value:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise bad(f"bad regular expression {pattern!r}: {exc}") from None
+        return tuple(value)
+    if kind == "providers":
+        if not isinstance(value, dict):
+            raise bad("expected a table of endpoints")
+        out: Dict[str, int] = {}
+        for endpoint, entry in value.items():
+            limit = entry.get("max_concurrency") if isinstance(entry, dict) else None
+            if (not isinstance(entry, dict) or set(entry) - {"max_concurrency"}
+                    or not _is_int(limit) or limit < 1):
+                raise bad(f"{endpoint!r} needs max_concurrency >= 1 and no other keys")
+            out[endpoint] = limit
+        return out
+    raise AssertionError(kind)  # pragma: no cover
+
+
+def _validate_tree(tree: Mapping[str, Any], origin: str) -> Dict[str, Any]:
+    flat = _flatten(tree)
+    unknown = sorted(set(flat) - set(_KEYS))
+    if unknown:
+        raise ConfigError(f"{origin}: unknown configuration key(s): {', '.join(unknown)}")
+    return {key: _coerce(key, value, origin, from_text=False) for key, value in flat.items()}
+
+
+def _read_toml(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except FileNotFoundError:
+        raise ConfigError(f"configuration file not found: {path}") from None
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
+
+
+def find_project_root(start: str) -> str:
+    """The nearest folder at or above ``start`` holding ``motif-ai.toml`` or ``pyproject.toml``;
+    ``start`` itself when there is none."""
+    start = os.path.abspath(start)
+    current = start
+    while True:
+        if any(os.path.isfile(os.path.join(current, marker)) for marker in ROOT_MARKERS):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return start
+        current = parent
+
+
+def load_config(start_dir: str, *, config_file: Optional[str] = None,
+                env: Optional[Mapping[str, str]] = None,
+                overrides: Optional[Mapping[str, Any]] = None) -> Tuple[Config, str]:
+    """Merge every source and return ``(config, project_root)``.
+
+    ``overrides`` holds CLI flags as dotted keys (``{"runtime.parallelism": "off"}``).
+    ``config_file`` replaces ``motif-ai.toml`` and must exist.
+    """
+    env = os.environ if env is None else env
+    root = find_project_root(start_dir)
+    merged: Dict[str, Any] = {}
+    sources: List[str] = []
+
+    pyproject = os.path.join(root, "pyproject.toml")
+    if os.path.isfile(pyproject):
+        section = _read_toml(pyproject).get("tool", {}).get("motif-ai")
+        if section is not None:
+            if not isinstance(section, dict):
+                raise ConfigError(f"{pyproject}: [tool.motif-ai] must be a table")
+            merged.update(_validate_tree(section, pyproject))
+            sources.append(pyproject)
+
+    local = config_file if config_file else os.path.join(root, "motif-ai.toml")
+    if config_file or os.path.isfile(local):
+        merged.update(_validate_tree(_read_toml(local), local))
+        sources.append(os.path.abspath(local))
+
+    for key, (_, _, variable) in _KEYS.items():
+        if variable and env.get(variable) not in (None, ""):
+            merged[key] = _coerce(key, env[variable], f"environment {variable}", from_text=True)
+
+    for key, value in (overrides or {}).items():
+        if key not in _KEYS:
+            raise ConfigError(f"unknown configuration key {key!r}")
+        merged[key] = _coerce(key, value, "command line", from_text=False)
+
+    values = {_FIELD_OF_KEY[key]: value for key, value in merged.items() if key in _FIELD_OF_KEY}
+    keep = agentos_runs_keep(env)
+    if keep is not None:                       # Agent OS is authoritative for retention
+        values["runs_keep"] = keep
+        values["retention_source"] = "agentos"
+    return Config(sources=tuple(sources), **values), root

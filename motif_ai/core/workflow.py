@@ -82,7 +82,7 @@ from motif_ai.core.observability import (
     AgentCallEnd,
     AgentCallError,
     AgentStateStored,
-    new_trace_id,
+    component_trace_id,
     new_span_id,
     _safe_emit,
 )
@@ -302,7 +302,7 @@ class Workflow:
 
         # Observability — stable trace ID for this workflow instance's lifetime
         self._observability: Optional[ObservabilityHook] = observability
-        self.trace_id: str = new_trace_id()
+        self.trace_id: str = component_trace_id()
 
         # Load the embedding model now, in the background, not in the first send().
         if memory is not None and memory.store is None \

@@ -1,0 +1,49 @@
+"""Run BM-01, BM-02, BM-03, BM-04 and BM-10 in order and write one file per benchmark plus an
+index file that lists them.
+
+    python3 -m tests.benchmarks.runtime.run_all [--reps 5] [--quick] [--out DIR] [--only BM-01 BM-03]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+from tests.benchmarks.runtime import (bm01_dispatch, bm02_turn, bm03_io_concurrency,
+                                bm04_cpu_saturation, bm10_memory_contention, harness as h)
+
+SUITE = {"BM-01": bm01_dispatch, "BM-02": bm02_turn, "BM-03": bm03_io_concurrency,
+         "BM-04": bm04_cpu_saturation, "BM-10": bm10_memory_contention}
+
+
+def main() -> int:
+    parser = h.base_parser(__doc__.splitlines()[0])
+    parser.add_argument("--only", nargs="+", choices=sorted(SUITE), metavar="BM",
+                        help="run only these benchmarks")
+    args = parser.parse_args()
+    if args.reps < 1:
+        print("--reps must be at least 1", file=sys.stderr)
+        return 2
+    names = args.only or list(SUITE)
+    files = {}
+    for name in names:
+        started = time.time()
+        print(f"== {name}: {SUITE[name].__doc__.splitlines()[0]}", flush=True)
+        result = SUITE[name].run(reps=args.reps, quick=args.quick)
+        files[name] = os.path.basename(h.write_result(result, args.out))
+        print(f"   done in {time.time() - started:.0f}s -> {files[name]}", flush=True)
+    index = {"schema": h.SCHEMA, "created": h.now_utc(), "reps": args.reps, "quick": args.quick,
+             "files": files, "metadata": h.host_metadata()}
+    path = os.path.join(args.out, f"index-{index['metadata']['machine']}-{index['created']}.json")
+    os.makedirs(args.out, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(index, handle, indent=2, sort_keys=True)
+    print(f"wrote {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

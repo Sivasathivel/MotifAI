@@ -67,7 +67,7 @@ from motif_ai.core.observability import (
     ObservabilityHook,
     _safe_emit,
     new_span_id,
-    new_trace_id,
+    component_trace_id,
 )
 
 _VALID_POLICIES = {"cost_first", "priority", "round_robin", "reliability"}
@@ -198,7 +198,7 @@ class LLMPool:
         self.fallback = fallback
         self.name = name
         self._observability = observability
-        self._trace_id = new_trace_id()
+        self._trace_id = component_trace_id()
 
         # Runtime stats — one entry per candidate, keyed by candidate name.
         self._stats: Dict[str, _CandidateStats] = {

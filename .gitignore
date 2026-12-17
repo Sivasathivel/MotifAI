@@ -52,3 +52,7 @@ models/
 
 # AgentOS contracts are not public
 docs/agentos/
+
+# Benchmark runs (keep reference results in tests/benchmarks/baselines/)
+tests/benchmarks/results/*
+!tests/benchmarks/results/.gitkeep

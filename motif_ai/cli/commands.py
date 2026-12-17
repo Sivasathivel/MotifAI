@@ -1,0 +1,168 @@
+"""Command handlers.  Exit codes (spec 17.3): 0 success, 2 usage/configuration, 5 runtime."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List
+
+from motif_ai.cli import PROG
+
+
+class CliError(Exception):
+    def __init__(self, message: str, code: int = 2):
+        super().__init__(message)
+        self.code = code
+
+
+def dispatch(ns, app_args: List[str]) -> int:
+    if ns.command == "run":
+        return _run(ns, app_args)
+    if ns.command == "resources":
+        return _resources(ns)
+    return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
+
+
+def _emit(payload: Dict[str, Any]) -> None:
+    print(json.dumps({"schema": 1, **payload}, indent=2, default=str))
+
+
+def _fmt_time(ts) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+
+
+# -- run ---------------------------------------------------------------------------------------
+def _run(ns, app_args: List[str]) -> int:
+    from motif_ai.runtime.launcher import LaunchError, run_application
+    overrides = {}
+    if ns.parallelism:
+        overrides["runtime.parallelism"] = ns.parallelism
+    if ns.capture:
+        overrides["observability.capture"] = ns.capture
+    try:
+        return run_application(ns.path, app_args, config_file=ns.config, overrides=overrides,
+                               print_level=ns.print_level)
+    except LaunchError as exc:
+        raise CliError(str(exc), exc.code) from None
+
+
+# -- resources ---------------------------------------------------------------------------------
+def _resources(ns) -> int:
+    from motif_ai.runtime.config import ConfigError, load_config
+    from motif_ai.runtime.resources import discover
+    try:
+        config, _ = load_config(os.getcwd(), config_file=ns.config)
+    except ConfigError as exc:
+        raise CliError(str(exc)) from None
+    data = discover().to_dict(config.cpu_reserve)
+    if ns.json:
+        _emit(data)
+        return 0
+    order = ["platform", "cpu_count", "cpus_allowed", "cpu_quota", "cpu_eff", "cpu_reserve",
+             "cpu_permits", "memory_bytes", "memory_source", "pressure"]
+    for key in order:
+        value = data[key]
+        if key == "memory_bytes" and value is not None:
+            value = f"{value} ({value / 2**30:.1f} GiB)"
+        reason = data["unknown"].get(key)
+        print(f"{key:15} {value if value is not None else 'unknown'}"
+              + (f"   ({reason})" if value is None and reason else ""))
+    return 0
+
+
+# -- runs --------------------------------------------------------------------------------------
+def _runs_list(ns) -> int:
+    from motif_ai.runtime.runstore import open_all
+    if ns.limit < 1:
+        raise CliError("--limit must be at least 1")
+    rows: List[Dict[str, Any]] = []
+    for store in open_all(ns.app):
+        try:
+            rows.extend(store.list_runs())
+        finally:
+            store.close()
+    rows.sort(key=lambda r: r["started"], reverse=True)
+    rows = rows[:ns.limit]
+    if ns.json:
+        _emit({"runs": [_public(r) for r in rows]})
+        return 0
+    if not rows:
+        print("no runs recorded")
+        return 0
+    print(f"{'RUN':36}  {'STATUS':11}  {'EXIT':>4}  {'STARTED':19}  APPLICATION")
+    for r in rows:
+        code = "-" if r["exit_code"] is None else r["exit_code"]
+        print(f"{r['run_id']:36}  {r['status']:11}  {code!s:>4}  "
+              f"{_fmt_time(r['started'])}  {r['application_id']}")
+    return 0
+
+
+def _public(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    for key, public in (("argv_redacted", "argv"), ("config_json", "config"),
+                        ("host_json", "host"), ("error_json", "error")):
+        try:
+            out[public] = json.loads(out.pop(key) or "null")
+        except ValueError:
+            out[public] = None
+    return out
+
+
+def _runs_show(ns) -> int:
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        store, row = find_run(ns.run)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise CliError(str(exc)) from None
+    try:
+        nodes = store.ops_summary(row["run_id"], ns.workflow, ns.agent, ns.node)
+    finally:
+        store.close()
+    run = _public(row)
+    if ns.json:
+        _emit({"run": run, "nodes": nodes})
+        return 0
+    print(f"run          {run['run_id']}")
+    print(f"application  {run['application_id']}")
+    print(f"status       {run['status']}   exit {run['exit_code'] if run['exit_code'] is not None else '-'}")
+    print(f"started      {_fmt_time(run['started'])}")
+    print(f"ended        {_fmt_time(run['ended'])}")
+    print(f"argv         {' '.join(run['argv'] or [])}")
+    if run.get("error"):
+        print(f"error        {run['error']['type']}: {run['error']['message']}")
+        print("\n" + run["error"]["traceback"].rstrip())
+    if run["dropped"]:
+        print(f"dropped      {run['dropped']} records")
+    if nodes:
+        print(f"\n{'WORKFLOW':20} {'AGENT':16} {'NODE':16} {'OPS':>5} {'ERR':>4} {'LATENCY_S':>10}")
+        for n in nodes:
+            print(f"{n['workflow_id'] or '-':20} {n['agent_id'] or '-':16} "
+                  f"{n['node_id'] or '-':16} {n['ops']:>5} {n['errors']:>4} {n['latency_s']:>10.3f}")
+    else:
+        print("\nno ops recorded")
+    return 0
+
+
+def _runs_prune(ns) -> int:
+    from motif_ai.runtime.config import ConfigError, load_config
+    from motif_ai.runtime.runstore import open_all
+    try:
+        configured = load_config(os.getcwd())[0].runs_keep     # includes the Agent OS contract
+        from motif_ai.runtime.config import agentos_runs_keep
+        contract = agentos_runs_keep()
+    except ConfigError as exc:
+        raise CliError(str(exc)) from None
+    # With the Agent OS contract, an operator may keep fewer runs but never more.
+    keep = configured if ns.keep is None else (min(ns.keep, contract) if contract else ns.keep)
+    if keep < 1:
+        raise CliError("--keep must be at least 1")
+    removed = 0
+    for store in open_all(ns.app):
+        try:
+            removed += store.prune(keep)
+        finally:
+            store.close()
+    print(f"removed {removed} run(s)")
+    return 0

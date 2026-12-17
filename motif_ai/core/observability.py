@@ -58,6 +58,23 @@ def new_trace_id() -> str:
     return uuid.uuid4().hex
 
 
+_run_trace_id: Optional[str] = None
+
+
+def set_run_trace(trace_id: Optional[str]) -> None:
+    """Make every ``Workflow`` and ``LLMPool`` created from now on share ``trace_id`` (32 hex
+    chars): one trace per application run.  Set by ``motif-ai run`` (runtime spec FR-OBS-01),
+    never by plain Python, where each workflow keeps its own trace.  ``None`` clears it."""
+    global _run_trace_id
+    _run_trace_id = trace_id
+
+
+def component_trace_id() -> str:
+    """The trace ID for a new workflow or pool: the run's, if ``set_run_trace`` set one, else
+    a fresh one.  (Episode IDs keep using ``new_trace_id``: they must stay unique.)"""
+    return _run_trace_id or new_trace_id()
+
+
 def new_span_id() -> str:
     """Generate a 16-hex-char span ID (64-bit, OTEL-compatible)."""
     return uuid.uuid4().hex[:16]
