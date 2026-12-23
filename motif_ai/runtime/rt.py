@@ -79,7 +79,7 @@ def configure(enabled: bool = True, window: int = DEFAULT_WINDOW) -> None:
             new.slots = threading.BoundedSemaphore(window)
         _config = new
     if old.pool is not None:
-        old.pool.shutdown(wait=True)
+        old.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def enabled() -> bool:

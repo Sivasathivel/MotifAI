@@ -34,6 +34,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "name": ("str", None, "MOTIF_AI_NAME"),
     "runtime.parallelism": ("enum", ("on", "off"), "MOTIF_AI_PARALLELISM"),
     "runtime.window": ("int", 1, "MOTIF_AI_WINDOW"),
+    "runtime.include": ("strs", None, None),
+    "runtime.exclude": ("strs", None, None),
     "runtime.max_inflight": ("int", 1, "MOTIF_AI_MAX_INFLIGHT"),
     "runtime.cpu_reserve": ("cpu_reserve", 0, "MOTIF_AI_CPU_RESERVE"),
     "runtime.shutdown_grace_s": ("num", 0, "MOTIF_AI_SHUTDOWN_GRACE_S"),
@@ -65,6 +67,8 @@ class Config:
     name: Optional[str] = None
     parallelism: str = "on"
     window: int = 8
+    include: Tuple[str, ...] = ()          # globs: also transform these files (spec 9.2, FR-INF-01)
+    exclude: Tuple[str, ...] = ()          # globs: never transform these files
     max_inflight: int = 64
     cpu_reserve: Any = "auto"              # "auto" or an int
     shutdown_grace_s: float = 15.0
@@ -101,6 +105,7 @@ class Config:
             "name": self.name,
             "runtime": {
                 "parallelism": self.parallelism, "window": self.window,
+                "include": list(self.include), "exclude": list(self.exclude),
                 "max_inflight": self.max_inflight, "cpu_reserve": self.cpu_reserve,
                 "shutdown_grace_s": self.shutdown_grace_s,
                 "vector_slots": self.vector_slots, "vector_wait": self.vector_wait, "vector_timeout_s": self.vector_timeout_s,
@@ -126,6 +131,7 @@ class Config:
 
 _FIELD_OF_KEY = {
     "name": "name", "runtime.parallelism": "parallelism", "runtime.window": "window",
+    "runtime.include": "include", "runtime.exclude": "exclude",
     "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
     "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",
     "runtime.vector_slots": "vector_slots", "runtime.vector_wait": "vector_wait", "runtime.vector_timeout_s": "vector_timeout_s", "runtime.cpu_permits": "cpu_permits",

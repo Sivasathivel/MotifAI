@@ -1,6 +1,7 @@
 # Python bytecode — machine-specific, auto-generated on import; never commit
 __pycache__/
 *.py[cod]
+*.pyc
 *.pyo
 *.pyd
 

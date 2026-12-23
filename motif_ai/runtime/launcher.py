@@ -98,6 +98,44 @@ def _apply_limits(config: Config, resources: Resources) -> None:
               "%d CPU(s) busy at launch", threads, slots, config.vector_wait, permits, busy)
 
 
+def _start_parallelism(config: Config, root: str, script: str):
+    """Tier S1 (spec 9.2): transform the application and let calls start early.  Returns the
+    hook, or ``None`` when parallelism is off or cannot work."""
+    if config.parallelism != "on":
+        return None
+    if config.agent_fifo != "on":
+        log.warning("parallelism is on but agent_fifo is off: calls to one agent would not keep "
+                    "their order, so calls are not started early")
+        return None
+    from motif_ai.core.datadir import data_dir
+    from motif_ai.runtime import rt
+    from motif_ai.runtime.importhook import ApplicationHook
+    hook = ApplicationHook(root, script, config.include, config.exclude,
+                           os.path.join(data_dir(), "transform-cache"))
+    rt.configure(True, config.window)
+    hook.install()
+    global _hook
+    _hook = hook
+    return hook
+
+
+_hook = None
+
+
+def _stop_parallelism(hook, store, run_id: str) -> None:
+    global _hook
+    hook = hook or _hook
+    _hook = None
+    if hook is None:
+        return
+    from motif_ai.runtime import rt
+    hook.uninstall()
+    try:
+        rt.configure(False)
+    finally:
+        store.set_run_note(run_id, "transform", hook.summary())
+
+
 def _reset_limits() -> None:
     """Give back every SDK setting :func:`_apply_limits` changed (the end of a run)."""
     configure_provider_limits(None)
@@ -307,6 +345,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
+    hook = None
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     fault_file = None
@@ -320,9 +359,13 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         fault_file = _enable_faulthandler(store, identity.run_id)
         sys.argv = [script, *args]
         sys.path.insert(0, os.path.dirname(script))
+        hook = _start_parallelism(config, root, script)
         store.set_status(identity.run_id, "inprogress")
         log.info("application started")
-        runpy.run_path(script, run_name="__main__")
+        if hook is not None:
+            hook.run_script(script)
+        else:
+            runpy.run_path(script, run_name="__main__")
     except SystemExit as exc:
         code = _exit_code(exc.code)
         status = "completed" if code == 0 else "failed"
@@ -337,6 +380,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         error = {"type": type(exc).__qualname__, "message": str(exc),
                  "traceback": "".join(traceback.format_exception(type(exc), exc, trimmed))}
     finally:
+        _stop_parallelism(hook, store, identity.run_id)
         signals.restore()
         set_run_trace(None)
         _reset_limits()
