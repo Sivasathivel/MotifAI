@@ -48,7 +48,7 @@ def test_run_is_recorded(tmp_path):
     out = json.loads(_run(["-m", "motif_ai", "runs", "list", "--json"]).stdout)
     run = out["runs"][0]
     assert out["schema"] == 1 and run["status"] == "failed" and run["exit_code"] == 4
-    assert run["argv"][1:] == ["x", "--token=<redacted>"] and run["application_id"] == "app.py"
+    assert run["argv"][1:] == ["x", "--token=[REDACTED:argument]"] and run["application_id"] == "app.py"
     assert run["code_hash"] and run["host"]["pid"]
 
 
@@ -279,3 +279,69 @@ def test_clean_run_leaves_no_fault_file(tmp_path):
     _run(["-m", "motif_ai", "run", str(tmp_path / "ok.py")])
     folder = runstore.runs_dir()
     assert not [f for f in os.listdir(folder) if f.endswith(".fault")]
+
+
+def test_config_limits_reach_the_sdk_during_the_run(tmp_path):
+    """[runtime] max_inflight sizes the executors; [runtime.providers] sets the endpoint limits."""
+    (tmp_path / "motif-ai.toml").write_text(textwrap.dedent("""
+        schema = 1
+        [runtime]
+        max_inflight = 7
+        vector_slots = 3
+        vector_wait = "off"
+        vector_timeout_s = 0.8
+        cpu_permits = 2
+        tool_loop_lag_warn_s = 0.25
+        episode_concurrency = "off"
+        embedder_threads = 2
+        agent_fifo_timeout_s = 30
+        agent_fifo_on_timeout = "raise"
+        [runtime.providers."http://provider.test"]
+        max_concurrency = 3
+    """))
+    script = tmp_path / "app.py"
+    script.write_text(textwrap.dedent("""
+        from motif_ai.core.executor import executor_sizes
+        from motif_ai.core.permits import provider_limits
+        from motif_ai.core import embedding, memory
+        from motif_ai.core.agent_fifo import agent_fifo_settings
+        from motif_ai.core.cpu_permits import cpu_permit_settings
+        from motif_ai.core import tool_runtime
+        from motif_ai.core.episode import episode_concurrency
+        slots = memory._shared_query_slots._value
+        print(executor_sizes(), provider_limits(), slots, embedding._embedder_threads,
+              memory._wait_for_slot_default, memory._vector_timeout_floor, agent_fifo_settings(), cpu_permit_settings()['count'], tool_runtime._lag_warn_s, episode_concurrency())
+    """))
+    env = dict(os.environ, MOTIF_AI_DATA_DIR=str(tmp_path / "data"))
+    out = _run(["-m", "motif_ai", "run", str(script)], cwd=str(tmp_path), env=env)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == (
+        "{'model': 7, 'work': 7} {'http://provider.test': 3} 3 2 False 0.8 "
+        "{'enabled': True, 'timeout_s': 30.0, 'on_timeout': 'raise'} 2 0.25 "
+        "{'enabled': False, 'max_workers': 7}")
+
+
+def test_episode_rounds_run_concurrently_under_the_runtime_by_default_and_not_in_plain_mode(tmp_path):
+    (tmp_path / "motif-ai.toml").write_text("schema = 1\n[runtime]\nmax_inflight = 5\n")
+    script = tmp_path / "app.py"
+    script.write_text("from motif_ai.core.episode import episode_concurrency\n"
+                      "print(episode_concurrency())\n")
+    env = dict(os.environ, MOTIF_AI_DATA_DIR=str(tmp_path / "data"))
+    out = _run(["-m", "motif_ai", "run", str(script)], cwd=str(tmp_path), env=env)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "{'enabled': True, 'max_workers': 5}"
+    plain = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                           cwd=str(tmp_path), env=env, timeout=60)
+    assert plain.stdout.strip() == "{'enabled': False, 'max_workers': 0}"
+
+
+def test_vector_search_waits_for_a_slot_under_the_runtime_by_default_and_not_in_plain_mode(tmp_path):
+    (tmp_path / "motif-ai.toml").write_text("schema = 1\n")
+    script = tmp_path / "app.py"
+    script.write_text("from motif_ai.core import memory\n"
+                      "print(memory.vector_search_settings()['wait'])\n")
+    env = dict(os.environ, MOTIF_AI_DATA_DIR=str(tmp_path / "data"))
+    under = _run(["-m", "motif_ai", "run", str(script)], cwd=str(tmp_path), env=env)
+    plain = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                           cwd=str(tmp_path), env=env, timeout=60)
+    assert under.stdout.strip() == "True" and plain.stdout.strip() == "False"

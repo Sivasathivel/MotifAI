@@ -1,0 +1,419 @@
+"""Static analysis of application code for Tier S1 (spec 9.2): where a managed call could start
+early and where its result is first needed.  Nothing here runs or imports the analysed code, and
+nothing here changes it: the result is a report (``motif-ai explain``), and, later, the input of
+the transformer.
+
+Scope of version 1 (decided with the project owner):
+
+* Only ``name = X.send(...)``, ``name = X.call(...)``, ``name = X.execute(...)`` and the same
+  followed by ``.content``, as statements of the body of a plain ``def`` (also a method or a
+  nested function).  ``send_async``, ``stream`` and ``stream_async`` are never started early.
+  Every other managed call stays where it is and waits for what is pending.
+* A compound statement (``if``, ``for``, ``while``) is one unit: it never starts a call early, it
+  waits for what it reads, and it is a barrier if it holds a barrier construct.
+* Anything that is not modelled is a barrier.  A function that cannot be modelled at all
+  (``async def``, a generator) is refused whole, with the reason.
+
+The rules, per statement in order, with ``pending`` the names whose call has started:
+
+1. The statement is a barrier (``return``, ``raise``, ``assert``, ``try``, ``with``, ``del``,
+   ``global``, ``nonlocal``, ``match``, ``yield``, ``await``, ``exec``/``eval``/``locals``/
+   ``vars``/``globals``/``compile``, a call of a memory-inspection API, or a managed call that is
+   not started early): wait for everything pending, then run it.
+2. Otherwise it waits for each pending name it reads, rebinds, or captures in a nested function.
+3. It also waits for everything if it may change an object that a pending call was given as an
+   argument (a method call on it, passing it to a call, assigning into it, ``+=`` on it).  For
+   ``send`` only ``refs=`` counts: its two other arguments are strings.
+4. A started call is waited for at the end of the function.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List, Optional, Set, Tuple
+
+DEFERRABLE = frozenset({"send", "call", "execute"})
+NOT_DEFERRABLE = frozenset({"send_async", "stream", "stream_async"})
+MANAGED = DEFERRABLE | NOT_DEFERRABLE
+MEMORY_INSPECTION = frozenset({"get_history", "get_memory_state", "memory_graph", "memory_health",
+                               "latest_node", "dump", "remember", "clear_history",
+                               "run_maintenance"})
+UNMODELLED_CALLS = frozenset({"exec", "eval", "locals", "vars", "globals", "compile"})
+OPT_OUT_DECORATORS = frozenset({"sequential"})
+
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_COMPOUND = (ast.If, ast.For, ast.While)
+
+
+@dataclass
+class Site:
+    """A managed call found in the source."""
+    line: int
+    col: int
+    method: str
+    target: Optional[str] = None          # the name the result is assigned to
+    attribute: Optional[str] = None       # "content" for ``... .content``
+    deferred: bool = False
+    reason: str = ""                      # why it is not deferred
+    waited_at: Optional[int] = None       # line where its result is first needed
+    wait_reason: str = ""                 # "read of v", "barrier: try", "end of function", ...
+    overlapped: bool = False              # another call was started while this one ran
+
+    def to_dict(self) -> Dict[str, object]:
+        return {k: v for k, v in self.__dict__.items() if v not in (None, "", False) or k in
+                ("deferred",)}
+
+
+@dataclass
+class Barrier:
+    line: int
+    kind: str
+    reason: str
+    waits_for: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FunctionReport:
+    qualname: str
+    line: int
+    status: str                           # "analysed", "refused" or "opted-out"
+    reason: str = ""
+    sites: List[Site] = field(default_factory=list)
+    barriers: List[Barrier] = field(default_factory=list)
+
+    @property
+    def deferred(self) -> int:
+        return sum(1 for s in self.sites if s.deferred)
+
+    @property
+    def overlapped(self) -> int:
+        return sum(1 for s in self.sites if s.overlapped)
+
+
+@dataclass
+class ModuleReport:
+    path: str
+    functions: List[FunctionReport] = field(default_factory=list)
+    module_sites: List[Site] = field(default_factory=list)
+    error: str = ""
+
+    def sites(self) -> List[Site]:
+        return self.module_sites + [s for f in self.functions for s in f.sites]
+
+    def totals(self) -> Dict[str, int]:
+        sites = self.sites()
+        return {"functions": len(self.functions),
+                "refused": sum(1 for f in self.functions if f.status == "refused"),
+                "opted_out": sum(1 for f in self.functions if f.status == "opted-out"),
+                "sites": len(sites), "deferred": sum(1 for s in sites if s.deferred),
+                "overlapped": sum(1 for s in sites if s.overlapped)}
+
+
+# -- small helpers ------------------------------------------------------------------------------
+def _walk(node: ast.AST, into_scopes: bool = True) -> Iterator[ast.AST]:
+    """``ast.walk``, optionally not entering the bodies of nested functions, lambdas and classes
+    (the node itself is always visited)."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        if not into_scopes and current is node and isinstance(node, _SCOPES):
+            continue                      # a scope's own body belongs to that scope
+        for child in ast.iter_child_nodes(current):
+            if into_scopes or not isinstance(child, _SCOPES):
+                stack.append(child)
+
+
+def _managed_call(node: ast.AST) -> Optional[Tuple[ast.Call, str]]:
+    """``(call, method)`` if ``node`` is ``X.<managed>(...)``."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr in MANAGED:
+        return node, node.func.attr
+    return None
+
+
+def _deferrable_assign(stmt: ast.stmt) -> Optional[Tuple[ast.Call, str, Optional[str], str]]:
+    """``(call, method, attribute, target)`` for ``name = X.send(...)`` (and ``.content``)."""
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 \
+            or not isinstance(stmt.targets[0], ast.Name):
+        return None
+    value, attribute = stmt.value, None
+    if isinstance(value, ast.Attribute) and value.attr == "content":
+        value, attribute = value.value, "content"
+    found = _managed_call(value)
+    if found is None or found[1] not in DEFERRABLE:
+        return None
+    call = found[0]
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None                       # *args / **kwargs: not modelled
+    return call, found[1], attribute, stmt.targets[0].id
+
+
+def _names(node: ast.AST, ctx) -> Set[str]:
+    return {n.id for n in _walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ctx)}
+
+
+def _touched(stmt: ast.stmt) -> Set[str]:
+    """Every name the statement reads, rebinds or deletes, nested scopes included (a closure
+    that mentions a name counts as touching it where it is defined)."""
+    names = {n.id for n in _walk(stmt) if isinstance(n, ast.Name)}
+    for n in _walk(stmt):                 # names bound by other statements
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            names.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            names.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            names.update(n.names)
+    return names
+
+
+def _argument_names(call: ast.Call, method: str) -> Set[str]:
+    """Names of the objects a started call was given and might still be reading.  ``send`` takes
+    two strings (immutable, and read when the call is made), so only its ``refs`` can change
+    underneath it; ``call`` and ``execute`` take anything."""
+    if method == "send":
+        arguments = [k.value for k in call.keywords if k.arg == "refs"]
+    else:
+        arguments = list(call.args) + [k.value for k in call.keywords]
+    names: Set[str] = set()
+    for arg in arguments:
+        names |= {n.id for n in _walk(arg) if isinstance(n, ast.Name)}
+    return names
+
+
+def _may_change(stmt: ast.stmt, names: Set[str], exempt: Optional[ast.Call] = None) -> Optional[str]:
+    """A name in ``names`` that the statement may change in place, or ``None``.  ``exempt`` is a
+    managed call that is itself started early: it only reads its arguments."""
+    if not names:
+        return None
+    for n in _walk(stmt):
+        if n is exempt:
+            continue
+        if isinstance(n, ast.Call):
+            func = n.func
+            while isinstance(func, (ast.Attribute, ast.Subscript)):
+                func = func.value                      # a.b.c(...) acts on a
+            candidates = [func] if isinstance(func, ast.Name) else []
+            candidates += [a for a in list(n.args) + [k.value for k in n.keywords]
+                           if isinstance(a, ast.Name)]
+            for c in candidates:
+                if c.id in names:
+                    return c.id
+        elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            base = n
+            while isinstance(base, (ast.Attribute, ast.Subscript)):
+                base = base.value
+            if isinstance(base, ast.Name) and base.id in names:
+                return base.id
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id in names:
+            return n.target.id
+    return None
+
+
+def _barrier_kind(stmt: ast.stmt) -> Optional[Tuple[str, str]]:
+    """``(kind, reason)`` if the statement is a barrier by itself."""
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None                       # defining a function runs none of its body
+    if isinstance(stmt, ast.ClassDef):
+        return "unmodelled", "a class body runs where it is defined"
+    simple = {ast.Return: "return", ast.Raise: "raise", ast.Assert: "assert", ast.Try: "try",
+              ast.With: "with", ast.AsyncWith: "with", ast.Delete: "del", ast.Global: "global",
+              ast.Nonlocal: "nonlocal"}
+    for node_type, kind in simple.items():
+        if isinstance(stmt, node_type):
+            return kind, f"{kind} ends or changes what may be pending"
+    if hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+        return "try", "try ends or changes what may be pending"
+    if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+        return "unmodelled", "match statement is not modelled"
+    for n in _walk(stmt, into_scopes=False):
+        if n is stmt:
+            continue
+        for node_type, kind in simple.items():
+            if isinstance(n, node_type):
+                return kind, f"{kind} inside the statement"
+        if hasattr(ast, "TryStar") and isinstance(n, ast.TryStar):
+            return "try", "try inside the statement"
+        if hasattr(ast, "Match") and isinstance(n, ast.Match):
+            return "unmodelled", "match statement is not modelled"
+        if isinstance(n, (ast.Yield, ast.YieldFrom)):
+            return "yield", "yield inside the statement"
+        if isinstance(n, (ast.Await, ast.AsyncFor)):
+            return "await", "await inside the statement"
+    for n in _walk(stmt, into_scopes=False):
+        if isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name) and n.func.id in UNMODELLED_CALLS:
+                return "unmodelled", f"{n.func.id}() can see or change any name"
+            if isinstance(n.func, ast.Attribute) and n.func.attr in MEMORY_INSPECTION:
+                return "memory-inspection", f".{n.func.attr}() reads or changes the memory a " \
+                                            "pending call is using"
+    return None
+
+
+def _is_opted_out(node: ast.AST) -> bool:
+    for decorator in getattr(node, "decorator_list", []):
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if name in OPT_OUT_DECORATORS:
+            return True
+    return False
+
+
+# -- one function -------------------------------------------------------------------------------
+class _Pending:
+    __slots__ = ("site", "args")
+
+    def __init__(self, site: Site, args: Set[str]) -> None:
+        self.site, self.args = site, args
+
+
+def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
+    report = FunctionReport(qualname=qualname, line=node.lineno, status="analysed")
+    if _is_opted_out(node):
+        report.status, report.reason = "opted-out", "decorated with @sequential"
+    elif isinstance(node, ast.AsyncFunctionDef):
+        report.status, report.reason = "refused", "async function (not transformed in this version)"
+    elif any(isinstance(n, (ast.Yield, ast.YieldFrom))
+             for stmt in node.body for n in _walk(stmt, into_scopes=False)):
+        report.status, report.reason = "refused", "generator function"
+    if report.status != "analysed":
+        for stmt in node.body:                       # still report where the calls are
+            for n in _walk(stmt, into_scopes=False):
+                found = _managed_call(n)
+                if found:
+                    report.sites.append(Site(n.lineno, n.col_offset, found[1], reason=report.reason))
+        return report
+
+    pending: Dict[str, _Pending] = {}
+
+    def settle(name: str, line: int, why: str) -> None:
+        item = pending.pop(name)
+        item.site.waited_at, item.site.wait_reason = line, why
+
+    def settle_all(line: int, why: str) -> List[str]:
+        names = list(pending)
+        for name in names:
+            settle(name, line, why)
+        return names
+
+    for stmt in node.body:
+        barrier = _barrier_kind(stmt)
+        assign = None if barrier else _deferrable_assign(stmt)
+        calls = [] if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else [
+            c for c in (_managed_call(n) for n in _walk(stmt, into_scopes=False)) if c]
+        line = stmt.lineno
+        if barrier is None and assign is None and calls:
+            kinds = ", ".join(sorted({m for _, m in calls}))
+            nested = isinstance(stmt, _COMPOUND)
+            why = ("inside a compound statement" if nested
+                   else "not a plain `name = call` assignment")
+            for call, method in calls:
+                report.sites.append(Site(call.lineno, call.col_offset, method,
+                                         reason=f"{method}: {why}" if method in DEFERRABLE
+                                         else f"{method} is not started early"))
+            barrier = ("managed-call", f"{kinds} call that is not started early: it runs where it "
+                                       "is, after the pending calls")
+        elif barrier is not None:
+            for call, method in calls:
+                report.sites.append(Site(call.lineno, call.col_offset, method,
+                                         reason=f"{method}: in a statement that is a barrier "
+                                                f"({barrier[0]})"))
+        if barrier is not None:
+            waited = settle_all(line, f"barrier: {barrier[0]}")
+            report.barriers.append(Barrier(line, barrier[0], barrier[1], waited))
+            continue
+        touched = _touched(stmt)
+        for name in [n for n in pending if n in touched]:
+            settle(name, line, f"read of {name}")
+        changed = _may_change(stmt, set().union(*[p.args for p in pending.values()])
+                              if pending else set(), assign[0] if assign else None)
+        if changed:
+            waited = settle_all(line, f"{changed} may change while a call uses it")
+            report.barriers.append(Barrier(line, "mutation", f"{changed} is an argument of a "
+                                           "pending call and may change here", waited))
+        if assign is not None:
+            call, method, attribute, target = assign
+            for other in pending.values():
+                other.site.overlapped = True
+            site = Site(call.lineno, call.col_offset, method, target=target, attribute=attribute,
+                        deferred=True)
+            if pending:
+                site.overlapped = True
+            report.sites.append(site)
+            pending[target] = _Pending(site, _argument_names(call, method))
+    end = node.end_lineno or node.lineno
+    settle_all(end, "end of function")
+    return report
+
+
+# -- one module ---------------------------------------------------------------------------------
+def analyse_source(source: str, path: str = "<string>") -> ModuleReport:
+    """Analyse Python ``source``.  Never raises: a file that cannot be parsed is reported."""
+    report = ModuleReport(path=path)
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, ValueError) as exc:
+        report.error = f"{type(exc).__name__}: {exc}"
+        return report
+
+    def visit(body: List[ast.stmt], prefix: str) -> None:
+        for stmt in body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = f"{prefix}{stmt.name}"
+                report.functions.append(_analyse_function(stmt, name))
+                visit(stmt.body, f"{name}.<locals>.")
+            elif isinstance(stmt, ast.ClassDef):
+                visit(stmt.body, f"{prefix}{stmt.name}.")
+            else:
+                for child in ast.iter_child_nodes(stmt):      # defs inside if/try/with blocks
+                    if isinstance(child, ast.stmt):
+                        visit([child], prefix)
+
+    def module_level_sites(body: List[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                module_level_sites(stmt.body)
+                continue
+            for n in _walk(stmt, into_scopes=False):
+                found = _managed_call(n)
+                if found:
+                    report.module_sites.append(Site(n.lineno, n.col_offset, found[1],
+                                                    reason="module-level code is not transformed"))
+
+    visit(tree.body, "")
+    module_level_sites(tree.body)
+    report.functions.sort(key=lambda f: f.line)
+    return report
+
+
+def analyse_file(path: str) -> ModuleReport:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+        source = data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return ModuleReport(path=path, error=f"{type(exc).__name__}: {exc}")
+    return analyse_source(source, path)
+
+
+SKIP_DIRS = frozenset({"__pycache__", "site-packages", "node_modules", "build", "dist"})
+
+
+def python_files(path: str) -> List[str]:
+    """A file, or the ``.py`` files under a folder, leaving out hidden folders, virtualenvs
+    (a folder with ``pyvenv.cfg``), ``site-packages`` and build output."""
+    if os.path.isfile(path):
+        return [path]
+    found: List[str] = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")
+                         and not os.path.exists(os.path.join(root, d, "pyvenv.cfg"))
+                         and not d.endswith(".egg-info"))
+        found.extend(os.path.join(root, f) for f in sorted(files) if f.endswith(".py"))
+    return found

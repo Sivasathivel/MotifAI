@@ -12,7 +12,6 @@ subclassing.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 import time
@@ -21,6 +20,8 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Union
 
 import requests
 
+from motif_ai.core.executor import offload_model
+from motif_ai.core.permits import provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError
 
 # Observability is imported lazily-ish to avoid a circular import:
@@ -159,6 +160,8 @@ class LLM:
         hooks = [h for h in (self._observability, call.hook if call else None) if h is not None]
         if len(hooks) == 2 and hooks[0] is hooks[1]:
             hooks.pop()
+        elif len(hooks) == 2 and hooks[0] is getattr(hooks[1], "primary", None):
+            hooks.pop(0)                        # the call's hook already includes this LLM's
         return (hooks, trace_id or (call.trace_id if call else ""),
                 span_id or (call.span_id if call else ""), call)
 
@@ -235,7 +238,12 @@ class LLM:
     # Core HTTP
     # ------------------------------------------------------------------
 
-    def _post(
+    def _post(self, *args: Any, **kwargs: Any) -> Union[str, ToolCallMessage]:
+        """:meth:`_send` under the provider's concurrency limit, if one is set."""
+        with provider_permit(self.endpoint):
+            return self._send(*args, **kwargs)
+
+    def _send(
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[ToolSchema]] = None,
@@ -443,6 +451,14 @@ class LLM:
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
     ) -> Generator[str, None, None]:
+        """:meth:`_stream_send` under the provider's concurrency limit.  The permit is held
+        until the stream is exhausted or closed."""
+        with provider_permit(self.endpoint):
+            yield from self._stream_send(messages, **kwargs)
+
+    def _stream_send(
+        self, messages: List[Dict[str, Any]], **kwargs: Any
+    ) -> Generator[str, None, None]:
         hooks, trace_id, span_id, call = self._hooks("", "")
         payload: Dict[str, Any] = {
             "model": self.model,
@@ -594,7 +610,7 @@ class LLM:
         **kwargs: Any,
     ) -> Union[Message, ToolCallMessage]:
         """Async variant of :meth:`chat`; runs in a thread pool."""
-        return await asyncio.to_thread(self.chat, messages, tools, **kwargs)
+        return await offload_model(self.chat, messages, tools, **kwargs)
 
 
 class CustomLLM:
@@ -650,4 +666,4 @@ class CustomLLM:
         tools: Optional[List[ToolSchema]] = None,
         **kwargs: Any,
     ) -> Message:
-        return await asyncio.to_thread(self.chat, messages, tools, **kwargs)
+        return await offload_model(self.chat, messages, tools, **kwargs)

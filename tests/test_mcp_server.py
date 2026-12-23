@@ -255,3 +255,126 @@ class TestPackageExport:
         from motif_ai import WorkflowMCPServer as Cls
         from motif_ai.core.mcp_server import WorkflowMCPServer as Src
         assert Cls is Src
+
+
+# ---------------------------------------------------------------------------
+# FR-SEC-02: SSE on a non-loopback host needs an access token
+# ---------------------------------------------------------------------------
+
+class TestSseBindSecurity:
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"])
+    def test_loopback_hosts_need_no_token(self, wf, host):
+        assert WorkflowMCPServer(wf, host=host).sse_app() is not None
+
+    @pytest.mark.parametrize("host", ["0.0.0.0", "::", "", "192.168.1.5", "example.com"])
+    def test_other_hosts_are_refused_without_a_token(self, wf, host, monkeypatch):
+        from motif_ai.core.exceptions import MotifError
+        monkeypatch.delenv("MOTIF_MCP_TOKEN", raising=False)
+        server = WorkflowMCPServer(wf, host=host)       # building it (stdio use) is allowed
+        with pytest.raises(MotifError, match="access token"):
+            server.sse_app()
+        with pytest.raises(MotifError):
+            server.serve_sse()
+
+    @pytest.mark.asyncio
+    async def test_serve_sse_async_is_refused_too(self, wf, monkeypatch):
+        from motif_ai.core.exceptions import MotifError
+        monkeypatch.delenv("MOTIF_MCP_TOKEN", raising=False)
+        with pytest.raises(MotifError):
+            await WorkflowMCPServer(wf, host="0.0.0.0").serve_sse_async()
+
+    def test_stdio_is_not_affected_by_the_host(self, wf, monkeypatch):
+        monkeypatch.delenv("MOTIF_MCP_TOKEN", raising=False)
+        server = WorkflowMCPServer(wf, host="0.0.0.0")
+        with patch.object(server.mcp, "run") as run:
+            server.serve_stdio()
+        run.assert_called_once_with(transport="stdio")
+
+    def test_a_token_allows_another_host_and_is_enforced(self, wf):
+        from starlette.testclient import TestClient
+        app = WorkflowMCPServer(wf, host="0.0.0.0", access_token="s3cret").sse_app()
+        client = TestClient(app)
+        assert client.post("/messages/").status_code == 401
+        assert client.post("/messages/", headers={"Authorization": "Bearer nope"}).status_code == 401
+        assert client.post("/messages/", headers={"Authorization": "s3cret"}).status_code == 401
+        ok = client.post("/messages/", headers={"Authorization": "Bearer s3cret"})
+        assert ok.status_code != 401
+
+    def test_the_token_can_come_from_the_environment(self, wf, monkeypatch):
+        monkeypatch.setenv("MOTIF_MCP_TOKEN", "from-env")
+        server = WorkflowMCPServer(wf, host="0.0.0.0")
+        assert server.sse_app() is not None
+
+    def test_a_token_on_loopback_is_enforced_too(self, wf):
+        from starlette.testclient import TestClient
+        client = TestClient(WorkflowMCPServer(wf, access_token="t").sse_app())
+        assert client.post("/messages/").status_code == 401
+
+    def test_insecure_bind_must_be_asked_for(self, wf, monkeypatch):
+        monkeypatch.delenv("MOTIF_MCP_TOKEN", raising=False)
+        server = WorkflowMCPServer(wf, host="0.0.0.0", allow_insecure_bind=True)
+        assert server.sse_app() is not None
+        with patch.object(server.mcp, "run") as run:
+            server.serve_sse()
+        run.assert_called_once_with(transport="sse")
+
+    def test_serving_with_a_token_goes_through_the_guarded_app(self, wf):
+        server = WorkflowMCPServer(wf, host="0.0.0.0", access_token="t")
+        fake = MagicMock()
+        with patch.object(server, "_uvicorn_server", return_value=fake):
+            server.serve_sse()
+        fake.run.assert_called_once()
+
+
+class TestGuardEdges:
+    @pytest.mark.asyncio
+    async def test_non_http_scopes_pass_through_untouched(self):
+        from motif_ai.core.mcp_server import _BearerToken
+        seen = []
+
+        async def app(scope, receive, send):
+            seen.append(scope["type"])
+
+        await _BearerToken(app, "t")({"type": "lifespan"}, None, None)
+        assert seen == ["lifespan"]
+
+    @pytest.mark.asyncio
+    async def test_a_request_with_no_authorization_header_is_refused(self):
+        from motif_ai.core.mcp_server import _BearerToken
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        async def app(*a):
+            raise AssertionError("must not be reached")
+
+        await _BearerToken(app, "t")({"type": "http", "headers": []}, None, send)
+        assert sent[0]["status"] == 401
+
+    def test_the_guard_is_case_insensitive_about_the_scheme_and_exact_about_the_token(self, wf):
+        from starlette.testclient import TestClient
+        client = TestClient(WorkflowMCPServer(wf, access_token="abc").sse_app())
+        assert client.post("/messages/", headers={"Authorization": "bearer abc"}).status_code != 401
+        assert client.post("/messages/", headers={"Authorization": "Bearer abcd"}).status_code == 401
+        assert client.post("/messages/", headers={"Authorization": "Bearer ab"}).status_code == 401
+        assert client.post("/messages/", headers={"Authorization": "Bearer "}).status_code == 401
+
+    def test_the_uvicorn_server_is_built_for_the_host_and_port(self, wf):
+        server = WorkflowMCPServer(wf, host="0.0.0.0", port=9123, access_token="t")
+        built = server._uvicorn_server()
+        assert built.config.host == "0.0.0.0" and built.config.port == 9123
+
+    @pytest.mark.asyncio
+    async def test_serve_sse_async_with_a_token_serves_the_guarded_app(self, wf):
+        server = WorkflowMCPServer(wf, host="0.0.0.0", access_token="t")
+        fake = MagicMock()
+        fake.serve = AsyncMock()
+        with patch.object(server, "_uvicorn_server", return_value=fake):
+            await server.serve_sse_async()
+        fake.serve.assert_awaited_once()
+
+    @pytest.mark.parametrize("host", ["fe80::1%lo0", "10.0.0.1", "0:0:0:0:0:0:0:1", "LOCALHOST"])
+    def test_host_forms(self, host):
+        from motif_ai.core.mcp_server import is_loopback_host
+        assert is_loopback_host(host) == (host in ("0:0:0:0:0:0:0:1", "LOCALHOST"))

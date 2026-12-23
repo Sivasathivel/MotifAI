@@ -33,6 +33,13 @@ def comparable(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
                        ("memory_bytes", lambda m: (m.get("resources") or {}).get("memory_bytes"))):
         if get(a) != get(b):
             problems.append(f"different {label}: {get(a)} vs {get(b)}")
+    # The slots and threads in force change the numbers; a result without the record (taken
+    # before it existed) is not held against the other.
+    ta, tb = a.get("tuning"), b.get("tuning")
+    if ta and tb:
+        for key in ("vector_search", "embedder_threads", "cpu_permits"):
+            if ta.get(key) != tb.get(key):
+                problems.append(f"different {key}: {ta.get(key)} vs {tb.get(key)}")
     return problems
 
 

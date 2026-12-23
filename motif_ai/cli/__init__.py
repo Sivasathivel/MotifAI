@@ -30,6 +30,10 @@ def _build_parser() -> argparse.ArgumentParser:
     res.add_argument("--json", action="store_true")
     res.add_argument("--config", metavar="FILE")
 
+    exp = sub.add_parser("explain", help="where calls could overlap, and what stops them (static)")
+    exp.add_argument("path", metavar="PATH", help="a Python file, or a folder of them")
+    exp.add_argument("--json", action="store_true")
+
     runs = sub.add_parser("runs", help="run history")
     parser.set_defaults(runs_parser=runs)
     runs_sub = runs.add_subparsers(dest="runs_command", metavar="{list,show,prune}")

@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 import apsw
 
 from motif_ai.core.embedding import Embedder, default_embedder
+from motif_ai.core.thread_count import track
 from motif_ai.core.exceptions import MemoryStoreError
 from motif_ai.core.journal import Journal
 
@@ -1012,6 +1013,57 @@ class RetryPolicy:
         return min(self.max_delay, self.initial_delay * (2 ** (failed_attempts - 1)))
 _WARNING_INTERVAL = 60.0  # seconds between repeats of the same warning
 _MAX_PARALLEL_QUERIES = 4
+
+# Process-wide vector-search settings (MEMCHG-1), set by ``configure_vector_search``.  The
+# defaults are the original behaviour: each store has its own 4 slots, and a search that finds
+# none free is answered from keywords only.
+_vector_lock = threading.Lock()
+_shared_query_slots: Optional[threading.BoundedSemaphore] = None
+_shared_query_slots_size: Optional[int] = None
+_wait_for_slot_default = False
+_vector_timeout_floor: Optional[float] = None    # seconds; stores wait at least this long
+
+
+def vector_search_settings() -> Dict[str, Any]:
+    """The vector-search policy new stores get: ``slots`` is the size of the pool shared by all
+    stores, or ``None`` for the original 4 slots per store; ``wait`` is whether a search queues."""
+    with _vector_lock:
+        return {"slots": _shared_query_slots_size, "wait": _wait_for_slot_default,
+                "per_store_slots": _MAX_PARALLEL_QUERIES, "timeout_floor": _vector_timeout_floor}
+
+
+def configure_vector_search(slots: Optional[int] = None, wait: bool = False,
+                            timeout_floor: Optional[float] = None) -> None:
+    """Set the vector-search policy for stores created after this call.
+
+    ``slots`` is the most vector searches that run at once, *shared by every store of the
+    process* (one pool of CPUs serves them all); ``None`` restores one private set of 4 slots per
+    store.  ``wait`` makes a search that finds no free slot wait for one, within its
+    ``vector_timeout``, instead of falling back to keywords at once.  Calling it with no
+    arguments restores the original behaviour.
+
+    ``timeout_floor`` (seconds) raises the ``vector_timeout`` of new stores to at least this: a
+    search that queues for a slot spends part of its timeout waiting, so the original 0.15 s is
+    too tight once searches overlap.  A store that has no timeout (``None``) or a longer one keeps
+    it; ``None`` leaves every timeout as the application set it.
+    """
+    global _shared_query_slots, _shared_query_slots_size, _wait_for_slot_default
+    global _vector_timeout_floor
+    if timeout_floor is not None and (isinstance(timeout_floor, bool)
+                                      or not isinstance(timeout_floor, (int, float))
+                                      or timeout_floor <= 0):
+        raise ValueError(f"timeout_floor must be a positive number or None, got {timeout_floor!r}")
+    if slots is not None and (not isinstance(slots, int) or isinstance(slots, bool) or slots < 1):
+        raise ValueError(f"slots must be a positive integer or None, got {slots!r}")
+    with _vector_lock:
+        _shared_query_slots = None if slots is None else threading.BoundedSemaphore(slots)
+        _shared_query_slots_size = slots
+        _wait_for_slot_default = bool(wait)
+        _vector_timeout_floor = None if timeout_floor is None else float(timeout_floor)
+
+
+class _SlotTimeout(Exception):
+    """A vector search gave up waiting for a free slot."""
 _QUERY_CACHE_SIZE = 128
 DEFAULT_EMBEDDING_QUEUE_SIZE = 1000   # messages
 _EMBED_RETRY_DELAY = 0.2               # seconds, times the number of the retry
@@ -1041,7 +1093,8 @@ class _VectorQuery:
 
     def _run(self, work: Callable[[], List[MessageRecord]]) -> None:
         try:
-            self.result = work()
+            with track("vector_query"):
+                self.result = work()
         except Exception as exc:
             self.error = exc
         finally:
@@ -1132,6 +1185,8 @@ class MemoryStore:
         fsync: str = "never",
         embedding_queue_size: Optional[int] = DEFAULT_EMBEDDING_QUEUE_SIZE,
         embedding_retries: int = 2,
+        vector_slots: Optional[int] = None,
+        wait_for_slot: Optional[bool] = None,
     ) -> None:
         if embedding_queue_size is not None and embedding_queue_size < 1:
             raise ValueError("embedding_queue_size must be at least 1, or None for no limit")
@@ -1171,7 +1226,10 @@ class MemoryStore:
                     self._journal.close()
                 self.backend.close()
                 raise
-        self.vector_timeout = vector_timeout
+        with _vector_lock:
+            floor = _vector_timeout_floor
+        self.vector_timeout = vector_timeout if vector_timeout is None or floor is None \
+            else max(vector_timeout, floor)
         self._warned: Dict[str, Tuple[float, int]] = {}
         self._owned_embedder: Any = None  # an AgentOS embedder channel this store opened
         try:
@@ -1219,7 +1277,23 @@ class MemoryStore:
         # Vectors of recent search questions, for any embedder (asking the same question again,
         # a retry or a recall pass, does not embed it again).  Not shared with stored text.
         self._search_vectors: "OrderedDict[str, Sequence[float]]" = OrderedDict()
-        self._query_slots = threading.BoundedSemaphore(_MAX_PARALLEL_QUERIES)
+        # Vector searches at once: this store's own ``vector_slots`` if given, else the
+        # process-wide pool of ``configure_vector_search``, else 4 for this store alone.
+        if vector_slots is not None:
+            if not isinstance(vector_slots, int) or isinstance(vector_slots, bool) \
+                    or vector_slots < 1:
+                raise ValueError(f"vector_slots must be a positive integer, got {vector_slots!r}")
+            self._query_slots = threading.BoundedSemaphore(vector_slots)
+        else:
+            with _vector_lock:
+                shared = _shared_query_slots
+            self._query_slots = shared or threading.BoundedSemaphore(_MAX_PARALLEL_QUERIES)
+        with _vector_lock:
+            self._wait_for_slot = _wait_for_slot_default if wait_for_slot is None \
+                else bool(wait_for_slot)
+        self._fallback_lock = threading.Lock()
+        self._vector_fallbacks = 0
+        self._search_state = threading.local()      # per calling thread: why the last search fell back
         # A search is waited for, stored messages are not: background embedding holds off while
         # a search question is being embedded, and takes that vector instead of making its own.
         self._searching = threading.Condition()
@@ -1281,6 +1355,22 @@ class MemoryStore:
                 "Vector search is unavailable (%s). Using keyword search only.", cause
             )
             return None
+
+    def vector_fallbacks(self) -> int:
+        """How many searches were answered from keywords only because the vector search was
+        busy, too slow or failed (MEMCHG-1)."""
+        with self._fallback_lock:
+            return self._vector_fallbacks
+
+    def _count_fallback(self, reason: str = "unknown") -> None:
+        with self._fallback_lock:
+            self._vector_fallbacks += 1
+        self._search_state.fallback = reason          # for the search running on this thread
+
+    def last_search_fallback(self) -> Optional[str]:
+        """Why the latest :meth:`search` made by the calling thread used keywords only
+        (``"busy"``, ``"timeout"`` or ``"error"``), or ``None`` if it did not."""
+        return getattr(self._search_state, "fallback", None)
 
     def _warn(self, kind: str, message: str) -> None:
         """Log a warning, at most once per interval for each kind."""
@@ -1791,6 +1881,7 @@ class MemoryStore:
             return []
         agents = [agent_id] + [a for a in dict.fromkeys(also_agents) if a != agent_id]
         candidates = max(limit * 4, 10)
+        self._search_state.fallback = None
         vector_query = self._start_vector_query(workflow_id, agents, query, candidates)
 
         resolved: Dict[str, Optional[StateNode]] = {}
@@ -1882,7 +1973,10 @@ class MemoryStore:
     ) -> Optional[_VectorQuery]:
         if self._embedder is None:
             return None
-        if not self._query_slots.acquire(blocking=False):
+        waits = self._wait_for_slot
+        asked = time.monotonic()
+        if not waits and not self._query_slots.acquire(blocking=False):
+            self._count_fallback("busy")
             self._warn("busy", "Vector search is busy; using keyword search only.")
             return None
 
@@ -1898,6 +1992,14 @@ class MemoryStore:
             self._searches += 1
             if self._embedder.symmetric:
                 self._in_flight[piece] = embedded
+
+        def unregister() -> None:
+            embedded.set()
+            with self._searching:
+                self._searches -= 1
+                if self._in_flight.get(piece) is embedded:
+                    del self._in_flight[piece]
+                self._searching.notify_all()
 
         def question_vector() -> Sequence[float]:
             try:
@@ -1919,14 +2021,15 @@ class MemoryStore:
                             self._query_cache.popitem(last=False)
                 return vector
             finally:
-                embedded.set()
-                with self._searching:
-                    self._searches -= 1
-                    if self._in_flight.get(piece) is embedded:
-                        del self._in_flight[piece]
-                    self._searching.notify_all()
+                unregister()
 
         def work() -> List[MessageRecord]:
+            if waits:           # queue for a slot, but never past this search's own deadline
+                left = None if self.vector_timeout is None \
+                    else max(0.0, asked + self.vector_timeout - time.monotonic())
+                if not self._query_slots.acquire(timeout=left):
+                    unregister()
+                    raise _SlotTimeout()
             try:
                 vector = question_vector()
                 found: List[MessageRecord] = []
@@ -1948,12 +2051,19 @@ class MemoryStore:
         if self.vector_timeout is not None:
             remaining = max(0.0, query.started + self.vector_timeout - time.monotonic())
         if not query.done.wait(remaining):
+            self._count_fallback("timeout")
             self._warn(
                 "timeout",
                 f"Vector search exceeded {self.vector_timeout}s; using keyword search only.",
             )
             return []
+        if isinstance(query.error, _SlotTimeout):
+            self._count_fallback("busy")
+            self._warn("busy", f"Vector search waited {self.vector_timeout}s for a free slot; "
+                               "using keyword search only.")
+            return []
         if query.error is not None:
+            self._count_fallback("error")
             self._warn(
                 "query",
                 f"Vector search failed ({query.error}); using keyword search only.",

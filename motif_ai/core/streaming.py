@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterator, List, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.thread_count import track
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +232,13 @@ class StreamedReply:
         # arriving is stored before the memory store is closed.
         # Runs in a copy of the caller's context, so the events of its model request belong to the call.
         self._thread = threading.Thread(
-            target=contextvars.copy_context().run, args=(self._run,),
+            target=contextvars.copy_context().run, args=(self._counted_run,),
             name="motif-stream-reader", daemon=False)
         self._thread.start()
+
+    def _counted_run(self) -> None:
+        with track("stream_reader"):
+            self._run()
 
     def _run(self) -> None:
         splitter = StreamSplitter(self._detect_recall)

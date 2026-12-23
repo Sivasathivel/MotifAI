@@ -22,6 +22,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _run(ns, app_args)
     if ns.command == "resources":
         return _resources(ns)
+    if ns.command == "explain":
+        return _explain(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
 
 
@@ -69,6 +71,57 @@ def _resources(ns) -> int:
         reason = data["unknown"].get(key)
         print(f"{key:15} {value if value is not None else 'unknown'}"
               + (f"   ({reason})" if value is None and reason else ""))
+    return 0
+
+
+# -- explain -----------------------------------------------------------------------------------
+def _explain(ns) -> int:
+    from dataclasses import asdict
+    from motif_ai.runtime.analysis import analyse_file, python_files
+    if not os.path.exists(ns.path):
+        raise CliError(f"{ns.path}: no such file or folder")
+    reports = [analyse_file(p) for p in python_files(ns.path)]
+    totals = {k: sum(r.totals()[k] for r in reports)
+              for k in ("functions", "refused", "opted_out", "sites", "deferred", "overlapped")}
+    totals["files"] = len(reports)
+    totals["unreadable"] = sum(1 for r in reports if r.error)
+    if ns.json:
+        _emit({"totals": totals, "files": [
+            {"path": r.path, "error": r.error or None, "totals": r.totals(),
+             "module_sites": [s.to_dict() for s in r.module_sites],
+             "functions": [{"name": f.qualname, "line": f.line, "status": f.status,
+                            "reason": f.reason or None, "sites": [s.to_dict() for s in f.sites],
+                            "barriers": [asdict(b) for b in f.barriers]} for f in r.functions]}
+            for r in reports]})
+        return 0
+    for r in reports:
+        shown = [f for f in r.functions if f.sites]
+        if r.error:
+            print(f"{r.path}\n  cannot be analysed: {r.error}")
+        elif shown or r.module_sites:
+            print(r.path)
+        for site in r.module_sites:
+            print(f"  line {site.line:<5} {site.method:<6} not started early: {site.reason}")
+        for f in shown:
+            print(f"  {f.qualname} (line {f.line}): {f.status}"
+                  + (f", {f.reason}" if f.reason else "")
+                  + f"; {len(f.sites)} managed call(s), {f.deferred} started early")
+            for s in f.sites:
+                if s.deferred:
+                    note = f"result needed at line {s.waited_at} ({s.wait_reason})"
+                    note += "; overlaps another call" if s.overlapped else "; nothing to overlap with"
+                    print(f"    line {s.line:<5} {s.method:<6} -> {s.target}: started early; {note}")
+                else:
+                    print(f"    line {s.line:<5} {s.method:<6} runs where it is: {s.reason}")
+            for b in f.barriers:
+                if b.waits_for:
+                    print(f"    line {b.line:<5} barrier ({b.kind}): waits for "
+                          f"{', '.join(b.waits_for)}; {b.reason}")
+    print(f"\n{totals['files']} file(s), {totals['functions']} function(s) "
+          f"({totals['refused']} refused, {totals['opted_out']} opted out), "
+          f"{totals['sites']} managed call(s): {totals['deferred']} could start early, "
+          f"{totals['overlapped']} of them overlapping another call"
+          + (f"; {totals['unreadable']} file(s) could not be read" if totals['unreadable'] else ""))
     return 0
 
 

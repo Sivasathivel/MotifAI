@@ -1,0 +1,232 @@
+"""Where the SDK reports what it did, for a recorder (the runtime's provenance recorder).
+
+Nothing is recorded unless a recorder is installed with :func:`configure_sink`, which only
+``motif-ai run`` does; plain mode keeps ``None`` and every function here returns at once.
+
+The functions are what the SDK calls.  Each one catches every exception: a recorder that fails
+never fails or slows a turn beyond the call itself (FR-OBS-03).
+
+Sink contract (what a recorder implements):
+
+``begin_op(workflow, kind, agent, call_id, parent_id) -> token``
+    A turn starts.  ``kind`` is ``send``, ``send_async``, ``stream`` or ``stream_async``; for a
+    service-node call it is ``service`` or ``service_async`` and ``agent`` is the node's name.
+``service_inputs(token, args, kwargs)``
+    A service-node call starts: what it was called with (the objects, not copies).
+``op_prepared(token, prepared)``
+    The turn's :class:`~motif_ai.core.agent_memory.PreparedTurn`, as soon as it exists.
+``end_op(token, workflow, response, prepared, call, error, cpu_seconds)``
+    The turn ended, with a reply or an error.  ``call`` is the
+    :class:`~motif_ai.core.observability.CallContext` (token tally), ``cpu_seconds`` the CPU
+    time of the op, or ``None`` when it was not measured.
+``state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens)``
+    With early return, the state block arrived after the reply was handed back.
+``on_event(event)``
+    Every observability event of a call (model requests, tool calls).
+"""
+
+from __future__ import annotations
+
+import contextvars
+import logging
+import threading
+import time
+from typing import Any, Optional
+
+log = logging.getLogger("motif_ai.provenance")
+
+_sink: Any = None
+
+
+def configure_sink(sink: Any) -> None:
+    """Install a recorder (``None`` removes it)."""
+    global _sink
+    _sink = sink
+
+
+def current_sink() -> Any:
+    return _sink
+
+
+# -- CPU time of an op (TD-1) -------------------------------------------------------------------
+class CpuAccount:
+    """CPU seconds of one op, summed over every thread that did work for it."""
+
+    __slots__ = ("seconds", "_lock")
+
+    def __init__(self) -> None:
+        self.seconds = 0.0
+        self._lock = threading.Lock()
+
+    def add(self, seconds: float) -> None:
+        if seconds > 0.0:
+            with self._lock:
+                self.seconds += seconds
+
+
+_cpu: "contextvars.ContextVar[Optional[CpuAccount]]" = contextvars.ContextVar(
+    "motif_cpu", default=None)
+
+
+def cpu_account() -> Optional[CpuAccount]:
+    """The account of the op this code runs for, or ``None``."""
+    return _cpu.get()
+
+
+def measured(account: CpuAccount, function, args: tuple, kwargs: dict):
+    """Run ``function`` and add the CPU time of this thread to ``account``."""
+    started = time.thread_time()
+    try:
+        return function(*args, **kwargs)
+    finally:
+        account.add(time.thread_time() - started)
+
+
+class _Steps:
+    """Awaits a coroutine one step at a time, adding the CPU time of each step to an account.
+    A step runs without interruption on the event loop thread, so the reading is the op's own
+    even while other tasks share that thread."""
+
+    __slots__ = ("coro", "account")
+
+    def __init__(self, coro, account: CpuAccount) -> None:
+        self.coro = coro
+        self.account = account
+
+    def __await__(self):
+        coro, account = self.coro, self.account
+        _cpu.set(account)                       # in the task's own context
+        send_value: Any = None
+        throw: Optional[BaseException] = None
+        while True:
+            started = time.thread_time()
+            try:
+                if throw is not None:
+                    yielded = coro.throw(throw)
+                else:
+                    yielded = coro.send(send_value)
+            except StopIteration as done:
+                account.add(time.thread_time() - started)
+                return done.value
+            except BaseException:
+                account.add(time.thread_time() - started)
+                raise
+            account.add(time.thread_time() - started)
+            try:
+                send_value = yield yielded
+                throw = None
+            except BaseException as exc:        # cancelled, or closed: pass it down
+                throw, send_value = exc, None
+
+
+async def cpu_timed(coro, account: CpuAccount):
+    """``await`` ``coro`` while counting its CPU time into ``account`` (also for the work it
+    sends to the SDK executors, see ``executor._run``)."""
+    return await _Steps(coro, account)
+
+
+# -- what the workflow calls ---------------------------------------------------------------------
+class OpToken:
+    """What the recorder returned for a turn, plus what the workflow needs at its end."""
+
+    __slots__ = ("sink", "inner", "cpu_start", "account", "call_id")
+
+    def __init__(self, sink, inner, cpu_start, account, call_id="") -> None:
+        self.sink, self.inner, self.cpu_start, self.account = sink, inner, cpu_start, account
+        self.call_id = call_id
+
+
+# The service-node call the running code belongs to: an agent turn or service call made from
+# inside a service has it as parent.
+_service_op: "contextvars.ContextVar[str]" = contextvars.ContextVar("motif_service_op", default="")
+
+
+class service_scope:
+    """``with service_scope(token):`` makes the ops started inside children of a service call."""
+
+    __slots__ = ("_call_id", "_reset")
+
+    def __init__(self, token: Optional[OpToken]) -> None:
+        self._call_id = token.call_id if token is not None else ""
+        self._reset = None
+
+    def __enter__(self) -> None:
+        if self._call_id:
+            self._reset = _service_op.set(self._call_id)
+
+    def __exit__(self, *exc) -> None:
+        if self._reset is not None:
+            _service_op.reset(self._reset)
+
+
+def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str = "") -> Optional[OpToken]:
+    sink = _sink
+    if sink is None:
+        return None
+    try:
+        parent_id = parent_id or _service_op.get()
+        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id)
+        if inner is None:
+            return None
+        account = _cpu.get() if kind.endswith("async") else None   # async: counted by cpu_timed
+        return OpToken(sink, inner, time.thread_time() if kind in ("send", "service") else None,
+                       account, call_id)
+    except Exception:                           # noqa: BLE001
+        _failed("begin")
+        return None
+
+
+def op_service_inputs(token: Optional[OpToken], args: tuple, kwargs: dict) -> None:
+    if token is None:
+        return
+    try:
+        token.sink.service_inputs(token.inner, args, kwargs)
+    except Exception:                           # noqa: BLE001
+        _failed("service_inputs")
+
+
+def op_prepared(token: Optional[OpToken], prepared: Any) -> None:
+    if token is None or prepared is None:
+        return
+    try:
+        token.sink.op_prepared(token.inner, prepared)
+    except Exception:                           # noqa: BLE001
+        _failed("prepared")
+
+
+def op_end(token: Optional[OpToken], workflow: Any, response: Any = None, prepared: Any = None,
+           call: Any = None, error: Optional[BaseException] = None) -> None:
+    if token is None:
+        return
+    try:
+        if token.account is not None:
+            cpu: Optional[float] = token.account.seconds
+        elif token.cpu_start is not None:
+            cpu = time.thread_time() - token.cpu_start
+        else:
+            cpu = None
+        token.sink.end_op(token.inner, workflow, response, prepared, call, error, cpu)
+    except Exception:                           # noqa: BLE001
+        _failed("end")
+
+
+def op_state_stored(call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
+                    completion_tokens: int) -> None:
+    sink = _sink
+    if sink is None:
+        return
+    try:
+        sink.state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens)
+    except Exception:                           # noqa: BLE001
+        _failed("state_stored")
+
+
+_warned = False
+
+
+def _failed(where: str) -> None:
+    global _warned
+    if not _warned:
+        _warned = True
+        log.warning("the provenance recorder failed in %s; the application is not affected "
+                    "(shown once)", where, exc_info=True)

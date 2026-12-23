@@ -14,15 +14,19 @@ Three concrete node types are provided:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
+from motif_ai.core.executor import offload
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
+from motif_ai.core.provenance_sink import (
+    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope)
 from motif_ai.core.observability import (
     ToolCallEnd, ToolCallStart, _safe_emit, current_call, new_span_id)
 from motif_ai.core.tool_clients import BaseToolClient, create_tool_client, is_connection_lost
@@ -145,6 +149,8 @@ class AgentNode(BaseNode):
 
         # toolset: list of server-config dicts
         self.toolset: List[Dict[str, Any]] = toolset or []
+        for entry in self.toolset:
+            tool_runtime.check_max_concurrency(entry)
         # lazily populated on first use: server name -> client
         self._tool_clients: Dict[str, BaseToolClient] = {}
         # maps tool name -> owning server name
@@ -276,7 +282,8 @@ class AgentNode(BaseNode):
         original = self._tool_original.get(tool_name, tool_name)
         client = await self._ensure_connected(config)
         try:
-            return await client.call_tool(original, arguments)
+            async with tool_runtime.tool_call(config):
+                return await client.call_tool(original, arguments)
         except Exception as exc:
             if not (config.get("type") == "mcp" and is_connection_lost(exc)):
                 raise
@@ -287,7 +294,8 @@ class AgentNode(BaseNode):
                     f"{original!r}, so it is not known whether it ran. The SDK does not repeat a "
                     "tool with effects on a guess: check what happened, then send the input again."
                 ) from exc
-            return await (await self._ensure_connected(config)).call_tool(original, arguments)
+            async with tool_runtime.tool_call(config):
+                return await (await self._ensure_connected(config)).call_tool(original, arguments)
 
     async def _observed_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         """:meth:`invoke_tool`, reported to the hook of the agent call it belongs to."""
@@ -486,7 +494,7 @@ class AgentNode(BaseNode):
                 transcript.append(requested)
             if tool_journal is not None:        # before any call runs: what is about to be asked
                 # Stored off the event loop, and awaited: it is on record before a tool runs.
-                await asyncio.shield(asyncio.to_thread(tool_journal.request, response.content, [
+                await asyncio.shield(offload(tool_journal.request, response.content, [
                     (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
             for req in response.tool_calls:
                 result = None
@@ -495,7 +503,7 @@ class AgentNode(BaseNode):
                 if result is None:
                     result = await self._observed_tool_call(req.tool_name, req.arguments)
                 if tool_journal is not None:
-                    await asyncio.shield(asyncio.to_thread(
+                    await asyncio.shield(offload(
                         tool_journal.result, req.tool_call_id, result))
                 answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
                 messages.append(answered)
@@ -545,5 +553,50 @@ class ServiceNode(BaseNode):
         service can inspect workflow state or route results if needed, but it
         is not forwarded to ``service_fn`` — pass it explicitly inside your
         function if required.
+
+        Under the runtime the call is an op of the run: its inputs, output or error and CPU
+        time are recorded (FR-APP-05).  Otherwise this is just the call.
         """
-        return self.service_fn(*args, **kwargs)
+        op = self._begin("service", workflow, args, kwargs)
+        if op is None:
+            return self.service_fn(*args, **kwargs)
+        try:
+            with service_scope(op):
+                result = self.service_fn(*args, **kwargs)
+        except BaseException as exc:
+            op_end(op, workflow, None, None, None, exc)
+            raise
+        op_end(op, workflow, result)
+        return result
+
+    async def execute_async(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
+        """Async variant of :meth:`execute`: a coroutine function is awaited on the event loop,
+        any other callable runs in the SDK's worker pool so that it does not block the loop."""
+        if not inspect.iscoroutinefunction(self.service_fn):
+            return await offload(self.execute, workflow, *args, **kwargs)
+        if current_sink() is None:
+            return await self.service_fn(*args, **kwargs)
+        # a task copies the context, so the CPU account bound for the op stays out of the caller's
+        return await asyncio.create_task(
+            cpu_timed(self._recorded_coroutine(workflow, args, kwargs), CpuAccount()))
+
+    async def _recorded_coroutine(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
+        op = self._begin("service_async", workflow, args, kwargs)
+        try:
+            with service_scope(op):
+                result = await self.service_fn(*args, **kwargs)
+        except BaseException as exc:
+            op_end(op, workflow, None, None, None, exc)
+            raise
+        op_end(op, workflow, result)
+        return result
+
+    def _begin(self, kind: str, workflow: "Workflow", args: tuple, kwargs: dict):
+        """Report the start of a call to the recorder: its token, or ``None`` when nothing is
+        recorded (plain mode)."""
+        if current_sink() is None:
+            return None
+        call = current_call()                   # inside an agent turn or its tool: the parent op
+        op = op_begin(workflow, kind, self.name, new_span_id(), call.span_id if call else "")
+        op_service_inputs(op, args, kwargs)
+        return op

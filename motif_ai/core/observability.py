@@ -48,6 +48,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
+from motif_ai.core.provenance_sink import current_sink
+
 
 # ---------------------------------------------------------------------------
 # ID helpers
@@ -113,7 +115,12 @@ def current_call() -> Optional[CallContext]:
 
 
 def bind_call(hook: Any, trace_id: str, span_id: str) -> Optional["CallContext"]:
-    """Make the current context (thread, task) work for this call.  ``None`` without a hook."""
+    """Make the current context (thread, task) work for this call.  ``None`` without a hook.
+    Under the runtime, its recorder also receives the events of the call (see
+    ``provenance_sink``); in plain Python there is none and nothing changes."""
+    sink = current_sink()
+    if sink is not None:
+        hook = sink if hook is None else _WithSink(hook, sink)
     if hook is None:
         return None
     call = CallContext(hook, trace_id, span_id)
@@ -352,6 +359,19 @@ class ObservabilityHook(Protocol):
 
     def on_event(self, event: ObservabilityEvent) -> None:
         ...
+
+
+class _WithSink:
+    """The hook of a call and the runtime's recorder, as one hook.  ``primary`` lets code that
+    reaches the same hook by another way (an LLM's own) tell it is already included."""
+
+    def __init__(self, primary: Any, sink: Any) -> None:
+        self.primary = primary
+        self.sink = sink
+
+    def on_event(self, event: ObservabilityEvent) -> None:
+        _safe_emit(self.primary, event)
+        _safe_emit(self.sink, event)
 
 
 def _safe_emit(hook: Any, event: ObservabilityEvent) -> None:

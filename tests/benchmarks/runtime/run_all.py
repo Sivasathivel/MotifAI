@@ -1,4 +1,4 @@
-"""Run BM-01, BM-02, BM-03, BM-04 and BM-10 in order and write one file per benchmark plus an
+"""Run BM-01, BM-02, BM-03, BM-04, BM-08 and BM-10 in order and write one file per benchmark plus an
 index file that lists them.
 
     python3 -m tests.benchmarks.runtime.run_all [--reps 5] [--quick] [--out DIR] [--only BM-01 BM-03]
@@ -13,10 +13,10 @@ import sys
 import time
 
 from tests.benchmarks.runtime import (bm01_dispatch, bm02_turn, bm03_io_concurrency,
-                                bm04_cpu_saturation, bm10_memory_contention, harness as h)
+                                bm04_cpu_saturation, bm08_episode_rounds, bm10_memory_contention, harness as h)
 
 SUITE = {"BM-01": bm01_dispatch, "BM-02": bm02_turn, "BM-03": bm03_io_concurrency,
-         "BM-04": bm04_cpu_saturation, "BM-10": bm10_memory_contention}
+         "BM-04": bm04_cpu_saturation, "BM-08": bm08_episode_rounds, "BM-10": bm10_memory_contention}
 
 
 def main() -> int:
@@ -27,6 +27,7 @@ def main() -> int:
     if args.reps < 1:
         print("--reps must be at least 1", file=sys.stderr)
         return 2
+    h.apply_env_tuning()
     names = args.only or list(SUITE)
     files = {}
     for name in names:

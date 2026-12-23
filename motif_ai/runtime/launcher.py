@@ -21,11 +21,23 @@ import traceback
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence
 
+from motif_ai.core.agent_fifo import configure_agent_fifo
+from motif_ai.core.episode import configure_episode_concurrency
+from motif_ai.core.cpu_permits import configure_cpu_permits
+from motif_ai.core.embedding import set_embedder_threads
+from motif_ai.core.executor import configure_executor
+from motif_ai.core.memory import configure_vector_search
 from motif_ai.core.observability import set_run_trace
+from motif_ai.core.permits import configure_provider_limits
+from motif_ai.core.provenance_sink import configure_sink
+from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
+from motif_ai.runtime.provenance import ProvenanceRecorder
+from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
 from motif_ai.runtime.resources import Resources, discover
 from motif_ai.runtime.runstore import RunStore, db_path_for
+from motif_ai.runtime.tuning import cpu_permit_count, plan
 
 
 log = logging.getLogger("motif_ai.runtime")
@@ -57,6 +69,50 @@ class RunContext:
 _current: Optional[RunContext] = None
 
 
+def _apply_limits(config: Config, resources: Resources) -> None:
+    """Size the SDK executors from ``max_inflight`` (BUG-1), set the provider limits (FR-RES-03),
+    and size the embedder and vector search from the CPUs (MEMCHG-1, MEMCHG-4).  A pool or an
+    embedder that already exists in this process keeps its size."""
+    try:
+        configure_executor(model_workers=config.max_inflight, work_workers=config.max_inflight)
+    except RuntimeError as exc:
+        log.warning("executor size not applied: %s", exc)
+    configure_provider_limits(config.providers)
+    if config.providers:
+        log.debug("provider limits: %s", dict(config.providers))
+    threads, slots, busy = plan(resources, config.cpu_reserve,
+                                threads=config.embedder_threads, slots=config.vector_slots)
+    try:
+        set_embedder_threads(threads)
+    except RuntimeError as exc:
+        log.warning("embedder threads not applied: %s", exc)
+    configure_vector_search(slots, wait=config.vector_wait == "on",
+                            timeout_floor=config.vector_timeout_s or None)
+    configure_agent_fifo(config.agent_fifo == "on", config.agent_fifo_timeout_s,
+                         config.agent_fifo_on_timeout)
+    permits = cpu_permit_count(resources, config.cpu_reserve, setting=config.cpu_permits, load=busy)
+    configure_cpu_permits(permits)
+    configure_tool_lag(config.tool_loop_lag_warn_s)
+    configure_episode_concurrency(config.episode_concurrency == "on", config.max_inflight)
+    log.debug("embedder threads %d, vector slots %d (wait %s), cpu permits %s, "
+              "%d CPU(s) busy at launch", threads, slots, config.vector_wait, permits, busy)
+
+
+def _reset_limits() -> None:
+    """Give back every SDK setting :func:`_apply_limits` changed (the end of a run)."""
+    configure_provider_limits(None)
+    configure_vector_search()
+    configure_agent_fifo(False)
+    configure_cpu_permits(None)
+    configure_tool_lag(None)
+    configure_episode_concurrency(False)
+    configure_sink(None)
+    try:
+        set_embedder_threads(None)              # no effect once the embedder is loaded
+    except RuntimeError:
+        pass
+
+
 def current_run() -> Optional[RunContext]:
     """The active run, or None outside ``motif-ai run``."""
     return _current
@@ -66,24 +122,6 @@ class _SignalExit(BaseException):
     def __init__(self, signum: int):
         super().__init__(signum)
         self.signum = signum
-
-
-_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
-
-
-def redact_argv(args: Sequence[str], env: Optional[Mapping[str, str]] = None) -> List[str]:
-    """Best-effort: hide arguments equal to a secret-named environment variable's value, and
-    the value of ``--flag=value`` when the flag name looks secret.  (M4's redactor supersedes.)"""
-    env = os.environ if env is None else env
-    secrets_ = {v for k, v in env.items() if _SECRET_NAME.search(k) and len(v) >= 4}
-    out = []
-    for arg in args:
-        flag, eq, _ = arg.partition("=")
-        if arg in secrets_ or (eq and flag.startswith("-") and _SECRET_NAME.search(flag)):
-            out.append(flag + eq + "<redacted>" if eq else "<redacted>")
-        else:
-            out.append(arg)
-    return out
 
 
 def _enable_faulthandler(store: RunStore, run_id: str):
@@ -236,6 +274,11 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     if config.hitl_declared():
         log.warning("[hitl] settings are not supported yet and are ignored")
 
+    try:
+        redactor = build_redactor(config.redact_patterns, env)     # Agent OS may supply it
+    except ConfigError as exc:
+        raise LaunchError(str(exc)) from None
+
     resources = discover()
     identity = make_identity(config.name, script, root, env)
     store = RunStore(db_path_for(identity.application_id), best_effort=True)
@@ -253,11 +296,15 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     log.debug("pruned %d old run(s) (keep %d, source %s)", pruned, config.runs_keep,
               config.retention_source)
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
-                    argv=redact_argv([script, *args]), code_hash=code_hash,
+                    argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
                     config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
                     trace_id=identity.trace_id)
     log.info("trace %s%s", identity.trace_id,
              f" (parent span {identity.parent_span_id})" if identity.parent_span_id else "")
+
+    recorder = None
+    if store.available:
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     signals = _Signals(ctx)
@@ -267,6 +314,9 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     try:
         signals.install()
         set_run_trace(identity.trace_id)                    # FR-OBS-01: one trace per run
+        _apply_limits(config, resources)
+        if recorder is not None:
+            recorder.install()
         fault_file = _enable_faulthandler(store, identity.run_id)
         sys.argv = [script, *args]
         sys.path.insert(0, os.path.dirname(script))
@@ -289,6 +339,9 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     finally:
         signals.restore()
         set_run_trace(None)
+        _reset_limits()
+        if recorder is not None:
+            recorder.close()
         _disable_faulthandler(fault_file, store.fault_path(identity.run_id))
         sys.argv, sys.path[:] = saved_argv, saved_path
         _current = None

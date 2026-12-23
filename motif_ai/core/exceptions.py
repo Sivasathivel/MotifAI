@@ -18,6 +18,7 @@ Hierarchy
 MotifError
 ├── WorkflowError
 │   ├── AgentNotFoundError
+│   ├── AgentQueueTimeoutError
 │   └── AgentRegistrationError
 ├── EpisodeError
 ├── LLMError
@@ -43,6 +44,28 @@ class MotifError(Exception):
 
 class WorkflowError(MotifError):
     """Raised for invalid workflow construction or state operations."""
+
+
+class AgentQueueTimeoutError(WorkflowError):
+    """Raised when a call waited too long for its turn on an agent (``motif-ai run`` only).
+
+    Calls to one agent are served first come, first served; this is raised only when the runtime
+    is set to raise (``runtime.agent_fifo_on_timeout = "raise"``) instead of warning.
+
+    Attributes
+    ----------
+    agent_name:
+        The agent whose queue was waited on.
+    waited_s:
+        How long the call waited, in seconds.
+    """
+
+    def __init__(self, agent_name: str, waited_s: float) -> None:
+        self.agent_name = agent_name
+        self.waited_s = waited_s
+        super().__init__(
+            f"A call to agent {agent_name!r} waited {waited_s:.0f}s for its turn; an earlier "
+            "call to the same agent is still running.")
 
 
 class AgentNotFoundError(WorkflowError):

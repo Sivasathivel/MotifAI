@@ -1,0 +1,279 @@
+"""Per-agent first-come, first-served ordering of turns (FR-SCH-02, FR-SCH-03, FR-SCH-08).
+
+Two calls to the same agent at once would each read the same head of the agent's state graph and
+fork it.  When the runtime turns this on, a call to an agent waits behind the earlier calls to the
+same agent, so they complete in the order they were issued; different agents are not affected.
+
+* The queue holds waiting threads and waiting async tasks alike.  A task waits on a future of its
+  event loop, never on a pool thread, so a long queue cannot use up the executor.
+* A call that is cancelled or fails leaves the queue or passes its turn on: every exit releases
+  exactly once.
+* ``Workflow.send`` returns when the visible reply is ready (``early_return``), and the turn is
+  released then; the state block that is still arriving is ordered by the agent's memory
+  (``AgentMemory.wait_pending``), as before.
+* A call made from inside a running call (a tool or an agent that calls ``wf.send``) runs inline
+  and takes no turn (FR-SCH-05), so calls cannot wait on each other in a cycle.
+* A call that has waited longer than ``timeout_s`` logs a warning and keeps waiting, or raises
+  :class:`~motif_ai.core.exceptions.AgentQueueTimeoutError` (``on_timeout="raise"``), which
+  leaves the queue and does not disturb the call that holds the turn.
+
+Off by default: without ``configure_agent_fifo(True)`` nothing here has any effect.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import logging
+import threading
+import weakref
+from collections import deque
+from contextlib import contextmanager
+from typing import Deque, Optional, Tuple
+
+from motif_ai.core.exceptions import AgentQueueTimeoutError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_S = 60.0
+
+_settings_lock = threading.Lock()
+_enabled = False
+_timeout_s: Optional[float] = DEFAULT_TIMEOUT_S
+_on_timeout = "warn"
+_inside: contextvars.ContextVar = contextvars.ContextVar("motif_inside_turn", default=False)
+
+
+def configure_agent_fifo(enabled: bool, timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
+                         on_timeout: str = "warn") -> None:
+    """Turn the per-agent ordering on or off.
+
+    ``timeout_s``: how long a call waits for its turn before ``on_timeout`` applies; ``None`` or
+    ``0`` waits for ever, without a warning.  ``on_timeout``: ``"warn"`` (log it and keep
+    waiting, again after each further ``timeout_s``) or ``"raise"``.
+    """
+    global _enabled, _timeout_s, _on_timeout
+    if on_timeout not in ("warn", "raise"):
+        raise ValueError(f"on_timeout must be 'warn' or 'raise', got {on_timeout!r}")
+    if timeout_s is not None and (isinstance(timeout_s, bool)
+                                  or not isinstance(timeout_s, (int, float)) or timeout_s < 0):
+        raise ValueError(f"timeout_s must be a number >= 0 or None, got {timeout_s!r}")
+    with _settings_lock:
+        _enabled = bool(enabled)
+        _timeout_s = timeout_s or None
+        _on_timeout = on_timeout
+
+
+def agent_fifo_settings() -> dict:
+    with _settings_lock:
+        return {"enabled": _enabled, "timeout_s": _timeout_s, "on_timeout": _on_timeout}
+
+
+def _current() -> Tuple[bool, Optional[float], str]:
+    with _settings_lock:
+        return _enabled, _timeout_s, _on_timeout
+
+
+class _Waiter:
+    __slots__ = ("event", "loop", "future", "granted")
+
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        self.granted = False
+        if loop is None:
+            self.event: Optional[threading.Event] = threading.Event()
+            self.loop = self.future = None
+        else:
+            self.event = None
+            self.loop = loop
+            self.future = loop.create_future()
+
+    def wake(self) -> bool:
+        """Hand the turn over.  ``False`` if the waiter can no longer be woken (its loop closed)."""
+        if self.event is not None:
+            self.event.set()
+            return True
+        try:
+            self.loop.call_soon_threadsafe(self._grant)
+            return True
+        except RuntimeError:
+            return False
+
+    def _grant(self) -> None:
+        if not self.future.done():
+            self.future.set_result(None)
+
+
+class AgentFifo:
+    """The queue of one agent."""
+
+    def __init__(self, name: str = "") -> None:
+        self.name = name
+        self._lock = threading.Lock()
+        self._held = False
+        self._queue: Deque[_Waiter] = deque()
+
+    def _enter(self, waiter_factory) -> Optional[_Waiter]:
+        # Nothing is allocated while the lock is held: a turn that is released by the garbage
+        # collector (a stream dropped half-read) may run on a thread that is inside this very
+        # lock, and the collector only runs when something is allocated.
+        waiter = None
+        while True:
+            with self._lock:
+                if not self._held and not self._queue:
+                    self._held = True
+                    return None
+                if waiter is not None:
+                    self._queue.append(waiter)
+                    return waiter
+            waiter = waiter_factory()
+
+    def release(self) -> None:
+        while True:
+            with self._lock:
+                if not self._queue:
+                    self._held = False
+                    return
+                waiter = self._queue.popleft()
+                waiter.granted = True           # the turn is now this waiter's
+            if waiter.wake():
+                return
+
+    def _abandon(self, waiter: _Waiter) -> None:
+        """A waiter stops waiting (cancelled, timed out): leave the queue, or, if the turn had
+        already been handed over, pass it on."""
+        with self._lock:
+            if waiter in self._queue:
+                self._queue.remove(waiter)
+                return
+            granted = waiter.granted
+        if granted:
+            self.release()
+
+    def _timed_out(self, waiter: _Waiter, timeout: float, on_timeout: str) -> None:
+        if on_timeout == "raise":
+            self._abandon(waiter)
+            raise AgentQueueTimeoutError(self.name, timeout)
+        logger.warning("A call to agent %r has waited %.0fs for its turn: an earlier call to the "
+                       "same agent is still running. Still waiting.", self.name, timeout)
+
+    def acquire(self, timeout: Optional[float], on_timeout: str) -> None:
+        waiter = self._enter(_Waiter)
+        if waiter is None:
+            return
+        try:
+            while not waiter.event.wait(timeout):
+                self._timed_out(waiter, timeout, on_timeout)
+        except BaseException:
+            self._abandon(waiter)
+            raise
+
+    async def acquire_async(self, timeout: Optional[float], on_timeout: str) -> None:
+        loop = asyncio.get_running_loop()
+        waiter = self._enter(lambda: _Waiter(loop))
+        if waiter is None:
+            return
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(asyncio.shield(waiter.future), timeout)
+                    return
+                except asyncio.TimeoutError:
+                    self._timed_out(waiter, timeout, on_timeout)
+        except BaseException:
+            self._abandon(waiter)
+            raise
+
+
+def _reset_inside(marker) -> None:
+    try:
+        _inside.reset(marker)
+    except ValueError:              # released from another context than it was taken in
+        _inside.set(False)
+
+
+def mark_inside() -> None:
+    """Mark the current context as inside a call: calls made from it take no turn.  A stream
+    runs its body in a context of its own and marks that one, not the caller's."""
+    _inside.set(True)
+
+
+class Turn:
+    """A turn taken by a stream, which holds it between pieces and so cannot use a ``with``.
+
+    ``release`` is safe to call twice, and runs by itself if the stream is garbage-collected
+    without being closed (a caller that dropped it half-read).
+    """
+
+    def __init__(self, fifo: AgentFifo) -> None:
+        self._state = [True]
+        weakref.finalize(self, _release_turn, fifo, self._state)
+        self._fifo = fifo
+
+    def release(self) -> None:
+        _release_turn(self._fifo, self._state)
+
+
+_turn_lock = threading.Lock()
+
+
+def _release_turn(fifo: AgentFifo, state: list) -> None:
+    with _turn_lock:
+        if not state[0]:
+            return
+        state[0] = False
+    fifo.release()
+
+
+def acquire_turn(fifo: AgentFifo) -> Optional[Turn]:
+    """Take ``fifo``'s turn and return it to release later; ``None`` when off or nested."""
+    enabled, timeout, on_timeout = _current()
+    if not enabled or _inside.get():
+        return None
+    fifo.acquire(timeout, on_timeout)
+    return Turn(fifo)
+
+
+async def acquire_turn_async(fifo: AgentFifo) -> Optional[Turn]:
+    enabled, timeout, on_timeout = _current()
+    if not enabled or _inside.get():
+        return None
+    await fifo.acquire_async(timeout, on_timeout)
+    return Turn(fifo)
+
+
+@contextmanager
+def agent_turn(fifo: AgentFifo):
+    """Hold ``fifo``'s turn while the block runs (does nothing when off, or when nested)."""
+    enabled, timeout, on_timeout = _current()
+    if not enabled or _inside.get():
+        yield
+        return
+    fifo.acquire(timeout, on_timeout)
+    marker = _inside.set(True)
+    try:
+        yield
+    finally:
+        _reset_inside(marker)
+        fifo.release()
+
+
+class agent_turn_async:
+    """Async form of :func:`agent_turn`: ``async with agent_turn_async(fifo): ...``."""
+
+    def __init__(self, fifo: AgentFifo) -> None:
+        self._fifo = fifo
+        self._held = False
+        self._marker = None
+
+    async def __aenter__(self) -> None:
+        enabled, timeout, on_timeout = _current()
+        if not enabled or _inside.get():
+            return
+        await self._fifo.acquire_async(timeout, on_timeout)
+        self._held = True
+        self._marker = _inside.set(True)
+
+    async def __aexit__(self, *exc) -> None:
+        if self._held:
+            self._held = False
+            _reset_inside(self._marker)
+            self._fifo.release()

@@ -37,6 +37,16 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.max_inflight": ("int", 1, "MOTIF_AI_MAX_INFLIGHT"),
     "runtime.cpu_reserve": ("cpu_reserve", 0, "MOTIF_AI_CPU_RESERVE"),
     "runtime.shutdown_grace_s": ("num", 0, "MOTIF_AI_SHUTDOWN_GRACE_S"),
+    "runtime.vector_slots": ("auto_int", 1, "MOTIF_AI_VECTOR_SLOTS"),
+    "runtime.vector_wait": ("enum", ("on", "off"), "MOTIF_AI_VECTOR_WAIT"),
+    "runtime.vector_timeout_s": ("num", 0, "MOTIF_AI_VECTOR_TIMEOUT_S"),
+    "runtime.cpu_permits": ("auto_int_off", 1, "MOTIF_AI_CPU_PERMITS"),
+    "runtime.tool_loop_lag_warn_s": ("num", 0, "MOTIF_AI_TOOL_LOOP_LAG_WARN_S"),
+    "runtime.embedder_threads": ("auto_int", 1, "MOTIF_AI_EMBEDDER_THREADS"),
+    "runtime.agent_fifo": ("enum", ("on", "off"), "MOTIF_AI_AGENT_FIFO"),
+    "runtime.agent_fifo_timeout_s": ("num", 0, "MOTIF_AI_AGENT_FIFO_TIMEOUT_S"),
+    "runtime.agent_fifo_on_timeout": ("enum", ("warn", "raise"), "MOTIF_AI_AGENT_FIFO_ON_TIMEOUT"),
+    "runtime.episode_concurrency": ("enum", ("on", "off"), "MOTIF_AI_EPISODE_CONCURRENCY"),
     "runtime.providers": ("providers", None, None),
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
@@ -58,6 +68,16 @@ class Config:
     max_inflight: int = 64
     cpu_reserve: Any = "auto"              # "auto" or an int
     shutdown_grace_s: float = 15.0
+    vector_slots: Any = "auto"             # "auto" or an int: vector searches at once (MEMCHG-1)
+    vector_wait: str = "on"                # on: a search waits for a slot (within vector_timeout); off: skips to keywords
+    vector_timeout_s: float = 0.5          # raise vector_timeout to at least this (searches queue); 0 = leave as set
+    cpu_permits: Any = "off"               # "off", "auto" or an int: turns doing CPU work at once
+    tool_loop_lag_warn_s: float = 0.5      # warn when the tool event loop runs this late; 0 = off
+    embedder_threads: Any = "auto"         # "auto" or an int: ONNX threads (MEMCHG-4)
+    agent_fifo: str = "on"                 # on: calls to one agent run in issue order (FR-SCH-02)
+    agent_fifo_timeout_s: float = 60.0     # a call waiting this long for its turn is reported; 0 = never
+    agent_fifo_on_timeout: str = "warn"    # warn: log it and keep waiting; raise: AgentQueueTimeoutError
+    episode_concurrency: str = "on"        # on: the agents of an episode round run together (FR-EPI-01)
     providers: Mapping[str, int] = field(default_factory=dict)   # endpoint -> max_concurrency
     capture: str = "full"
     redact_patterns: Tuple[str, ...] = ()
@@ -83,6 +103,13 @@ class Config:
                 "parallelism": self.parallelism, "window": self.window,
                 "max_inflight": self.max_inflight, "cpu_reserve": self.cpu_reserve,
                 "shutdown_grace_s": self.shutdown_grace_s,
+                "vector_slots": self.vector_slots, "vector_wait": self.vector_wait, "vector_timeout_s": self.vector_timeout_s,
+                "cpu_permits": self.cpu_permits,
+                "tool_loop_lag_warn_s": self.tool_loop_lag_warn_s,
+                "embedder_threads": self.embedder_threads,
+                "agent_fifo": self.agent_fifo, "agent_fifo_timeout_s": self.agent_fifo_timeout_s,
+                "agent_fifo_on_timeout": self.agent_fifo_on_timeout,
+                "episode_concurrency": self.episode_concurrency,
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
             },
             "observability": {"capture": self.capture,
@@ -101,6 +128,12 @@ _FIELD_OF_KEY = {
     "name": "name", "runtime.parallelism": "parallelism", "runtime.window": "window",
     "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
     "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",
+    "runtime.vector_slots": "vector_slots", "runtime.vector_wait": "vector_wait", "runtime.vector_timeout_s": "vector_timeout_s", "runtime.cpu_permits": "cpu_permits",
+    "runtime.tool_loop_lag_warn_s": "tool_loop_lag_warn_s",
+    "runtime.embedder_threads": "embedder_threads", "runtime.agent_fifo": "agent_fifo",
+    "runtime.agent_fifo_timeout_s": "agent_fifo_timeout_s",
+    "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
+    "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "runs.keep": "runs_keep", "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
@@ -157,9 +190,11 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
         if value not in bound:
             raise bad("expected one of " + ", ".join(bound))
         return value
-    if kind in ("int", "num", "cpu_reserve"):
-        if kind == "cpu_reserve" and value == "auto":
+    if kind in ("int", "num", "cpu_reserve", "auto_int", "auto_int_off"):
+        if kind in ("cpu_reserve", "auto_int", "auto_int_off") and value == "auto":
             return "auto"
+        if kind == "auto_int_off" and value == "off":
+            return "off"
         if from_text and isinstance(value, str):
             try:
                 value = float(value) if kind == "num" else int(value)
@@ -168,7 +203,8 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
         ok = (isinstance(value, (int, float)) and not isinstance(value, bool)) if kind == "num" \
             else _is_int(value)
         if not ok:
-            raise bad('expected "auto" or an integer' if kind == "cpu_reserve"
+            raise bad('expected "auto", "off" or an integer' if kind == "auto_int_off"
+                      else 'expected "auto" or an integer' if kind in ("cpu_reserve", "auto_int")
                       else "expected a number")
         if value < bound:
             raise bad(f"must be >= {bound}")

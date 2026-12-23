@@ -2,7 +2,8 @@
 
 Real embedding model.  N agents each take ``turns`` turns at the same time (one thread per
 agent); the model answers after a short fixed time so memory work dominates.  Reported per N:
-throughput, turn latency, the highest number of ``prepare`` calls running at once against the
+throughput, turn latency, the highest number of ``prepare`` calls running at once (callers inside it, and those
+doing work, i.e. past the CPU permit) against the
 CPUs the process may use (``cpu_eff``), and how often vector search was skipped because all
 query slots were busy (the silent keyword-only fallback that MEMCHG-1 replaces; there is no
 counter for it in the SDK, so this wraps ``_start_vector_query`` of the store, in the
@@ -45,7 +46,7 @@ def _one_run(n: int, turns: int) -> dict:
     for i in range(n):
         AgentNode(wf, f"A{i}", role="r", llm=fixed_latency_llm(MODEL_S, with_state=True))
     store = wf.memory_store
-    gauge, skipped = _Gauge(), {"count": 0, "queries": 0}
+    gauge, working, skipped = _Gauge(), _Gauge(), {"count": 0, "queries": 0}
     original_query = store._start_vector_query
 
     def counting_query(*args, **kwargs):
@@ -68,6 +69,16 @@ def _one_run(n: int, turns: int) -> dict:
                 gauge.leave()
         memory.prepare = prepare
 
+        original_inner = memory._prepare            # inside the CPU permit, when there is one
+
+        def inner(*a, _orig=original_inner, **k):
+            working.enter()
+            try:
+                return _orig(*a, **k)
+            finally:
+                working.leave()
+        memory._prepare = inner
+
     for i in range(n):                           # one turn each, before timing: model, tables
         wf.send(f"A{i}", "warm up the store")
 
@@ -83,9 +94,10 @@ def _one_run(n: int, turns: int) -> dict:
     with h.Probe() as probe, ThreadPoolExecutor(max_workers=n) as pool:
         list(pool.map(agent, range(n)))
     store.flush()
+    fallbacks = store.vector_fallbacks()         # busy, too slow or failed: every keyword-only answer
     wf.close_sync()
-    return {"wall_s": probe.wall, "cpu_s": probe.cpu, "latencies": latencies,
-            "peak_prepare": gauge.peak, "vector_skipped": skipped["count"],
+    return {"vector_fallbacks": fallbacks, "wall_s": probe.wall, "cpu_s": probe.cpu, "latencies": latencies,
+            "peak_prepare": gauge.peak, "peak_working": working.peak, "vector_skipped": skipped["count"],
             "vector_queries": skipped["queries"], "rss_bytes": probe.rss}
 
 
@@ -108,8 +120,10 @@ def run(reps: int = 5, quick: bool = False) -> dict:
                 "cpu_s_per_rep": [r["cpu_s"] for r in items],
                 "cpu_utilisation_per_rep": [r["cpu_s"] / r["wall_s"] for r in items],
                 "peak_concurrent_prepare": max(r["peak_prepare"] for r in items),
+                "peak_prepare_working": max(r["peak_working"] for r in items),
                 "vector_skipped_per_rep": [r["vector_skipped"] for r in items],
                 "vector_queries_per_rep": [r["vector_queries"] for r in items],
+                "vector_fallbacks_per_rep": [r["vector_fallbacks"] for r in items],
                 "peak_rss_bytes": max(r["rss_bytes"] for r in items)}
             summary[f"BM-04 N={n} throughput"] = {"value": h.median(throughput),
                                                   "unit": "turns/s", "gate": None}
@@ -117,8 +131,14 @@ def run(reps: int = 5, quick: bool = False) -> dict:
             summary[f"BM-04 N={n} peak concurrent prepare"] = {
                 "value": float(max(r["peak_prepare"] for r in items)), "unit": f"of {cpu_eff} cpu",
                 "gate": None}
+            summary[f"BM-04 N={n} peak prepare doing work"] = {
+                "value": float(max(r["peak_working"] for r in items)), "unit": f"of {cpu_eff} cpu",
+                "gate": None}
             summary[f"BM-04 N={n} vector searches skipped (median)"] = {
                 "value": h.median([r["vector_skipped"] for r in items]), "unit": "count",
+                "gate": None}
+            summary[f"BM-04 N={n} vector fallbacks (median)"] = {
+                "value": h.median([r["vector_fallbacks"] for r in items]), "unit": "count",
                 "gate": None}
     return h.make_result("BM-04", "CPU saturation, memory on",
                          {"agents": sizes, "turns_per_agent": turns, "model_latency_s": MODEL_S,

@@ -43,7 +43,10 @@ CREATE TABLE IF NOT EXISTS ops(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, seq INTEGER, kind TEXT, workflow_id TEXT,
   agent_id TEXT, node_id TEXT, state TEXT, issued REAL, started REAL, ended REAL,
   permits_waited_json TEXT, worker TEXT, attempt INTEGER, after_failure INTEGER, error_json TEXT,
+  state_json TEXT, cpu_time_s REAL, cpu_basis TEXT,
   PRIMARY KEY(run_id, op_id));
+CREATE TABLE IF NOT EXISTS run_blobs(
+  run_id TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(run_id, sha256));
 CREATE TABLE IF NOT EXISTS op_parents(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, parent_id TEXT NOT NULL, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_provenance(
@@ -66,8 +69,16 @@ CREATE INDEX IF NOT EXISTS events_by_agent ON events(run_id, workflow_id, agent_
 CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id);
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
-_RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events")
-SCHEMA_VERSION = 2
+_RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs")
+SCHEMA_VERSION = 3
+SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
+BLOB_LIMIT = 64 * 1024     # a value over this many bytes is stored as a blob file (spec 13.2)
+BLOB_GRACE_S = 600.0       # an unreferenced blob younger than this may belong to a run being written
+WRITE_ATTEMPTS = 2
+DISABLE_AFTER = 5          # consecutive failed batches before the store stops recording
+BLOB_PREFIX = "blob:sha256:"
+_OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "TEXT"}
+_JOB = "\0job"
 _RUNS_ADDED_COLUMNS = {"exit_code": "INTEGER", "dropped": "INTEGER NOT NULL DEFAULT 0",
                        "error_json": "TEXT", "trace_id": "TEXT"}
 
@@ -116,7 +127,9 @@ class RunStore:
     def __init__(self, path: str, *, create: bool = True, best_effort: bool = False):
         self.path = path
         self.available = False
-        self.dropped = 0
+        self.dropped = 0        # records lost: queue full, store failing, or a job that raised
+        self.degraded = 0       # records written without their text because the queue was filling
+        self.failed_jobs = 0
         self._lock = threading.RLock()
         self._queue: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]" = \
             queue.Queue(maxsize=QUEUE_SIZE)
@@ -157,6 +170,10 @@ class RunStore:
                 for column, kind in _RUNS_ADDED_COLUMNS.items():     # older stores
                     if column not in have:
                         conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
+                have_ops = {row[1] for row in conn.execute("PRAGMA table_info(ops)")}
+                for column, kind in _OPS_ADDED_COLUMNS.items():
+                    if column not in have_ops:
+                        conn.execute(f"ALTER TABLE ops ADD COLUMN {column} {kind}")
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             try:
                 os.chmod(self.path, 0o600)
@@ -275,9 +292,18 @@ class RunStore:
                         pass
             removed = len(doomed)
         self._guard("prune", go)
+        self._guard("blob cleanup", self._collect_blobs)
         return removed
 
-    # -- queued records (used from M2 on) ----------------------------------------------------
+    # -- queued records ----------------------------------------------------------------------
+    def _start_writer(self) -> None:
+        if self._writer is None:
+            with self._lock:
+                if self._writer is None:
+                    self._writer = threading.Thread(target=self._drain, daemon=True,
+                                                    name="motif-runstore-writer")
+                    self._writer.start()
+
     def enqueue(self, table: str, row: Dict[str, Any]) -> bool:
         """Queue a record; never blocks.  Returns False (and counts) when dropped."""
         if not self.available or table not in _RUN_TABLES:
@@ -287,12 +313,27 @@ class RunStore:
         except queue.Full:
             self.dropped += 1
             return False
-        if self._writer is None:
-            with self._lock:
-                if self._writer is None:
-                    self._writer = threading.Thread(target=self._drain, daemon=True,
-                                                    name="motif-runstore-writer")
-                    self._writer.start()
+        self._start_writer()
+        return True
+
+    def under_pressure(self) -> bool:
+        """The queue is filling up: callers should leave bulky text out of what they queue."""
+        return self._queue.qsize() >= SHED_AT * self._queue.maxsize
+
+    def enqueue_job(self, job) -> bool:
+        """Queue work for the writer thread: ``job()`` returns the records to write, each
+        ``(table, row)`` or ``("sql", statement, parameters)``.  Run there, off the caller's
+        thread, so serialising, redacting and writing blobs cost a turn nothing.  Never blocks;
+        False (counted) when the store is down or the queue is full."""
+        if not self.available:
+            self.dropped += 1
+            return False
+        try:
+            self._queue.put_nowait((_JOB, job))
+        except queue.Full:
+            self.dropped += 1
+            return False
+        self._start_writer()
         return True
 
     def _table_columns(self, table: str) -> List[str]:
@@ -301,7 +342,55 @@ class RunStore:
                                     self._conn.execute(f"PRAGMA table_info({table})")]
         return self._columns[table]
 
+    def _resolve(self, batch) -> List[Tuple[str, Sequence[Any]]]:
+        """The statements of a batch.  A job that raises is counted and skipped; nothing it
+        raises reaches the application."""
+        statements: List[Tuple[str, Sequence[Any]]] = []
+        for entry in batch:
+            if entry is None:
+                continue
+            if entry[0] == _JOB:
+                try:
+                    produced = entry[1]() or ()
+                except Exception as exc:                # noqa: BLE001
+                    self.failed_jobs += 1
+                    self.dropped += 1
+                    self._warn(f"a provenance record could not be built "
+                               f"({type(exc).__name__}: {exc}); it was dropped")
+                    continue
+            else:
+                produced = (entry,)
+            for item in produced:
+                try:
+                    if item[0] == "sql":
+                        statements.append((item[1], item[2]))
+                        continue
+                    table, row = item
+                    cols = [c for c in row if c in self._table_columns(table)]
+                    statements.append((
+                        f"INSERT OR REPLACE INTO {table}({','.join(cols)}) "
+                        f"VALUES ({','.join('?' * len(cols))})", [row[c] for c in cols]))
+                except Exception as exc:                # noqa: BLE001
+                    self.dropped += 1
+                    self._warn(f"a record could not be written ({type(exc).__name__}: {exc})")
+        return statements
+
+    def _write(self, statements) -> bool:
+        for attempt in range(WRITE_ATTEMPTS):
+            try:
+                with self._lock:
+                    with self._conn:
+                        for sql, params in statements:
+                            self._conn.execute(sql, params)
+                return True
+            except (OSError, apsw.Error) as exc:
+                last = exc
+                time.sleep(0.05 * (attempt + 1))
+        self._warn(f"run store write failed ({last}); the batch was dropped")
+        return False
+
     def _drain(self) -> None:
+        failures = 0
         while True:
             item = self._queue.get()
             batch = [item]
@@ -311,22 +400,98 @@ class RunStore:
                 except queue.Empty:
                     break
             stop = any(b is None for b in batch)
-
-            def go():
-                with self._conn:
-                    for entry in batch:
-                        if entry is None:
-                            continue
-                        table, row = entry
-                        cols = [c for c in row if c in self._table_columns(table)]
-                        self._conn.execute(
-                            f"INSERT OR REPLACE INTO {table}({','.join(cols)}) "
-                            f"VALUES ({','.join('?' * len(cols))})", [row[c] for c in cols])
-            self._guard("write batch", go)
-            for _ in batch:
-                self._queue.task_done()
+            try:
+                statements = self._resolve(batch)
+                if statements and self.available:
+                    if self._write(statements):
+                        failures = 0
+                    else:
+                        failures += 1
+                        self.dropped += sum(1 for b in batch if b is not None)
+                        if failures >= DISABLE_AFTER:
+                            self.available = False
+                            self._warn("run store failed repeatedly; recording stopped")
+            except Exception as exc:                     # noqa: BLE001 - the writer must not die
+                self.dropped += sum(1 for b in batch if b is not None)
+                self._warn(f"run store writer error ({type(exc).__name__}: {exc})")
+            finally:
+                for _ in batch:
+                    self._queue.task_done()
             if stop:
                 return
+
+    # -- blobs: values over BLOB_LIMIT are files, named by their hash -------------------------
+    @property
+    def blob_dir(self) -> str:
+        return (self.path[:-3] if self.path.endswith(".db") else self.path) + ".blobs"
+
+    def put_blob(self, text: str) -> str:
+        """Store ``text`` as a blob file (once, whatever its users) and return its reference."""
+        data = text.encode("utf-8", "replace")
+        digest = hashlib.sha256(data).hexdigest()
+        dest = os.path.join(self.blob_dir, digest)
+        if not os.path.exists(dest):
+            os.makedirs(self.blob_dir, mode=0o700, exist_ok=True)
+            tmp = f"{dest}.{os.getpid()}.{threading.get_ident()}.tmp"
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        return BLOB_PREFIX + digest
+
+    def read_blob(self, ref: str) -> str:
+        """The text a blob reference stands for; a value that is not a reference is returned
+        as it is.  Raises ``OSError`` for a blob that is gone."""
+        if not isinstance(ref, str) or not ref.startswith(BLOB_PREFIX):
+            return ref
+        digest = ref[len(BLOB_PREFIX):]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise OSError(f"bad blob reference {ref!r}")
+        with open(os.path.join(self.blob_dir, digest), "rb") as handle:
+            return handle.read().decode("utf-8", "replace")
+
+    def _collect_blobs(self) -> None:
+        """Delete blob files no run refers to.  A young file is kept: its run may not have
+        committed the reference yet."""
+        try:
+            names = os.listdir(self.blob_dir)
+        except OSError:
+            return
+        used = {row[0] for row in self._conn.execute("SELECT DISTINCT sha256 FROM run_blobs")}
+        now = time.time()
+        for name in names:
+            if name in used:
+                continue
+            path = os.path.join(self.blob_dir, name)
+            try:
+                if now - os.path.getmtime(path) > BLOB_GRACE_S:
+                    os.unlink(path)
+            except OSError:
+                pass
+
+    def set_run_note(self, run_id: str, key: str, value: Any) -> None:
+        """Merge ``{key: value}`` into the run's ``config_json`` (what the run recorded about
+        itself: redactor, capture mode, drops)."""
+        def go():
+            row = self._conn.execute("SELECT config_json FROM runs WHERE run_id=?",
+                                     (run_id,)).fetchone()
+            if row is None:
+                return
+            try:
+                config = json.loads(row[0] or "{}")
+            except ValueError:
+                config = {}
+            config[key] = value
+            self._conn.execute("UPDATE runs SET config_json=? WHERE run_id=?",
+                               (json.dumps(config), run_id))
+        self._guard("set_run_note", go)
 
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout

@@ -1,0 +1,415 @@
+"""The provenance recorder (FR-OBS-02..05, spec 13.2/13.3).
+
+It implements the sink contract of :mod:`motif_ai.core.provenance_sink` and writes into the run
+store.  The design goal is that recording never costs a turn more than building a small record
+and queueing it:
+
+* **Caller's thread** (:meth:`begin_op`, :meth:`op_prepared`, :meth:`end_op`, :meth:`on_event`):
+  take references and copies of small things, queue a closure.  No JSON, no redaction, no file
+  I/O.  The one exception is the state snapshot (FR-OBS-05), which must be taken then, because
+  the state keeps changing; it is capped and skipped when the queue is filling or capture is
+  ``refs``.
+* **Writer thread** (the closures): redact (``redact.SafeRedactor``, replaceable by Agent OS),
+  serialise, move values over 64 KiB to blob files, return the rows.
+* **Pressure**: payload goes before structure.  Above 80 % of the queue, new turns are recorded
+  without their text (ids, versions, scores, timings, usage stay); only a full queue drops
+  records.  Both are counted and written to the run (``config_json["provenance"]``).
+* **Failure**: nothing here raises into the application; a record that cannot be built or
+  written is counted and logged once.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+from motif_ai.core.provenance_sink import configure_sink
+from motif_ai.runtime.redact import SafeRedactor
+from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
+
+log = logging.getLogger("motif_ai.runtime.provenance")
+
+STATE_CAP = 64 * 1024            # FR-OBS-05: snapshot size cap (bytes of JSON)
+LOSSY_CHARS = 2000               # an object that is not JSON is stored as its repr, this long
+CAPTURE_MODES = ("full", "refs")
+
+
+def _lossy(value: Any) -> Any:
+    return {"_lossy": repr(value)[:LOSSY_CHARS]}
+
+
+def _note(value: Any) -> str:
+    return f"<not serialisable: {type(value).__name__}>"
+
+
+class _Op:
+    """What the recorder knows of a running turn."""
+
+    __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
+                 "first", "lock", "ended", "late", "service")
+
+    def __init__(self, call_id, seq, kind, workflow, agent, issued, worker) -> None:
+        self.service = kind.startswith("service")      # then ``agent`` is the node's name
+        self.call_id, self.seq = call_id, seq
+        self.kind = "service" if self.service else kind
+        self.workflow, self.agent = workflow, agent
+        self.issued, self.worker = issued, worker
+        self.events: List[tuple] = []
+        self.first: Optional[Dict[str, Any]] = None
+        self.lock = threading.Lock()          # orders the end of the turn and a late state block
+        self.ended = False
+        self.late: Optional[Dict[str, Any]] = None
+
+
+class ProvenanceRecorder:
+    def __init__(self, store: RunStore, run_id: str, redactor: SafeRedactor,
+                 capture: str = "full") -> None:
+        if capture not in CAPTURE_MODES:
+            raise ValueError(f"capture must be one of {CAPTURE_MODES}")
+        self.store = store
+        self.run_id = run_id
+        self.redactor = redactor
+        self.capture = capture
+        self.errors = 0
+        self.snapshots_skipped = 0
+        self._seq = itertools.count(1)
+        self._open: Dict[str, _Op] = {}
+        self._last: Dict[Tuple[str, str], str] = {}
+        self._warned = False
+
+    # -- install ---------------------------------------------------------------------------
+    def install(self) -> None:
+        configure_sink(self)
+
+    def uninstall(self) -> None:
+        configure_sink(None)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop recording, let the writer finish, and note on the run what was recorded."""
+        self.uninstall()
+        self.store.flush(timeout)
+        self.store.set_run_note(self.run_id, "provenance", self.summary())
+
+    def summary(self) -> Dict[str, Any]:
+        return {"capture": self.capture, "redactor": self.redactor.source,
+                "redaction_failures": self.redactor.failures,
+                "dropped": self.store.dropped, "degraded": self.store.degraded,
+                "failed_records": self.store.failed_jobs, "recorder_errors": self.errors,
+                "in_flight_at_end": len(self._open),
+                "complete": not (self.store.dropped or self.store.degraded
+                                 or self.store.failed_jobs or self.errors)}
+
+    # -- sink contract: called on the application's threads ----------------------------------
+    def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = ""):
+        name = getattr(workflow, "name", "") or ""
+        now = time.time()
+        op = _Op(call_id, next(self._seq), kind, name, agent, now,
+                 threading.current_thread().name)
+        self._open[call_id] = op
+        parents = []
+        if op.service:
+            if parent_id:
+                parents.append((parent_id, "call"))     # the op whose code made the call
+        else:
+            previous = self._last.get((name, agent))
+            self._last[(name, agent)] = call_id
+            if previous:
+                parents.append((previous, "fifo"))      # the agent's turns run in issue order
+            if parent_id:
+                made_by = self._open.get(parent_id)     # a service call, or an episode step
+                parents.append((parent_id, "call" if made_by is not None and made_by.service
+                                else "episode"))
+        run_id = self.run_id
+        agent_id = None if op.service else agent
+
+        def job():
+            rows: List[tuple] = [("ops", {
+                "run_id": run_id, "op_id": call_id, "seq": op.seq, "kind": kind,
+                "workflow_id": name, "agent_id": agent_id, "node_id": agent, "state": "running",
+                "issued": now, "started": now, "worker": op.worker, "attempt": 1,
+                "after_failure": 0})]
+            rows += [("op_parents", {"run_id": run_id, "op_id": call_id, "parent_id": pid,
+                                     "kind": pk}) for pid, pk in parents]
+            return rows
+        self.store.enqueue_job(job)
+        return op
+
+    def service_inputs(self, op: _Op, args: tuple, kwargs: dict) -> None:
+        """What a service node was called with.  Kept by reference and written when the call
+        ends, so a value the service changes in place is recorded as it was left."""
+        op.first = {"args": args, "kwargs": kwargs}
+
+    def op_prepared(self, op: _Op, prepared) -> None:
+        """Take what the first request is made of.  Copies of small lists only."""
+        op.first = {
+            "turn": prepared.turn, "conversation_id": prepared.conversation_id,
+            "system_prompt": prepared.system_prompt, "context": list(prepared.context),
+            "shown": list(prepared.shown_nodes), "refs": list(prepared.refs),
+        }
+
+    def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
+        ended = time.time()
+        pressure = self.store.under_pressure()
+        text = self.capture == "full" and not pressure
+        if self.capture == "full" and pressure:
+            self.store.degraded += 1                    # counted: this turn is recorded without text
+        state_text = self._snapshot(workflow) if text and not op.service else None
+        usage = {"prompt_tokens": getattr(call, "prompt_tokens", 0),
+                 "completion_tokens": getattr(call, "completion_tokens", 0),
+                 "llm_calls": getattr(call, "llm_calls", 0),
+                 "tool_calls": getattr(call, "tool_calls", 0)}
+        first = op.first
+        final = None
+        if prepared is not None:
+            final = {"retrievals": list(prepared.retrievals), "recalls": list(prepared.recalls),
+                     "fallback": prepared.vector_fallback, "turn": prepared.turn,
+                     "conversation_id": prepared.conversation_id,
+                     "recall_prompt": prepared.system_prompt if prepared.recalls else None}
+        events = tuple(op.events)
+        failure = None if error is None else (type(error).__name__, str(error))
+        run_id, started = self.run_id, op.issued
+        if op.service:
+            first = op.first
+            with op.lock:
+                op.ended = True
+                self.store.enqueue_job(lambda: self._service_rows(
+                    run_id, op, started, ended, text, first, response, failure, cpu))
+            self._open.pop(op.call_id, None)
+            return
+        with op.lock:
+            op.ended = True
+            if op.late is not None:                      # the state block came before the end
+                usage = op.late
+            self.store.enqueue_job(lambda: self._end_rows(
+                run_id, op, started, ended, text, state_text, usage, first, final, events,
+                failure, cpu))
+        self._open.pop(op.call_id, None)
+
+    def state_stored(self, call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
+                     completion_tokens: int) -> None:
+        """With early return the state block arrives after the reply: the whole call's usage."""
+        run_id = self.run_id
+        usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                 "state_usable": usable, "recalled": recalled, "complete": True}
+        op = self._open.get(call_id)
+        if op is not None:
+            with op.lock:
+                if not op.ended:                         # the turn has not ended: it will use this
+                    op.late = usage
+                    return
+        self.store.enqueue_job(lambda: [(
+            "sql", "UPDATE turn_provenance SET usage_json=? WHERE run_id=? AND op_id=?",
+            (json.dumps(usage), run_id, call_id))])
+
+    def on_event(self, event) -> None:
+        op = self._open.get(event.span_id) or self._open.get(event.parent_span_id)
+        if op is None:
+            return
+        kind = event.event_type
+        if kind == "llm_request_start":
+            op.events.append(("req", event.timestamp, event.endpoint, event.model, event.attempt))
+        elif kind == "llm_request_end":
+            op.events.append(("req_end", event.timestamp, event.attempt, event.status_code,
+                              event.latency_s, event.prompt_tokens, event.completion_tokens,
+                              event.finish_reason, event.stream, event.ttft_s))
+        elif kind == "llm_retry":
+            op.events.append(("retry", event.timestamp, event.attempt, event.status_code,
+                              event.reason, event.delay_s))
+        elif kind == "tool_call_start":
+            op.events.append(("tool", event.timestamp, event.span_id, event.tool_name,
+                              event.arguments_preview))
+        elif kind == "tool_call_end":
+            op.events.append(("tool_end", event.timestamp, event.span_id, event.latency_s,
+                              event.is_error, event.result_preview))
+
+    # -- the state snapshot, the one thing taken on the caller's thread (FR-OBS-05) ----------
+    def _snapshot(self, workflow) -> Optional[str]:
+        try:
+            state = workflow.state
+            beliefs = workflow.beliefs.snapshot()
+            text = json.dumps({"state": state, "beliefs": beliefs}, default=_note)
+            if len(text) > STATE_CAP:
+                self.snapshots_skipped += 1
+                text = json.dumps({"_truncated": True, "bytes": len(text),
+                                   "keys": sorted(map(str, state))[:50]})
+            return text
+        except Exception as exc:                        # noqa: BLE001 - mutated meanwhile, cyclic...
+            self.snapshots_skipped += 1
+            return json.dumps({"_error": type(exc).__name__})
+
+    # -- on the writer thread -----------------------------------------------------------------
+    def _blob(self, rows: List[tuple], text: Optional[str]) -> Optional[str]:
+        """Redacted text; a value over BLOB_LIMIT is stored as a blob file and replaced by its
+        reference."""
+        if text is None:
+            return None
+        text = self.redactor.redact_text(text)
+        if len(text) <= BLOB_LIMIT // 4 or len(text.encode("utf-8", "replace")) <= BLOB_LIMIT:
+            return text                                  # (a character takes at most 4 bytes)
+        try:
+            ref = self.store.put_blob(text)
+        except OSError as exc:
+            self.store.failed_jobs += 1
+            return f"[blob not stored: {type(exc).__name__}]"
+        rows.append(("run_blobs", {"run_id": self.run_id, "sha256": ref.rsplit(":", 1)[1]}))
+        return ref
+
+    def _dump(self, rows: List[tuple], value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        safe = self.redactor.redact(value)
+        return self._blob(rows, json.dumps(safe, default=_lossy))
+
+    def _service_rows(self, run_id, op, started, ended, full, inputs, result, failure,
+                      cpu) -> List[tuple]:
+        """The end of a service-node call: the op, and what went in and came out (FR-APP-05).
+        Without full capture only the types are kept."""
+        rows: List[tuple] = []
+        error_json = None
+        if failure is not None:
+            name, message = failure
+            error_json = json.dumps({"type": name} if self.capture == "refs"
+                                    else {"type": name, "message": self.redactor.redact_text(message)})
+        rows.append(("ops", {
+            "run_id": run_id, "op_id": op.call_id, "seq": op.seq, "kind": "service",
+            "workflow_id": op.workflow, "agent_id": None, "node_id": op.agent,
+            "state": "failed" if failure is not None else "completed", "issued": started,
+            "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
+            "after_failure": 0, "error_json": error_json,
+            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
+        args, kwargs = ((), {}) if inputs is None else (inputs["args"], inputs["kwargs"])
+        if full:
+            inputs_json = self._dump(rows, {"args": list(args), "kwargs": dict(kwargs)})
+            outputs_json = None if failure is not None else self._dump(rows, result)
+        else:
+            inputs_json = json.dumps({"args": [type(a).__name__ for a in args],
+                                      "kwargs": {k: type(v).__name__ for k, v in kwargs.items()}})
+            outputs_json = None if failure is not None else json.dumps(type(result).__name__)
+        rows.append(("service_io", {
+            "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
+            "node_id": op.agent, "inputs": inputs_json, "outputs": outputs_json,
+            "codec": "json"}))
+        return rows
+
+    def _end_rows(self, run_id, op, started, ended, text, state_text, usage, first, final,
+                  events, failure, cpu) -> List[tuple]:
+        rows: List[tuple] = []
+        error_json = None
+        if failure is not None:
+            name, message = failure
+            error_json = json.dumps({"type": name} if self.capture == "refs"
+                                    else {"type": name, "message": self.redactor.redact_text(message)})
+        state_json = None
+        if state_text is not None:
+            try:
+                state_json = self._dump(rows, json.loads(state_text))
+            except ValueError:
+                state_json = self._blob(rows, state_text)
+        rows.append(("ops", {
+            "run_id": run_id, "op_id": op.call_id, "seq": op.seq, "kind": op.kind,
+            "workflow_id": op.workflow, "agent_id": op.agent, "node_id": op.agent,
+            "state": "failed" if failure is not None else "completed", "issued": started,
+            "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
+            "after_failure": 0, "error_json": error_json, "state_json": state_json,
+            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
+        if first is None and final is None:
+            return rows                                  # a turn with no memory: no prompt to record
+        first = first or {}
+        final = final or {}
+        full = text
+        retrievals = final.get("retrievals", [])
+        if not full:
+            retrievals = [{k: v for k, v in r.items() if k != "query"} for r in retrievals]
+        context = None
+        if full and first.get("context") is not None:
+            context = [self._message(m) for m in first["context"]]
+        recalls = final.get("recalls", [])
+        phases = {"kind": op.kind, "issued": started, "ended": ended,
+                  "latency_s": round(ended - started, 6),
+                  "vector_fallback": final.get("fallback"),
+                  "recalls": recalls if full else len(recalls),
+                  "tools": self._tools(events, full), "call_id": op.call_id,
+                  "recall_system_prompt": final.get("recall_prompt") if full else None}
+        rows.append(("turn_provenance", {
+            "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
+            "agent_id": op.agent, "conversation_id": final.get("conversation_id")
+            or first.get("conversation_id"), "turn": final.get("turn", first.get("turn")),
+            "call_id": op.call_id,
+            "system_prompt": self._blob(rows, first.get("system_prompt")) if full else None,
+            "context_json": self._dump(rows, context) if context is not None else None,
+            "shown_json": self._dump(rows, {"shown": first.get("shown", []),
+                                            "refs": first.get("refs", [])}),
+            "retrieval_json": self._dump(rows, retrievals),
+            "model_json": self._dump(rows, self._requests(events, len(recalls))),
+            "usage_json": json.dumps(usage),
+            "phases_json": self._dump(rows, phases)}))
+        return rows
+
+    @staticmethod
+    def _message(message) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"role": getattr(message, "role", None),
+                               "content": getattr(message, "content", None)}
+        if getattr(message, "tool_call_id", None):
+            out["tool_call_id"] = message.tool_call_id
+        calls = getattr(message, "tool_calls", None)
+        if calls:
+            out["tool_calls"] = [{"id": c.tool_call_id, "name": c.tool_name,
+                                  "arguments": c.arguments} for c in calls]
+        return out
+
+    @staticmethod
+    def _tools(events: tuple, full: bool) -> List[Dict[str, Any]]:
+        tools: Dict[str, Dict[str, Any]] = {}
+        for e in events:
+            if e[0] == "tool":
+                tools[e[2]] = {"name": e[3], "started": e[1]}
+                if full:
+                    tools[e[2]]["arguments"] = e[4]
+            elif e[0] == "tool_end" and e[2] in tools:
+                tools[e[2]].update(latency_s=e[3], is_error=e[4])
+                if full:
+                    tools[e[2]]["result"] = e[5]
+        return list(tools.values())
+
+    @staticmethod
+    def _requests(events: tuple, recalls: int) -> List[Dict[str, Any]]:
+        """FR-OBS-04: every model request with its attempt and the reason it was made."""
+        out: List[Dict[str, Any]] = []
+        tools_since, loops, recalled = 0, 0, 0
+        for e in events:
+            kind = e[0]
+            if kind == "tool_end":
+                tools_since += 1
+            elif kind == "req":
+                _, ts, endpoint, model, attempt = e
+                if attempt > 0:
+                    reason = f"retry {attempt}"
+                elif not out:
+                    reason = "first"
+                elif tools_since:
+                    loops += 1
+                    reason, tools_since = f"tool-loop {loops}", 0
+                elif recalled < recalls:
+                    recalled += 1
+                    reason = "recall"
+                else:
+                    reason = "next"
+                host = ""
+                try:
+                    host = urlparse(endpoint).hostname or ""
+                except ValueError:
+                    pass
+                out.append({"n": len(out) + 1, "reason": reason, "attempt": attempt,
+                            "endpoint_host": host, "model": model, "started": ts})
+            elif out and kind == "req_end":
+                out[-1].update(status=e[3], latency_s=e[4], prompt_tokens=e[5],
+                               completion_tokens=e[6], finish_reason=e[7], stream=e[8],
+                               ttft_s=e[9])
+            elif out and kind == "retry":
+                out[-1].update(failed_status=e[3], retry_reason=e[4], delay_s=e[5])
+        return out

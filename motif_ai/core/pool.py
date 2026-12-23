@@ -54,11 +54,12 @@ pool constructor to capture these.
 
 from __future__ import annotations
 
-import asyncio
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Generator, List, Optional, Union
 
+from motif_ai.core.executor import offload_model
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message, ToolCallMessage, ToolSchema
 from motif_ai.core.observability import (
@@ -125,6 +126,17 @@ class _CandidateStats:
     successes: int = 0
     failures: int = 0
     total_latency_s: float = 0.0
+
+    # Mutators.  The pool calls them with its lock held (BUG-2).
+    def start(self) -> None:
+        self.calls += 1
+
+    def succeed(self, latency_s: float) -> None:
+        self.successes += 1
+        self.total_latency_s += latency_s
+
+    def fail(self) -> None:
+        self.failures += 1
 
     @property
     def avg_latency_s(self) -> float:
@@ -208,9 +220,17 @@ class LLMPool:
         # Mutable cursor for round_robin
         self._rr_index: int = 0
 
+        # Guards the cursor and the counters (BUG-2).  Held for a few arithmetic operations
+        # only: never across a model call or an observability emit.
+        self._lock = threading.Lock()
+
     # ------------------------------------------------------------------
     # Policy: ordered list of candidates to try on this call
     # ------------------------------------------------------------------
+
+    def _count_failure(self, stats: _CandidateStats) -> None:
+        with self._lock:
+            stats.fail()
 
     def _ordered_candidates(self) -> List[LLMCandidate]:
         """Return candidates in the order dictated by the current policy."""
@@ -223,16 +243,16 @@ class LLMPool:
         if self.policy == "round_robin":
             # Rotate so the next candidate in line is first.
             n = len(self.candidates)
-            start = self._rr_index % n
-            self._rr_index = (self._rr_index + 1) % n
+            with self._lock:
+                start = self._rr_index % n
+                self._rr_index = (self._rr_index + 1) % n
             return self.candidates[start:] + self.candidates[:start]
 
         if self.policy == "reliability":
             # Sort by success_rate descending; tie-break by priority.
-            return sorted(
-                self.candidates,
-                key=lambda c: (-self._stats[c.name].success_rate, c.priority),
-            )
+            with self._lock:
+                rates = {c.name: self._stats[c.name].success_rate for c in self.candidates}
+            return sorted(self.candidates, key=lambda c: (-rates[c.name], c.priority))
 
         return list(self.candidates)  # unreachable after __init__ validation
 
@@ -252,8 +272,9 @@ class LLMPool:
         last_exc: Exception = RuntimeError("No candidates available.")
 
         for idx, candidate in enumerate(ordered):
-            stats = self._stats[candidate.name]
-            stats.calls += 1
+            with self._lock:
+                stats = self._stats[candidate.name]
+                stats.start()
 
             if self._observability:
                 _safe_emit(self._observability, LLMPoolRoute(
@@ -271,13 +292,13 @@ class LLMPool:
                 fn = getattr(candidate.llm, method)
                 result = fn(*args, **kwargs)
                 latency = time.time() - t0
-                stats.successes += 1
-                stats.total_latency_s += latency
+                with self._lock:
+                    stats.succeed(latency)
                 return result
             except IncompleteReplyError as exc:
                 if exc.reason != "dropped":
                     raise   # a limit of the request, not a fault of the candidate
-                stats.failures += 1
+                self._count_failure(stats)
                 last_exc = exc
                 if not self.fallback or idx == len(ordered) - 1:
                     raise
@@ -288,7 +309,7 @@ class LLMPool:
                         error_type=type(exc).__name__, error_message=str(exc)[:200]))
             except Exception as exc:
                 latency = time.time() - t0
-                stats.failures += 1
+                self._count_failure(stats)
                 last_exc = exc
 
                 if not self.fallback or idx == len(ordered) - 1:
@@ -357,8 +378,9 @@ class LLMPool:
         last_exc: Exception = RuntimeError("No candidates available.")
 
         for idx, candidate in enumerate(ordered):
-            stats = self._stats[candidate.name]
-            stats.calls += 1
+            with self._lock:
+                stats = self._stats[candidate.name]
+                stats.start()
 
             if self._observability:
                 _safe_emit(self._observability, LLMPoolRoute(
@@ -378,11 +400,11 @@ class LLMPool:
                     started = True
                     yield chunk
                 latency = time.time() - t0
-                stats.successes += 1
-                stats.total_latency_s += latency
+                with self._lock:
+                    stats.succeed(latency)
                 return
             except Exception as exc:
-                stats.failures += 1
+                self._count_failure(stats)
                 last_exc = exc
 
                 if started or not self.fallback or idx == len(ordered) - 1:
@@ -421,7 +443,7 @@ class LLMPool:
         **kwargs: Any,
     ) -> Union[Message, ToolCallMessage]:
         """Async variant of :meth:`chat`."""
-        return await asyncio.to_thread(self.chat, messages, tools, **kwargs)
+        return await offload_model(self.chat, messages, tools, **kwargs)
 
     # ------------------------------------------------------------------
     # Introspection
@@ -435,9 +457,11 @@ class LLMPool:
         ``name``, ``calls``, ``successes``, ``failures``,
         ``avg_latency_s``, ``success_rate``.
         """
-        return [self._stats[c.name].to_dict() for c in self.candidates]
+        with self._lock:
+            return [self._stats[c.name].to_dict() for c in self.candidates]
 
     def reset_stats(self) -> None:
         """Reset all runtime counters to zero."""
-        for name in self._stats:
-            self._stats[name] = _CandidateStats(name=name)
+        with self._lock:
+            for name in self._stats:
+                self._stats[name] = _CandidateStats(name=name)

@@ -1,0 +1,507 @@
+{
+  "benchmark": "BM-04",
+  "created": "20261217T163758Z",
+  "metadata": {
+    "commit": "d443f83608fde54695518720db6ff17b829b3c80",
+    "dependencies": [
+      "Jinja2==3.1.6",
+      "MarkupSafe==3.0.3",
+      "PyJWT==2.12.1",
+      "PyYAML==6.0.3",
+      "Pygments==2.19.2",
+      "annotated-types==0.7.0",
+      "anyio==4.12.1",
+      "apsw==3.54.1.0",
+      "astroid==4.4.1",
+      "attrs==26.1.0",
+      "build==1.4.0",
+      "certifi==2026.2.25",
+      "cffi==2.0.0",
+      "charset-normalizer==3.4.6",
+      "choreo-mini==0.2.0",
+      "click==8.5.1",
+      "cryptography==48.0.0",
+      "dill==0.4.1",
+      "docutils==0.22.4",
+      "fastembed==0.9.1",
+      "filelock==4.3.2",
+      "flatbuffers==25.12.19",
+      "fsspec==2026.9.0",
+      "googleapis-common-protos==1.76.0",
+      "grpcio==1.86.0",
+      "h11==0.16.0",
+      "hf-xet==1.8.0",
+      "httpcore==1.0.9",
+      "httpx-sse==0.4.3",
+      "httpx==0.28.1",
+      "huggingface_hub==1.33.0",
+      "id==1.6.1",
+      "idna==3.11",
+      "iniconfig==2.3.0",
+      "isort==9.0.2",
+      "jaraco.classes==3.4.0",
+      "jaraco.context==6.1.1",
+      "jaraco.functools==4.4.0",
+      "jsonpatch==1.33",
+      "jsonpointer==3.0.0",
+      "jsonschema-specifications==2025.9.1",
+      "jsonschema==4.26.0",
+      "keyring==25.7.0",
+      "langchain-core==1.2.19",
+      "langgraph-checkpoint==4.0.1",
+      "langgraph-prebuilt==1.0.8",
+      "langgraph-sdk==0.3.11",
+      "langgraph==1.1.2",
+      "langsmith==0.7.18",
+      "loguru==0.7.3",
+      "markdown-it-py==4.0.0",
+      "mccabe==0.7.0",
+      "mcp==1.27.1",
+      "mdurl==0.1.2",
+      "mmh3==5.3.1",
+      "more-itertools==10.8.0",
+      "motif-ai-model-bge-small==0.1.0",
+      "motif-ai==0.3.1",
+      "mypy_extensions==1.2.0",
+      "nh3==0.3.3",
+      "numpy==2.5.5",
+      "onnxruntime==1.32.0",
+      "opentelemetry-api==1.46.1",
+      "opentelemetry-exporter-http-transport==0.67b1",
+      "opentelemetry-exporter-otlp-common==0.67b1",
+      "opentelemetry-exporter-otlp-proto-common==1.46.1",
+      "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+      "opentelemetry-exporter-otlp-proto-http==1.46.1",
+      "opentelemetry-proto==1.46.1",
+      "opentelemetry-sdk==1.46.1",
+      "opentelemetry-semantic-conventions==0.67b1",
+      "orjson==3.11.7",
+      "ormsgpack==1.12.2",
+      "packaging==26.0",
+      "pillow==13.0.0",
+      "pip==26.1.1",
+      "platformdirs==4.14.10",
+      "pluggy==1.6.0",
+      "protobuf==7.36.2",
+      "py_rust_stemmers==0.1.8",
+      "pycparser==3.0",
+      "pydantic-settings==2.14.1",
+      "pydantic==2.12.5",
+      "pydantic_core==2.41.5",
+      "pylint==4.2.0",
+      "pyproject_hooks==1.2.0",
+      "pytest-asyncio==1.3.0",
+      "pytest==9.0.2",
+      "python-dotenv==1.2.2",
+      "python-multipart==0.0.28",
+      "readme_renderer==44.0",
+      "referencing==0.37.0",
+      "requests-toolbelt==1.0.0",
+      "requests==2.32.5",
+      "rfc3986==2.0.0",
+      "rich==14.3.3",
+      "rpds-py==0.30.0",
+      "sqlite-vec==0.1.9",
+      "sse-starlette==3.4.4",
+      "starlette==1.0.0",
+      "tenacity==9.1.4",
+      "tokenizers==0.23.3",
+      "tomlkit==0.15.3",
+      "tqdm==4.70.1",
+      "twine==6.2.0",
+      "typing-inspection==0.4.2",
+      "typing_extensions==4.15.0",
+      "urllib3==2.6.3",
+      "uuid_utils==0.14.1",
+      "uvicorn==0.46.0",
+      "xxhash==3.6.0",
+      "zstandard==0.25.0"
+    ],
+    "dirty": false,
+    "implementation": "CPython",
+    "machine": "arm64",
+    "python": "3.13.1",
+    "resources": {
+      "cpu_count": 8,
+      "cpu_eff": 8,
+      "cpu_permits": 7,
+      "cpu_quota": null,
+      "cpu_reserve": 1,
+      "cpus_allowed": 8,
+      "memory_bytes": 8589934592,
+      "memory_source": "sysctl hw.memsize",
+      "platform": "darwin",
+      "pressure": null,
+      "schema": 1,
+      "unknown": {
+        "pressure": "not available on macOS"
+      }
+    },
+    "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"
+  },
+  "parameters": {
+    "agents": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "cpu_eff": 8,
+    "model_latency_s": 0.02,
+    "reps": 5,
+    "turns_per_agent": 10
+  },
+  "runtime": {
+    "available": false,
+    "reason": "runtime executor arrives in milestone M2"
+  },
+  "schema": 1,
+  "summary": {
+    "BM-04 N=1 peak concurrent prepare": {
+      "gate": null,
+      "unit": "of 8 cpu",
+      "value": 1.0
+    },
+    "BM-04 N=1 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 35.36436793177695
+    },
+    "BM-04 N=1 turn p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 27.9141659848392
+    },
+    "BM-04 N=1 vector searches skipped (median)": {
+      "gate": null,
+      "unit": "count",
+      "value": 0
+    },
+    "BM-04 N=16 peak concurrent prepare": {
+      "gate": null,
+      "unit": "of 8 cpu",
+      "value": 16.0
+    },
+    "BM-04 N=16 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 293.1037049125477
+    },
+    "BM-04 N=16 turn p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 49.964791047386825
+    },
+    "BM-04 N=16 vector searches skipped (median)": {
+      "gate": null,
+      "unit": "count",
+      "value": 74
+    },
+    "BM-04 N=2 peak concurrent prepare": {
+      "gate": null,
+      "unit": "of 8 cpu",
+      "value": 2.0
+    },
+    "BM-04 N=2 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 67.35738861003244
+    },
+    "BM-04 N=2 turn p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 28.831916977651417
+    },
+    "BM-04 N=2 vector searches skipped (median)": {
+      "gate": null,
+      "unit": "count",
+      "value": 0
+    },
+    "BM-04 N=4 peak concurrent prepare": {
+      "gate": null,
+      "unit": "of 8 cpu",
+      "value": 4.0
+    },
+    "BM-04 N=4 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 120.13479136720703
+    },
+    "BM-04 N=4 turn p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 32.169333077035844
+    },
+    "BM-04 N=4 vector searches skipped (median)": {
+      "gate": null,
+      "unit": "count",
+      "value": 0
+    },
+    "BM-04 N=8 peak concurrent prepare": {
+      "gate": null,
+      "unit": "of 8 cpu",
+      "value": 8.0
+    },
+    "BM-04 N=8 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 188.41783775386224
+    },
+    "BM-04 N=8 turn p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 39.60691706743091
+    },
+    "BM-04 N=8 vector searches skipped (median)": {
+      "gate": null,
+      "unit": "count",
+      "value": 25
+    }
+  },
+  "title": "CPU saturation, memory on",
+  "variants": {
+    "baseline": {
+      "1": {
+        "cpu_s_per_rep": [
+          0.6929289999999924,
+          0.682770000000005,
+          0.660349999999994,
+          0.6753580000000028,
+          0.6630830000000003
+        ],
+        "cpu_utilisation_per_rep": [
+          2.4504996106598,
+          2.3522514717665035,
+          2.38659912599643,
+          2.3572979300931958,
+          2.350546159608303
+        ],
+        "peak_concurrent_prepare": 1,
+        "peak_rss_bytes": 321208320,
+        "turn_latency": {
+          "max_ms": 33.121249987743795,
+          "mean_ms": 28.330326674040407,
+          "min_ms": 22.209291928447783,
+          "n": 50,
+          "p50_ms": 27.9141659848392,
+          "p95_ms": 32.75399992708117,
+          "p99_ms": 33.121249987743795
+        },
+        "turns_per_s_per_rep": [
+          35.36436793177695,
+          34.451593827591815,
+          36.14142690991825,
+          34.904420027499285,
+          35.448747134345204
+        ],
+        "vector_queries_per_rep": [
+          7,
+          7,
+          7,
+          7,
+          7
+        ],
+        "vector_skipped_per_rep": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "16": {
+        "cpu_s_per_rep": [
+          2.7825150000000036,
+          2.868825000000001,
+          2.8440519999999907,
+          2.741991000000013,
+          3.0508230000000083
+        ],
+        "cpu_utilisation_per_rep": [
+          5.273350440527306,
+          5.1581016102919754,
+          5.210013613524615,
+          5.097282599031309,
+          5.2421767124259135
+        ],
+        "peak_concurrent_prepare": 16,
+        "peak_rss_bytes": 321208320,
+        "turn_latency": {
+          "max_ms": 100.29191698413342,
+          "mean_ms": 50.21734604772064,
+          "min_ms": 20.38025006186217,
+          "n": 800,
+          "p50_ms": 49.964791047386825,
+          "p95_ms": 72.70420796703547,
+          "p99_ms": 87.21962501294911
+        },
+        "turns_per_s_per_rep": [
+          303.22786058093766,
+          287.67744900672426,
+          293.1037049125477,
+          297.43540946888794,
+          274.92524934686276
+        ],
+        "vector_queries_per_rep": [
+          172,
+          172,
+          172,
+          172,
+          172
+        ],
+        "vector_skipped_per_rep": [
+          69,
+          74,
+          78,
+          82,
+          63
+        ]
+      },
+      "2": {
+        "cpu_s_per_rep": [
+          1.0221889999999973,
+          1.0087770000000091,
+          1.0141940000000034,
+          1.0255149999999986,
+          1.0241979999999984
+        ],
+        "cpu_utilisation_per_rep": [
+          3.5609656892688637,
+          3.4771889694398737,
+          3.3135644825316946,
+          3.3892877110629844,
+          3.449365134980895
+        ],
+        "peak_concurrent_prepare": 2,
+        "peak_rss_bytes": 321208320,
+        "turn_latency": {
+          "max_ms": 37.03370795119554,
+          "mean_ms": 28.701243768446147,
+          "min_ms": 20.744916051626205,
+          "n": 100,
+          "p50_ms": 28.831916977651417,
+          "p95_ms": 32.288832939229906,
+          "p99_ms": 36.510667065158486
+        },
+        "turns_per_s_per_rep": [
+          69.67333221681847,
+          68.93870438044964,
+          65.34379975688445,
+          66.09923230889824,
+          67.35738861003244
+        ],
+        "vector_queries_per_rep": [
+          18,
+          18,
+          18,
+          18,
+          18
+        ],
+        "vector_skipped_per_rep": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "4": {
+        "cpu_s_per_rep": [
+          1.4538160000000033,
+          1.4328780000000023,
+          1.53219,
+          1.3959980000000058,
+          1.492367999999999
+        ],
+        "cpu_utilisation_per_rep": [
+          4.3663470461576965,
+          4.404066808166164,
+          4.366582119733621,
+          4.3487290041643805,
+          4.404032295512225
+        ],
+        "peak_concurrent_prepare": 4,
+        "peak_rss_bytes": 321208320,
+        "turn_latency": {
+          "max_ms": 42.00966702774167,
+          "mean_ms": 31.880435862694867,
+          "min_ms": 21.76795795094222,
+          "n": 200,
+          "p50_ms": 32.169333077035844,
+          "p95_ms": 36.47375002037734,
+          "p99_ms": 38.09420904144645
+        },
+        "turns_per_s_per_rep": [
+          120.13479136720703,
+          122.94324591950344,
+          113.99583915137475,
+          124.60559411014522,
+          118.04145614251252
+        ],
+        "vector_queries_per_rep": [
+          40,
+          40,
+          40,
+          40,
+          40
+        ],
+        "vector_skipped_per_rep": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "8": {
+        "cpu_s_per_rep": [
+          2.089456999999996,
+          2.113367999999994,
+          2.1125300000000067,
+          2.088667000000001,
+          2.057056000000003
+        ],
+        "cpu_utilisation_per_rep": [
+          4.975655813979446,
+          4.972892396139744,
+          4.975479184877098,
+          4.318148467086466,
+          5.224130453654367
+        ],
+        "peak_concurrent_prepare": 8,
+        "peak_rss_bytes": 321208320,
+        "turn_latency": {
+          "max_ms": 119.33791602496058,
+          "mean_ms": 40.07499009836465,
+          "min_ms": 22.987833945080638,
+          "n": 400,
+          "p50_ms": 39.60691706743091,
+          "p95_ms": 51.559625077061355,
+          "p99_ms": 90.18262499012053
+        },
+        "turns_per_s_per_rep": [
+          190.5052198338403,
+          188.24520466439384,
+          188.41783775386224,
+          165.39346739663006,
+          203.16920700863213
+        ],
+        "vector_queries_per_rep": [
+          84,
+          84,
+          84,
+          84,
+          84
+        ],
+        "vector_skipped_per_rep": [
+          26,
+          24,
+          27,
+          25,
+          10
+        ]
+      }
+    }
+  }
+}

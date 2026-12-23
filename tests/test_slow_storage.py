@@ -161,6 +161,12 @@ def test_a_send_that_folds_the_note_being_written_loses_nothing(monkeypatch):
     wf, _ = build(maintenance=quiet())
     wf.send("A", "turn 0")
     agent, store = wf.agent_states["A"].memory, wf.memory_store
+    # The test drives the passes itself.  The daemon's own pass (it takes a turn whenever the
+    # agent is behind) could otherwise fold the old nodes first, so that the writer has nothing
+    # to write, or write the fold marks while the writer is still in the middle of its commit
+    # (a pass of its own holds the maintenance lock; the writer here does not): on a loaded
+    # machine either made this test fail now and then.
+    agent._maintenance_closed = True
     agent._merging = False                              # so that sends leave nodes to fold
     wf.remember("A", "code", "QZ-1")
     for i in range(1, 8):

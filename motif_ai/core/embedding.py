@@ -138,15 +138,54 @@ class FastEmbedEmbedder:
 
 
 _default_embedder: Optional[Embedder] = None
+_default_embedder_threads: Optional[int] = None     # the thread count it was loaded with
+_embedder_threads: Optional[int] = None             # process-wide hint for the first load
 _default_embedder_lock = threading.Lock()
 
 
-def default_embedder() -> Embedder:
+def embedder_threads() -> Optional[int]:
+    """The ONNX thread count the default embedder was loaded with, or the one it will be loaded
+    with; ``None`` means the runtime decides."""
+    with _default_embedder_lock:
+        return _default_embedder_threads if _default_embedder is not None else _embedder_threads
+
+
+def _check_threads(threads: Optional[int]) -> None:
+    if threads is not None and (not isinstance(threads, int) or isinstance(threads, bool)
+                                or threads < 1):
+        raise ValueError(f"threads must be a positive integer or None, got {threads!r}")
+
+
+def set_embedder_threads(threads: Optional[int]) -> None:
+    """Set how many ONNX threads the bundled embedder uses when it is first loaded (MEMCHG-4).
+
+    ``None`` lets the runtime decide, as before.  The embedder is loaded once per process, so
+    this must be called before then: after that, asking for a different value raises
+    ``RuntimeError`` (the model cannot change its thread count).
+    """
+    global _embedder_threads
+    _check_threads(threads)
+    with _default_embedder_lock:
+        if _default_embedder is not None and threads != _default_embedder_threads:
+            raise RuntimeError(
+                f"the embedder is already loaded with threads={_default_embedder_threads}; "
+                "set_embedder_threads() must run before it is first used")
+        _embedder_threads = threads
+
+
+def default_embedder(threads: Optional[int] = None) -> Embedder:
     """The bundled embedding model.  Loaded once per process and shared: an
     :class:`Embedder` must be thread-safe, and every memory store would
-    otherwise load its own copy."""
-    global _default_embedder
+    otherwise load its own copy.
+
+    ``threads`` (or, when it is ``None``, :func:`set_embedder_threads`) sets the ONNX thread
+    count for the first load; once the model is loaded the argument is ignored.
+    """
+    global _default_embedder, _default_embedder_threads
+    _check_threads(threads)
     with _default_embedder_lock:
         if _default_embedder is None:
-            _default_embedder = FastEmbedEmbedder()
+            wanted = threads if threads is not None else _embedder_threads
+            _default_embedder = FastEmbedEmbedder(threads=wanted)
+            _default_embedder_threads = wanted
         return _default_embedder

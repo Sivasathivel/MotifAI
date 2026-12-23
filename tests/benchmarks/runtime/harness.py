@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 SCHEMA = 1
 WARM_AFTER = 20                       # operations before "warm" starts (section 19)
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 DEFAULT_OUT = os.path.join(ROOT, "tests", "benchmarks", "results")
 
 # The runtime (milestone M2) does not exist yet: results leave its slot explicit.
@@ -142,7 +142,36 @@ def host_metadata() -> Dict[str, Any]:
         "machine": platform.machine(),
         "system": platform.platform(),
         "resources": discover().to_dict(),
+        "tuning": tuning_metadata(),
         "dependencies": deps,
+    }
+
+
+def tuning_metadata() -> Dict[str, Any]:
+    """What was in force when the numbers were taken, so that runs can be compared properly:
+    the vector-search policy and embedder threads the SDK used, the load on the host, and what
+    the runtime would choose for this host now (``runtime_plan``)."""
+    import os as _os
+    from motif_ai.core.cpu_permits import cpu_permit_settings
+    from motif_ai.core.embedding import embedder_threads
+    from motif_ai.core.memory import vector_search_settings
+    from motif_ai.runtime import tuning
+    from motif_ai.runtime.resources import cpu_permits, discover
+    resources = discover()
+    try:
+        load = [round(x, 2) for x in _os.getloadavg()]
+    except (AttributeError, OSError):
+        load = None
+    threads, slots, busy = tuning.plan(resources)
+    return {
+        "cpu_permits": cpu_permit_settings()["count"],  # None = unlimited
+        "vector_search": vector_search_settings(),     # slots None = 4 per store, wait False = skip
+        "embedder_threads": embedder_threads(),         # None = the ONNX runtime decides
+        "load_average_1_5_15": load,
+        "cpu_permits_available": cpu_permits(resources.cpu_eff),
+        "runtime_plan": {"embedder_threads": threads, "vector_slots": slots,
+                         "cpu_permits": tuning.cpu_permit_count(resources),
+                         "busy_cpus_deducted": busy},
     }
 
 
@@ -168,6 +197,33 @@ def write_result(result: Dict[str, Any], out_dir: str = DEFAULT_OUT) -> str:
     return path
 
 
+def apply_env_tuning() -> Dict[str, str]:
+    """Set the SDK's tuning from environment variables, for runs that do not go through the
+    launcher (the benchmarks call the SDK directly).  Returns what was applied; it also lands in
+    the result metadata (``tuning``), so runs with different settings are not compared.
+
+    ``BM_CPU_PERMITS`` (``off`` or a number), ``BM_VECTOR_SLOTS`` (a number), ``BM_VECTOR_WAIT``
+    (``on``/``off``) and ``BM_EMBEDDER_THREADS`` (a number).  A variable that is not set leaves
+    the SDK's own default."""
+    from motif_ai.core.cpu_permits import configure_cpu_permits
+    from motif_ai.core.embedding import set_embedder_threads
+    from motif_ai.core.memory import configure_vector_search
+    applied: Dict[str, str] = {}
+    env = os.environ
+    if env.get("BM_EMBEDDER_THREADS"):
+        set_embedder_threads(int(env["BM_EMBEDDER_THREADS"]))
+        applied["embedder_threads"] = env["BM_EMBEDDER_THREADS"]
+    if env.get("BM_CPU_PERMITS"):
+        value = env["BM_CPU_PERMITS"]
+        configure_cpu_permits(None if value == "off" else int(value))
+        applied["cpu_permits"] = value
+    if env.get("BM_VECTOR_SLOTS") or env.get("BM_VECTOR_WAIT"):
+        slots = int(env["BM_VECTOR_SLOTS"]) if env.get("BM_VECTOR_SLOTS") else None
+        configure_vector_search(slots, wait=env.get("BM_VECTOR_WAIT", "off") == "on")
+        applied["vector_search"] = f"slots={slots} wait={env.get('BM_VECTOR_WAIT', 'off')}"
+    return applied
+
+
 def base_parser(description: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--reps", type=int, default=5, help="interleaved repetitions (min 5 for "
@@ -185,6 +241,7 @@ def main_for(run: Callable[..., Dict[str, Any]], description: str) -> int:
     if args.reps < 5 and not args.quick:
         print("note: fewer than 5 repetitions is not a valid baseline (spec section 19)",
               file=sys.stderr)
+    apply_env_tuning()
     result = run(reps=args.reps, quick=args.quick)
     path = write_result(result, args.out)
     for name, entry in result["summary"].items():

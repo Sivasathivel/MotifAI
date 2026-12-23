@@ -31,6 +31,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
+from motif_ai.core.cpu_permits import cpu_permit
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
@@ -348,6 +349,19 @@ class PreparedTurn:
     tool_unknown: Dict[str, str] = field(default_factory=dict)      # asked, result never stored
     tools_journaled: bool = False   # tool messages were stored as they happened
     refs: List[Dict[str, str]] = field(default_factory=list)   # nodes this turn points to
+    # Provenance (MEMCHG-3): what the prompt was built from.  Filled for every turn, read by the
+    # runtime, never stored by memory.
+    shown_nodes: List[Dict[str, Any]] = field(default_factory=list)   # {agent_id, node_id, version, kind}
+    retrievals: List[Dict[str, Any]] = field(default_factory=list)    # one per search, see _retrieve
+
+    @property
+    def vector_fallback(self) -> Optional[str]:
+        """Why a search of this turn used keywords only (``busy``, ``timeout``, ``error``), the
+        first time it did, or ``None``."""
+        for search in self.retrievals:
+            if search.get("fallback"):
+                return search["fallback"]
+        return None
 
 
 def _tool_key(name: str, arguments: Any) -> str:
@@ -755,7 +769,7 @@ class AgentMemory:
         # Before anything is stored: a reference that cannot be resolved leaves no trace.
         ref_nodes = self._resolve_refs(refs or [], store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
-        with self._foreground():
+        with cpu_permit(), self._foreground():     # the permit only after that wait (FR-SCH-04)
             return self._prepare(store, user_input, base_prompt, tag, ref_nodes)
 
     def latest_ref(self) -> Optional[Dict[str, str]]:
@@ -847,17 +861,29 @@ class AgentMemory:
                 self._store_had_data = not store.is_empty
             search_worthwhile = self._store_had_data or self.nodes_created > len(hot)
         shown = {node.node_id for node in hot} | {node.node_id for node in ref_nodes}
+        shown_nodes = [{"agent_id": n.agent_id, "node_id": n.node_id, "version": n.version,
+                        "kind": "hot"} for n in hot]
+        shown_nodes += [{"agent_id": n.agent_id, "node_id": n.node_id, "version": n.version,
+                         "kind": "ref"} for n in ref_nodes]
         with self._lock:
             # nodes folded into a hot node but not yet written (the newest few: bounded work)
-            shown |= {mark.node_id for mark in self._marks[-_RECENT_FOLDS:]}
+            marks = self._marks[-_RECENT_FOLDS:]
+            shown |= {mark.node_id for mark in marks}
+        shown_nodes += [{"agent_id": m.agent_id, "node_id": m.node_id, "version": m.version,
+                         "kind": "folded"} for m in marks]
         retrieved: List[str] = []
+        retrievals: List[Dict[str, Any]] = []
         lagged = self.config.retrieval_mode == "lagged"
         if lagged:
-            retrieved, found = self._take_lagged()
+            retrieved, found, search = self._take_lagged()
             shown |= found
+            if search is not None:
+                retrievals.append(search)
         elif self.config.pre_retrieval and search_worthwhile and not store.is_empty:
-            retrieved, found = self._retrieve(store, user_input, shown, turn)
+            search = {"phase": "pre", "query": user_input}
+            retrieved, found = self._retrieve(store, user_input, shown, turn, search)
             shown |= found
+            retrievals.append(search)
         # Stored after the search (so that embedding it does not compete with the search) and
         # before the model is called: if the process stops during the call,
         # the turn is still there to be finished.
@@ -898,19 +924,25 @@ class AgentMemory:
             turn, conversation_id, user_input, prompt, context, shown, user_stored=True,
             tool_pool=resumed_open["pool"] if resumed_open else {},
             tool_unknown=resumed_open["unknown"] if resumed_open else {},
-            refs=[{"agent_id": n.agent_id, "node_id": n.node_id} for n in ref_nodes])
+            refs=[{"agent_id": n.agent_id, "node_id": n.node_id} for n in ref_nodes],
+            shown_nodes=shown_nodes, retrievals=retrievals)
 
     def _start_lagged(self, store: MemoryStore, query: str, exclude: Set[str], turn: int) -> None:
         """Search for ``query`` in the background; :meth:`_take_lagged` collects it next turn."""
+        search: Dict[str, Any] = {"phase": "lagged", "query": query}
+
         def work() -> Tuple[List[str], Set[str]]:
-            return self._retrieve(store, query, exclude, turn)
+            with cpu_permit():      # background work has no holder, so it takes its own permit
+                return self._retrieve(store, query, exclude, turn, search)
         with self._lock:
             if self._lagged_pool is None:
                 self._lagged_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="motif-search")
             self._lagged = self._lagged_pool.submit(work)
+            self._lagged.search = search       # what the search found, for the turn that takes it
 
-    def _take_lagged(self) -> Tuple[List[str], Set[str]]:
-        """The finished search of the previous turn, if there is one; never waits."""
+    def _take_lagged(self) -> Tuple[List[str], Set[str], Optional[Dict[str, Any]]]:
+        """The finished search of the previous turn (its lines, ids and provenance record), if
+        there is one; never waits."""
         with self._lock:
             future, self._lagged = self._lagged, None
         if future is None or not future.done():
@@ -918,17 +950,26 @@ class AgentMemory:
                 with self._lock:
                     if self._lagged is None:
                         self._lagged = future   # not finished: offer it next turn
-            return [], set()
+            return [], set(), None
         try:
             lines, ids = future.result()
         except Exception:  # _retrieve never raises; this is only a guard
-            return [], set()
-        return lines, ids
+            return [], set(), None
+        return lines, ids, getattr(future, "search", None)
 
     def _retrieve(
-        self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0
+        self, store: MemoryStore, query: str, exclude: Set[str], turn: int = 0,
+        record: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[str], Set[str]]:
-        """Lines for older nodes relevant to ``query``, and their ids.  Never raises."""
+        """Lines for older nodes relevant to ``query``, and their ids.  Never raises.
+
+        ``record`` (a dict) is filled with the provenance of the search: ``hits`` (every node
+        the search returned, with its version, similarity, channels and what became of it:
+        ``used``, ``already-shown`` or ``over-limit``) and ``fallback`` (why only keywords were
+        used, or ``None``).  Nothing in it is stored by memory.
+        """
+        if record is not None:
+            record["hits"], record["fallback"] = [], None
         if self.config.retrieval_limit == 0:
             return [], set()
         try:
@@ -938,11 +979,21 @@ class AgentMemory:
                 self.workflow_id, self.agent_id, query,
                 limit=self.config.retrieval_limit + min(len(exclude), self.config.hot_node_cap + 2),
                 min_similarity=self.config.min_similarity, also_agents=others)
+            if record is not None:
+                record["fallback"] = store.last_search_fallback()
             lines: List[str] = []
             ids: Set[str] = set()
             for hit in hits:
                 node = hit.node
+                entry = None
+                if record is not None:
+                    entry = {"agent_id": node.agent_id, "node_id": node.node_id,
+                             "version": node.version, "similarity": hit.similarity,
+                             "channels": list(hit.sources), "outcome": "used"}
+                    record["hits"].append(entry)
                 if len(lines) >= self.config.retrieval_limit:
+                    if entry is not None:
+                        entry["outcome"] = "over-limit"
                     continue
                 # A node that is already in the notes shows only its summary, which cannot hold
                 # everything the user said (and a node that has absorbed others covers many turns).
@@ -953,6 +1004,8 @@ class AgentMemory:
                     said = [m.content for m in hit.messages if m.role == "user" and m.content
                             and m.turn < turn - self.config.raw_turns]
                     if not said:
+                        if entry is not None:
+                            entry["outcome"] = "already-shown"
                         continue
                     line = f"- [{node.topic}] earlier in this conversation" if node.topic \
                         else "- earlier in this conversation"
@@ -991,8 +1044,11 @@ class AgentMemory:
         query = (query or "").strip()[:200]
         lines: List[str] = []
         ids: Set[str] = set()
+        search: Dict[str, Any] = {"phase": "recall", "query": query, "hits": [], "fallback": None}
         if query:
-            lines, ids = self._retrieve(self._get_store(), query, prepared.shown_ids, prepared.turn)
+            with cpu_permit():
+                lines, ids = self._retrieve(
+                    self._get_store(), query, prepared.shown_ids, prepared.turn, search)
         if lines:
             note = ("Notes you asked for (from earlier in this conversation):\n" + "\n".join(lines)
                     + "\nAnswer the user now. Do not ask for notes again.")
@@ -1000,7 +1056,8 @@ class AgentMemory:
             note = ("No further notes were found. Answer the user now with what you have; "
                     "do not ask for notes again.")
         return replace(prepared, system_prompt=f"{prepared.system_prompt}\n\n{note}",
-                       shown_ids=prepared.shown_ids | ids, recalls=prepared.recalls + [query])
+                       shown_ids=prepared.shown_ids | ids, recalls=prepared.recalls + [query],
+                       retrievals=prepared.retrievals + [search])
 
     def _render(
         self,
@@ -1100,7 +1157,7 @@ class AgentMemory:
 
         Never raises.
         """
-        with self._foreground():
+        with cpu_permit(), self._foreground():
             return self._finish(prepared, response, call_id, transcript)
 
     def _finish(
@@ -1204,7 +1261,7 @@ class AgentMemory:
         """The whole reply has arrived: store it and the model's own node.  Never raises."""
         node = pending.node
         try:
-            with self._foreground(), self._state_write:
+            with cpu_permit(), self._foreground(), self._state_write:
                 node = self._complete(pending, raw, error)
         except Exception:  # never leave a caller waiting
             logger.exception("Completing the state of agent %r failed", self.agent_id)
@@ -1647,7 +1704,8 @@ class AgentMemory:
         ``pinned_values_cut``, ``ledger_statements_cut`` and ``ledger_statements_dropped`` describe
         the latest prompt; ``blocks_unusable`` counts replies whose state block was missing or
         was ignored (``last_problems`` says why); ``embedding`` is the state of background
-        embedding.  Nothing in it is a failure of a call: each is a limit reached.
+        embedding; ``vector_fallbacks`` counts the searches of the whole store that were answered
+        from keywords only because the vector search was busy, too slow or failed.  Nothing in it is a failure of a call: each is a limit reached.
         """
         with self._lock:
             report = dict(self._health)
@@ -1656,9 +1714,12 @@ class AgentMemory:
         report["pinned_over_budget"] = report["pinned_tokens"] > self.config.token_budget
         report["ledger_complete"] = self.ledger_complete
         try:
-            report["embedding"] = self._get_store().embedding_status()
+            store = self._get_store()
+            report["embedding"] = store.embedding_status()
+            report["vector_fallbacks"] = store.vector_fallbacks()
         except Exception:
             report["embedding"] = None
+            report.setdefault("vector_fallbacks", None)
         return report
 
     def summary(self) -> Dict[str, Any]:

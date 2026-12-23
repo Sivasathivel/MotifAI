@@ -32,7 +32,7 @@ Quick start::
     from motif_ai import WorkflowMCPServer
     from my_workflow import MyWorkflow
 
-    server = WorkflowMCPServer(MyWorkflow(), host="0.0.0.0", port=8000)
+    server = WorkflowMCPServer(MyWorkflow(), host="0.0.0.0", port=8000, access_token=TOKEN)
 
     server.serve_sse()      # blocking SSE server
     server.serve_stdio()    # blocking stdio server (for subprocess / Claude Desktop)
@@ -59,11 +59,54 @@ where ``mcp_entrypoint.py`` contains::
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
+import os
 from typing import Any, Optional
 
 from motif_ai.core.tool_runtime import safe_tool_name
+from motif_ai.core.exceptions import MotifError
 from motif_ai.core.workflow import Workflow
+
+TOKEN_ENV = "MOTIF_MCP_TOKEN"
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether ``host`` can only be reached from this machine.  A name other than ``localhost``
+    is not resolved and counts as reachable from outside; so do ``""``, ``0.0.0.0`` and ``::``."""
+    name = (host or "").strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+class _BearerToken:
+    """ASGI wrapper: every HTTP request must carry ``Authorization: Bearer <token>``."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self._app = app
+        self._token = token.encode()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+        supplied = b""
+        for key, value in scope.get("headers", ()):
+            if key == b"authorization":
+                supplied = value[7:] if value[:7].lower() == b"bearer " else b""
+                break
+        if not hmac.compare_digest(supplied.strip(), self._token):
+            await send({"type": "http.response.start", "status": 401,
+                        "headers": [(b"www-authenticate", b"Bearer"),
+                                    (b"content-type", b"text/plain")]})
+            await send({"type": "http.response.body", "body": b"unauthorized"})
+            return
+        await self._app(scope, receive, send)
 
 
 class WorkflowMCPServer:
@@ -82,6 +125,13 @@ class WorkflowMCPServer:
         Bind address for SSE transport (default ``"127.0.0.1"``).
     port:
         Bind port for SSE transport (default ``8000``).
+    access_token:
+        Secret that SSE clients must send as ``Authorization: Bearer <token>``.  When omitted,
+        the ``MOTIF_MCP_TOKEN`` environment variable is used if set.  Required to serve SSE on
+        a host other than loopback (FR-SEC-02); optional, and then enforced, on loopback.
+    allow_insecure_bind:
+        Allow SSE on a non-loopback host with no token.  Off by default; the server is then
+        open to anyone who can reach the port.
 
     Attributes
     ----------
@@ -98,6 +148,8 @@ class WorkflowMCPServer:
         instructions: Optional[str] = None,
         host: str = "127.0.0.1",
         port: int = 8000,
+        access_token: Optional[str] = None,
+        allow_insecure_bind: bool = False,
     ) -> None:
         try:
             from mcp.server.fastmcp import FastMCP
@@ -110,6 +162,8 @@ class WorkflowMCPServer:
         self.workflow = workflow
         self._host = host
         self._port = port
+        self._token = access_token or os.getenv(TOKEN_ENV) or None
+        self._allow_insecure = allow_insecure_bind
 
         self.mcp = FastMCP(
             name=server_name or workflow.name,
@@ -224,15 +278,34 @@ class WorkflowMCPServer:
         """
         self.mcp.run(transport="stdio")
 
+    def _check_bind(self) -> None:
+        """FR-SEC-02: SSE on an address other than loopback needs an access token."""
+        if self._token or self._allow_insecure or is_loopback_host(self._host):
+            return
+        raise MotifError(
+            f"Refusing to serve SSE on {self._host!r} without an access token: anyone who can "
+            f"reach the port could run this workflow. Pass access_token=... (or set {TOKEN_ENV}), "
+            "bind host='127.0.0.1', or pass allow_insecure_bind=True.")
+
+    def _uvicorn_server(self) -> Any:
+        import uvicorn
+        return uvicorn.Server(uvicorn.Config(self.sse_app(), host=self._host, port=self._port,
+                                             log_level=self.mcp.settings.log_level.lower()))
+
     def serve_sse(self) -> None:
         """Start a blocking MCP SSE server on ``host:port``.
 
         The server accepts HTTP connections at ``/sse`` (event-stream) and
         ``/messages/`` (client-to-server POST).
 
-        The call blocks until the process is interrupted.
+        The call blocks until the process is interrupted.  With an access token every request
+        must carry it as a bearer token.
         """
-        self.mcp.run(transport="sse")
+        self._check_bind()
+        if self._token:
+            self._uvicorn_server().run()
+        else:
+            self.mcp.run(transport="sse")
 
     def sse_app(self) -> Any:
         """Return the raw Starlette ASGI application for the SSE transport.
@@ -241,10 +314,15 @@ class WorkflowMCPServer:
         ASGI application or run it with a custom uvicorn configuration::
 
             import uvicorn
-            server = WorkflowMCPServer(wf, host="0.0.0.0", port=9000)
+            server = WorkflowMCPServer(wf, host="0.0.0.0", port=9000, access_token="...")
             uvicorn.run(server.sse_app(), host="0.0.0.0", port=9000)
+
+        Raises :class:`MotifError` for a non-loopback host without an access token.  With a
+        token, the app answers 401 to requests that do not carry it.
         """
-        return self.mcp.sse_app()
+        self._check_bind()
+        app = self.mcp.sse_app()
+        return _BearerToken(app, self._token) if self._token else app
 
     async def serve_sse_async(self) -> None:
         """Async variant of :meth:`serve_sse`.
@@ -259,7 +337,11 @@ class WorkflowMCPServer:
                     my_other_coroutine(),
                 )
         """
-        await self.mcp.run_sse_async()
+        self._check_bind()
+        if self._token:
+            await self._uvicorn_server().serve()
+        else:
+            await self.mcp.run_sse_async()
 
     # ------------------------------------------------------------------
     # Dynamic tool management

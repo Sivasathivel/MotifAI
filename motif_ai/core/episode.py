@@ -64,11 +64,14 @@ Quick-start example::
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import contextvars
 import copy
 import json
 import logging
 import os
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -78,6 +81,7 @@ from motif_ai.core.context import episode_turn_scope
 from motif_ai.core.datadir import episode_journal_path
 from motif_ai.core.exceptions import EpisodeError, MemoryStoreError
 from motif_ai.core.journal import Journal, MemoryInUseError
+from motif_ai.core.thread_count import track
 
 logger = logging.getLogger(__name__)
 from motif_ai.core.observability import (
@@ -88,6 +92,48 @@ from motif_ai.core.observability import (
     new_span_id,
     _safe_emit,
 )
+
+
+# ---------------------------------------------------------------------------
+# Concurrent rounds (FR-EPI-01)
+# ---------------------------------------------------------------------------
+
+_concurrent_rounds = False
+_concurrent_max = 0                 # 0: as many threads as there are chains
+
+
+def configure_episode_concurrency(enabled: bool, max_workers: int = 0) -> None:
+    """Run the agents of one round at the same time (off by default: each runs in turn).
+
+    Agents bound to the same workflow object still run one after another, in registration
+    order, since they share that workflow's state; agents of different workflows run together.
+    Each concurrent agent gets its own copy of the round's environment snapshot.  The journal,
+    the rewards and ``EpisodeStep.actions`` are those of a sequential round.
+    """
+    global _concurrent_rounds, _concurrent_max
+    _concurrent_rounds = bool(enabled)
+    _concurrent_max = max(0, int(max_workers))
+
+
+def episode_concurrency() -> Dict[str, Any]:
+    return {"enabled": _concurrent_rounds, "max_workers": _concurrent_max}
+
+
+def _chains(agents: List[Tuple[str, Callable[..., Any]]]) -> List[List[str]]:
+    """Group agent names that must not overlap: callables bound to one object share a chain
+    (kept in registration order); any other callable is its own chain."""
+    chains: List[List[str]] = []
+    owners: Dict[int, List[str]] = {}
+    for name, fn in agents:
+        owner = getattr(fn, "__self__", None)
+        if owner is None:
+            chains.append([name])
+        elif id(owner) in owners:
+            owners[id(owner)].append(name)
+        else:
+            owners[id(owner)] = [name]
+            chains.append(owners[id(owner)])
+    return chains
 
 
 # ---------------------------------------------------------------------------
@@ -274,20 +320,20 @@ class Episode:
 
         # collect actions from all agents in registration order
         actions: Dict[str, str] = {}
-        for name, act_fn in self.agents.items():
-            if name in recorded:
-                actions[name] = recorded[name]          # taken before the stop: not asked again
-                continue
-            # Inside the scope a workflow answers a send() it has already answered in this round
-            # (the stop came after the agent's reply but before it was recorded here).
-            with (episode_turn_scope(self.episode_id, self.round, name)
-                  if self._journal is not None else contextlib.nullcontext()):
-                actions[name] = act_fn(env_snapshot, self.round)
-            if self._journal is not None and not isinstance(actions[name], str):
-                raise EpisodeError(
-                    f"Agent {name!r} returned {type(actions[name]).__name__}, not str: an episode "
-                    "that is kept needs str actions (or durable=False).", episode_id=self.episode_id)
-            self._log({"k": "action", "round": self.round, "agent": name, "action": actions[name]})
+        pending = [(name, fn) for name, fn in self.agents.items() if name not in recorded]
+        if _concurrent_rounds and len(pending) > 1:
+            self._act_together(pending, recorded, env_snapshot, actions)
+        else:
+            for name, act_fn in self.agents.items():
+                if name in recorded:
+                    actions[name] = recorded[name]      # taken before the stop: not asked again
+                    continue
+                # Inside the scope a workflow answers a send() it has already answered in this
+                # round (the stop came after the agent's reply but before it was recorded here).
+                with (episode_turn_scope(self.episode_id, self.round, name)
+                      if self._journal is not None else contextlib.nullcontext()):
+                    actions[name] = act_fn(env_snapshot, self.round)
+                self._record_action(name, actions[name])
 
         # compute rewards
         rewards = self.reward_fn(env_snapshot, actions, self.round)
@@ -328,6 +374,68 @@ class Episode:
             ))
 
         return episode_step
+
+    def _record_action(self, name: str, action: Any) -> None:
+        if self._journal is not None and not isinstance(action, str):
+            raise EpisodeError(
+                f"Agent {name!r} returned {type(action).__name__}, not str: an episode "
+                "that is kept needs str actions (or durable=False).", episode_id=self.episode_id)
+        self._log({"k": "action", "round": self.round, "agent": name, "action": action})
+
+    def _act_together(self, pending: List[Tuple[str, Callable[..., Any]]],
+                      recorded: Dict[str, str], env_snapshot: Any,
+                      actions: Dict[str, str]) -> None:
+        """FR-EPI-01: ask the agents of one round at the same time, then record them as a
+        sequential round would: in registration order, each once every earlier one is recorded.
+
+        Chains of agents that share a workflow run in order inside one thread.  After a failure
+        no chain starts another agent; those running finish, and the failure raised is that of
+        the earliest agent in registration order, with every earlier action recorded, as a
+        sequential round would have left it.
+        """
+        fns = dict(pending)
+        chains = _chains(pending)
+        results: Dict[str, Tuple[bool, Any]] = {}          # name -> (ok, action or exception)
+        failed = threading.Event()
+        journal_on = self._journal is not None
+        episode_id, round_number = self.episode_id, self.round
+
+        def run_chain(chain: List[str], env: Any) -> None:
+            for name in chain:
+                if failed.is_set():
+                    return
+                try:
+                    with track("episode_turn"):
+                        with (episode_turn_scope(episode_id, round_number, name)
+                              if journal_on else contextlib.nullcontext()):
+                            results[name] = (True, fns[name](env, round_number))
+                except BaseException as exc:               # carried to the caller below
+                    results[name] = (False, exc)
+                    failed.set()
+                    return
+
+        workers = len(chains) if not _concurrent_max else min(len(chains), _concurrent_max)
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="motif-episode") as pool:
+            futures = [pool.submit(contextvars.copy_context().run, run_chain, chain,
+                                   copy.deepcopy(env_snapshot)) for chain in chains]
+            concurrent.futures.wait(futures)
+        for future in futures:
+            future.result()
+        for name in self.agents:                           # registration order
+            if name in recorded:
+                actions[name] = recorded[name]
+                continue
+            if name not in results:                        # never started: a failure came first
+                for later in self.agents:
+                    if later in results and not results[later][0]:
+                        raise results[later][1]
+                raise EpisodeError(f"Agent {name!r} did not run.", episode_id=self.episode_id)
+            ok, value = results[name]
+            if not ok:
+                raise value
+            actions[name] = value
+            self._record_action(name, value)
 
     def run(self) -> List[EpisodeStep]:
         """Run the episode to completion and return the full trajectory.

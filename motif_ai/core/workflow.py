@@ -38,16 +38,21 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import logging
 import os
 import queue
+import collections
 import threading
 import time
 import tracemalloc
 import weakref
 from dataclasses import replace
-from typing import Any, AsyncIterator, Dict, Generator, List, Optional, Sequence
+from typing import Any, AsyncIterator, Dict, Generator, List, Optional, Sequence, Tuple
 
+from motif_ai.core.agent_fifo import (AgentFifo, acquire_turn, acquire_turn_async, agent_turn,
+                                      agent_turn_async, mark_inside)
+from motif_ai.core.executor import offload, offload_model
 from motif_ai.core import memory as memory_module
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import IncompleteReplyError
@@ -66,7 +71,7 @@ from motif_ai.core.state_protocol import parse_recall_request, strip_control_blo
 from motif_ai.core.streaming import STATE_OPEN, StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import BeliefState
-from motif_ai.core.nodes import BaseNode, AgentNode
+from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
 from motif_ai.core.llm import Message
 from motif_ai.core.exceptions import (
     AgentNotFoundError,
@@ -74,6 +79,8 @@ from motif_ai.core.exceptions import (
     MemoryStoreError,
     WorkflowError,
 )
+from motif_ai.core.provenance_sink import (
+    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_prepared, op_state_stored)
 from motif_ai.core.observability import (
     bind_call,
     call_context,
@@ -119,7 +126,10 @@ class AgentState:
     total_latency:
         Cumulative wall-clock inference time in seconds.
     total_memory:
-        Cumulative memory delta across all calls in bytes.
+        Cumulative memory delta across all calls in bytes.  It is measured with
+        ``tracemalloc`` and so covers the whole process: while other calls run at the same
+        time it includes their allocations too (see ``memory_scope`` in
+        :meth:`Workflow.get_profile`).
     belief:
         The agent's private :class:`~motif_ai.core.belief.BeliefState` —
         what this agent believes about the world and other agents.
@@ -133,12 +143,20 @@ class AgentState:
         self.total_latency: float = 0.0
         self.total_memory: float = 0.0
         self.belief: BeliefState = BeliefState()
+        self._counters_lock = threading.Lock()      # BUG-3: calls of one agent may overlap
+        self.fifo = AgentFifo(agent.name)           # turns of this agent, in issue order (runtime)
 
     def record_response(self, response: Message, latency: float, memory: float) -> None:
-        self.history.append(response)
-        self.call_count += 1
-        self.total_latency += latency
-        self.total_memory += memory
+        with self._counters_lock:
+            self.history.append(response)
+            self.call_count += 1
+            self.total_latency += latency
+            self.total_memory += memory
+
+    def counters(self) -> Tuple[int, float, float]:
+        """``(call_count, total_latency, total_memory)`` read together, so they agree."""
+        with self._counters_lock:
+            return self.call_count, self.total_latency, self.total_memory
 
     def clear_history(self) -> None:
         self.history.clear()
@@ -204,7 +222,7 @@ def _run_in(context, iterator):
 async def _off_loop(function, *args):
     """Run memory work (storage writes, a search) in a thread, so that a slow disk does not
     freeze the event loop.  It runs to the end even if the caller is cancelled meanwhile."""
-    return await asyncio.shield(asyncio.to_thread(function, *args))
+    return await asyncio.shield(offload(function, *args))
 
 
 def _load_embedder() -> None:
@@ -290,15 +308,16 @@ class Workflow:
         self.nodes: Dict[str, BaseNode] = {}
         self.root: Optional[BaseNode] = None
         self.state: Dict[str, Any] = {}
-        self.profile_data: Dict[str, Dict[str, float]] = {}
+        self.profile_data: Dict[str, Dict[str, Any]] = {}
+        self._profile_lock = threading.Lock()       # BUG-3: guards profile_data and _profiled
+        self._profiled: set = set()                 # calls being profiled right now
         self.agent_states: Dict[str, AgentState] = {}
 
         # workflow-level shared belief state (environment / world observations)
         self.beliefs: BeliefState = BeliefState()
 
         self.enable_profiling = enable_profiling
-        if self.enable_profiling and not tracemalloc.is_tracing():
-            tracemalloc.start()
+        self._tracing = _TracingHold() if enable_profiling else None
 
         # Observability — stable trace ID for this workflow instance's lifetime
         self._observability: Optional[ObservabilityHook] = observability
@@ -551,7 +570,13 @@ class Workflow:
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
         return contextvars.copy_context().run(
-            self._send, agent_name, user_input, _parent_span_id, refs)
+            self._send_in_turn, agent_name, user_input, _parent_span_id, refs)
+
+    def _send_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
+                      refs: Optional[Sequence[Any]]) -> Message:
+        """:meth:`_send` in this agent's turn (a no-op unless the runtime orders turns)."""
+        with agent_turn(self._get_agent_state(agent_name).fifo):
+            return self._send(agent_name, user_input, _parent_span_id, refs)
 
     def _send(self, agent_name: str, user_input: str, _parent_span_id: str,
               refs: Optional[Sequence[Any]]) -> Message:
@@ -566,6 +591,7 @@ class Workflow:
                 return Message(role="assistant", content=stored)
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
+        op = op_begin(self, "send", agent_name, span_id, _parent_span_id)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -580,12 +606,14 @@ class Workflow:
         prepared = None
         if state.memory is not None:
             prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
+            op_prepared(op, prepared)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
             context = state.history.copy()
 
         snap_before = tracemalloc.take_snapshot() if self.enable_profiling else None
+        probe = self._profile_begin() if self.enable_profiling else None
         start = time.time()
         early = False
         transcript: List[Message] = []
@@ -610,6 +638,7 @@ class Workflow:
             else:
                 _unanswer(state, user_input)
             latency = time.time() - start
+            op_end(op, self, None, prepared, call, exc)
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
                     trace_id=self.trace_id,
@@ -622,6 +651,8 @@ class Workflow:
                     error_message=str(exc),
                 ))
             raise
+        finally:
+            self._profile_end(probe)
 
         latency = time.time() - start
 
@@ -633,12 +664,13 @@ class Workflow:
         if prepared is not None and not early:
             # Reads the state block, stores the turn, and strips the block from the reply.
             state.memory.finish(prepared, response, span_id, transcript)
-        self._record(agent_name, state, response, latency, memory_used)
+        self._record(agent_name, state, response, latency, memory_used, probe)
         if prepared is not None:
             state.history[:] = state.memory.window()
 
         # Attach call_id so callers can correlate the response to its span.
         response.call_id = span_id
+        op_end(op, self, response, prepared, call)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallEnd(
@@ -654,6 +686,34 @@ class Workflow:
             ))
 
         return response
+
+    def _service(self, name: str) -> ServiceNode:
+        node = self.nodes.get(name)
+        if node is None or not isinstance(node, ServiceNode):
+            services = [n for n, node in self.nodes.items() if isinstance(node, ServiceNode)]
+            what = "is not a service" if node is not None else "is not registered"
+            raise WorkflowError(
+                f"{name!r} {what} in workflow {self.name!r}. Services: {services}. "
+                "Create the ServiceNode in __init__ before calling it.")
+        return node
+
+    def call(self, service_name: str, *args: Any, **kwargs: Any) -> Any:
+        """Call a :class:`~motif_ai.core.nodes.ServiceNode` by name and return its result.
+
+        Under the runtime the call is recorded as an op with its inputs, output or error
+        (FR-APP-05).  A service written as a coroutine function needs :meth:`call_async`.
+        """
+        node = self._service(service_name)
+        if inspect.iscoroutinefunction(node.service_fn):
+            raise WorkflowError(
+                f"Service {service_name!r} is a coroutine function; use "
+                "'await workflow.call_async(...)'.")
+        return node.execute(self, *args, **kwargs)
+
+    async def call_async(self, service_name: str, *args: Any, **kwargs: Any) -> Any:
+        """Async variant of :meth:`call`.  A coroutine function is awaited; any other callable
+        runs in a worker thread, so the event loop is not blocked."""
+        return await self._service(service_name).execute_async(self, *args, **kwargs)
 
     async def send_async(
         self,
@@ -671,20 +731,28 @@ class Workflow:
         :meth:`send`.
         """
         # A task copies the context: what is bound for this call does not leak into the caller's.
-        return await asyncio.create_task(
-            self._send_async(agent_name, user_input, _parent_span_id, refs))
+        turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
+        if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
+            turn = cpu_timed(turn, CpuAccount())
+        return await asyncio.create_task(turn)
+
+    async def _send_async_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
+                                  refs: Optional[Sequence[Any]]) -> Message:
+        async with agent_turn_async(self._get_agent_state(agent_name).fifo):
+            return await self._send_async(agent_name, user_input, _parent_span_id, refs)
 
     async def _send_async(self, agent_name: str, user_input: str, _parent_span_id: str,
                           refs: Optional[Sequence[Any]]) -> Message:
         state = self._get_agent_state(agent_name)
-        refs = (await asyncio.to_thread(self._expand_refs, refs)) if refs else None
+        refs = (await offload(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         if tag is not None:
-            stored = await asyncio.to_thread(state.memory.tagged_reply, tag)
+            stored = await offload(state.memory.tagged_reply, tag)
             if stored is not None:
                 return Message(role="assistant", content=stored)
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
+        op = op_begin(self, "send_async", agent_name, span_id, _parent_span_id)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -700,14 +768,16 @@ class Workflow:
         transcript: List[Message] = []
         if state.memory is not None:
             # Off the event loop: the search and the embedding must not stall other agents.
-            prepared = await asyncio.to_thread(
+            prepared = await offload(
                 state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
+            op_prepared(op, prepared)
             context = prepared.context
         else:
             state.history.append(Message(role="user", content=user_input))
             context = state.history.copy()
 
         snap_before = tracemalloc.take_snapshot() if self.enable_profiling else None
+        probe = self._profile_begin() if self.enable_profiling else None
         start = time.time()
         early = False
         try:
@@ -730,6 +800,7 @@ class Workflow:
             else:
                 _unanswer(state, user_input)
             latency = time.time() - start
+            op_end(op, self, None, prepared, call, exc)
             if self._observability:
                 _safe_emit(self._observability, AgentCallError(
                     trace_id=self.trace_id,
@@ -742,6 +813,8 @@ class Workflow:
                     error_message=str(exc),
                 ))
             raise
+        finally:
+            self._profile_end(probe)
 
         latency = time.time() - start
 
@@ -752,11 +825,12 @@ class Workflow:
 
         if prepared is not None and not early:
             await _off_loop(state.memory.finish, prepared, response, span_id, transcript)
-        self._record(agent_name, state, response, latency, memory_used)
+        self._record(agent_name, state, response, latency, memory_used, probe)
         if prepared is not None:
             state.history[:] = state.memory.window()
 
         response.call_id = span_id
+        op_end(op, self, response, prepared, call)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallEnd(
@@ -791,6 +865,9 @@ class Workflow:
 
         def block_arrived(finished: StreamedReply) -> None:
             state.memory.complete_early(pending, finished.raw, finished.error)
+            op_state_stored(span_id, pending.usable, bool(prepared.recalls),
+                            call.prompt_tokens if call else 0,
+                            call.completion_tokens if call else 0)
             if self._observability:
                 _safe_emit(self._observability, AgentStateStored(
                     trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
@@ -871,6 +948,27 @@ class Workflow:
         """
         state = self._get_agent_state(agent_name)
         if not state.agent.can_stream or state.agent.response_mode == "buffered":
+            return (yield from self._stream(agent_name, user_input, _parent_span_id, refs))
+        # With the runtime, the agent's turn is held while the caller reads, and given back when
+        # the stream ends, is closed, fails, or is dropped.
+        turn = acquire_turn(state.fifo)
+        try:
+            return (yield from self._stream(
+                agent_name, user_input, _parent_span_id, refs, _held=turn is not None))
+        finally:
+            if turn is not None:
+                turn.release()
+
+    def _stream(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str,
+        refs: Optional[Sequence[Any]],
+        _held: bool = False,
+    ) -> Generator[str, None, Message]:
+        state = self._get_agent_state(agent_name)
+        if not state.agent.can_stream or state.agent.response_mode == "buffered":
             message = self.send(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
@@ -882,6 +980,9 @@ class Workflow:
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
+        op = op_begin(self, "stream", agent_name, span_id, _parent_span_id)
+        if _held:
+            context.run(mark_inside)        # calls made by this turn are nested in it
         done = object()
         reader = prepared = None
         try:
@@ -898,6 +999,7 @@ class Workflow:
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
+                op_prepared(op, prepared)
                 pieces: "queue.Queue[Any]" = queue.Queue()
                 reader = context.run(
                     self._open_reader, state, prepared, state.memory.config.protocol.recall,
@@ -922,16 +1024,17 @@ class Workflow:
             if state.memory is None:
                 _unanswer(state, user_input)     # with no memory the reply is lost
             self._finish_in_background(state, agent_name, prepared, reader, span_id,
-                                       _parent_span_id, start, call)
+                                       _parent_span_id, start, call, op)
             raise
         except Exception as exc:
             if prepared is not None:
                 state.memory.fail_turn(prepared, exc)
             else:
                 _unanswer(state, user_input)
-            self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
+            self._emit_error(agent_name, span_id, _parent_span_id, start, exc, op, prepared)
             raise
-        return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call)
+        return self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call,
+                                op, prepared)
 
     async def stream_async(
         self,
@@ -944,17 +1047,42 @@ class Workflow:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
         state = self._get_agent_state(agent_name)
         if not state.agent.can_stream or state.agent.response_mode == "buffered":
+            async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs):
+                yield piece
+            return
+        turn = await acquire_turn_async(state.fifo)
+        try:
+            async for piece in self._stream_async(
+                    agent_name, user_input, _parent_span_id, refs, _held=turn is not None):
+                yield piece
+        finally:
+            if turn is not None:
+                turn.release()
+
+    async def _stream_async(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str,
+        refs: Optional[Sequence[Any]],
+        _held: bool = False,
+    ) -> AsyncIterator[str]:
+        state = self._get_agent_state(agent_name)
+        if not state.agent.can_stream or state.agent.response_mode == "buffered":
             message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
             return
 
-        refs = (await asyncio.to_thread(self._expand_refs, refs)) if refs else None
+        refs = (await offload(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
+        op = op_begin(self, "stream_async", agent_name, span_id, _parent_span_id)
+        if _held:
+            context.run(mark_inside)        # calls made by this turn are nested in it
         loop = asyncio.get_running_loop()
         done = object()
         reader = prepared = None
@@ -975,7 +1103,7 @@ class Workflow:
                 stream = state.agent.stream_execute(state.history.copy())
                 try:
                     while True:
-                        piece = await asyncio.to_thread(context.run, next, stream, done)
+                        piece = await offload_model(context.run, next, stream, done)
                         if piece is done:
                             break
                         parts.append(piece)
@@ -985,8 +1113,9 @@ class Workflow:
                     raise
                 response = Message(role="assistant", content="".join(parts))
             else:
-                prepared = await asyncio.to_thread(
+                prepared = await offload(
                     state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
+                op_prepared(op, prepared)
                 reader, pieces = open_reader(prepared, state.memory.config.protocol.recall)
                 while (piece := await pieces.get()) is not done:
                     yield piece
@@ -1005,24 +1134,26 @@ class Workflow:
             if state.memory is None:
                 _unanswer(state, user_input)
             self._finish_in_background(state, agent_name, prepared, reader, span_id,
-                                       _parent_span_id, start, call)
+                                       _parent_span_id, start, call, op)
             raise
         except Exception as exc:
             if prepared is not None:
                 await _off_loop(state.memory.fail_turn, prepared, exc)
             else:
                 _unanswer(state, user_input)
-            self._emit_error(agent_name, span_id, _parent_span_id, start, exc)
+            self._emit_error(agent_name, span_id, _parent_span_id, start, exc, op, prepared)
             raise
-        self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call)
+        self._end_stream(state, agent_name, response, span_id, _parent_span_id, start, call,
+                         op, prepared)
 
     def _finish_in_background(self, state, agent_name, prepared, reader, span_id,
-                              parent_span_id, start, call=None) -> None:
+                              parent_span_id, start, call=None, op=None) -> None:
         """A stream was abandoned: store the turn anyway when its reply has been read, and end
         its span."""
         if reader is None or prepared is None:
             self._emit_error(agent_name, span_id, parent_span_id, start,
-                             RuntimeError("The caller stopped reading before the reply began"))
+                             RuntimeError("The caller stopped reading before the reply began"),
+                             op, prepared)
             return
 
         def store(visible_future) -> None:
@@ -1030,11 +1161,11 @@ class Workflow:
                 visible = visible_future.result()
             except Exception as exc:
                 state.memory.fail_turn(prepared, exc)
-                self._emit_error(agent_name, span_id, parent_span_id, start, exc)
+                self._emit_error(agent_name, span_id, parent_span_id, start, exc, op, prepared)
                 return  # the call itself failed: nothing to store
             response = self._hand_over(state, agent_name, prepared, visible.text, reader, span_id,
                                        parent_span_id, start, call)
-            self._emit_end(agent_name, span_id, parent_span_id, start, response, call)
+            self._emit_end(agent_name, span_id, parent_span_id, start, response, call, op, prepared)
 
         reader.visible.add_done_callback(store)
 
@@ -1044,14 +1175,18 @@ class Workflow:
                 trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
                 workflow_name=self.name, agent_name=agent_name, prompt_preview=user_input[:200]))
 
-    def _emit_error(self, agent_name, span_id, parent_span_id, start, exc) -> None:
+    def _emit_error(self, agent_name, span_id, parent_span_id, start, exc, op=None,
+                    prepared=None) -> None:
+        op_end(op, self, None, prepared, None, exc)
         if self._observability:
             _safe_emit(self._observability, AgentCallError(
                 trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
                 workflow_name=self.name, agent_name=agent_name, latency_s=time.time() - start,
                 error_type=type(exc).__name__, error_message=str(exc)))
 
-    def _emit_end(self, agent_name, span_id, parent_span_id, start, response, call) -> None:
+    def _emit_end(self, agent_name, span_id, parent_span_id, start, response, call, op=None,
+                  prepared=None) -> None:
+        op_end(op, self, response, prepared, call)
         if self._observability:
             _safe_emit(self._observability, AgentCallEnd(
                 trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
@@ -1060,13 +1195,13 @@ class Workflow:
                 **_usage(call)))
 
     def _end_stream(self, state, agent_name, response, span_id, parent_span_id, start,
-                    call=None) -> Message:
+                    call=None, op=None, prepared=None) -> Message:
         latency = time.time() - start
         self._record(agent_name, state, response, latency, 0.0)
         if state.memory is not None:
             state.history[:] = state.memory.window()
         response.call_id = span_id
-        self._emit_end(agent_name, span_id, parent_span_id, start, response, call)
+        self._emit_end(agent_name, span_id, parent_span_id, start, response, call, op, prepared)
         return response
 
     # ------------------------------------------------------------------
@@ -1116,12 +1251,12 @@ class Workflow:
         for agent_state in self.agent_states.values():
             await agent_state.agent.close()
             if agent_state.memory is not None:
-                await asyncio.to_thread(agent_state.memory.stop_maintenance)
-                await asyncio.to_thread(agent_state.memory.wait_pending)
+                await offload(agent_state.memory.stop_maintenance)
+                await offload(agent_state.memory.wait_pending)
         if self._owns_memory_store and self._memory_store is not None:
             _close_quietly(self._memory_store)
-        if self.enable_profiling and tracemalloc.is_tracing():
-            tracemalloc.stop()
+        if self._tracing is not None:
+            self._tracing.release()         # stops tracing only if this was the last user
 
     def close_sync(self) -> None:
         """Synchronous convenience wrapper around :meth:`close`.
@@ -1188,10 +1323,11 @@ class Workflow:
         """
         agents_snapshot: Dict[str, Any] = {}
         for name, s in self.agent_states.items():
+            calls, latency, memory = s.counters()
             agents_snapshot[name] = {
-                "call_count": s.call_count,
-                "total_latency_s": round(s.total_latency, 6),
-                "total_memory_bytes": s.total_memory,
+                "call_count": calls,
+                "total_latency_s": round(latency, 6),
+                "total_memory_bytes": memory,
                 "history_length": (
                     s.memory.messages_recorded if s.memory is not None else len(s.history)),
                 "beliefs": s.belief.snapshot(),
@@ -1204,7 +1340,7 @@ class Workflow:
             "state": dict(self.state),
             "beliefs": self.beliefs.snapshot(),
             "agents": agents_snapshot,
-            "profiling": dict(self.profile_data) if self.enable_profiling else None,
+            "profiling": self._profile_copy() if self.enable_profiling else None,
         }
 
     def get_profile(self, agent_name: Optional[str] = None) -> Dict[str, Dict[str, float]]:
@@ -1215,14 +1351,26 @@ class Workflow:
         agent_name:
             When provided, returns data for that agent only.  Otherwise
             returns the full ``profile_data`` dict for all agents.
+
+        Each entry holds ``calls``, ``total_latency``, ``total_memory`` and ``memory_scope``.
+        Memory is measured with ``tracemalloc``, which covers the whole process:
+        ``memory_scope`` is ``"call"`` while no other call overlapped any of the agent's calls,
+        and ``"process"`` once one did, meaning ``total_memory`` includes other calls'
+        allocations.
         """
         if agent_name:
-            data = self.profile_data.get(agent_name)
+            data = self._profile_copy().get(agent_name)
             if data is None:
                 # Profiling may be disabled or the agent hasn't been called yet.
-                return {agent_name: {"calls": 0, "total_latency": 0.0, "total_memory": 0.0}}
+                return {agent_name: {"calls": 0, "total_latency": 0.0, "total_memory": 0.0,
+                                     "memory_scope": "call"}}
             return {agent_name: data}
-        return dict(self.profile_data)
+        return self._profile_copy()
+
+    def _profile_copy(self) -> Dict[str, Dict[str, Any]]:
+        """A consistent copy of ``profile_data`` (the counters keep changing under load)."""
+        with self._profile_lock:
+            return {name: dict(entry) for name, entry in self.profile_data.items()}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1245,15 +1393,126 @@ class Workflow:
         response: Message,
         latency: float,
         memory_used: float,
+        probe: Optional["_Probe"] = None,
     ) -> None:
         state.record_response(response, latency, memory_used)
         if self.enable_profiling:
-            agg = self.profile_data.setdefault(
-                agent_name, {"calls": 0, "total_latency": 0.0, "total_memory": 0.0}
-            )
-            agg["calls"] += 1
-            agg["total_latency"] += latency
-            agg["total_memory"] += memory_used
+            with self._profile_lock:
+                agg = self.profile_data.setdefault(
+                    agent_name, {"calls": 0, "total_latency": 0.0, "total_memory": 0.0,
+                                 "memory_scope": "call"}
+                )
+                agg["calls"] += 1
+                agg["total_latency"] += latency
+                agg["total_memory"] += memory_used
+                if probe is not None and probe.overlapped:
+                    agg["memory_scope"] = "process"
+
+    def _profile_begin(self) -> "_Probe":
+        """Register a call being profiled.  A call that runs while another one does is marked
+        on both sides: its ``tracemalloc`` delta then includes the other's allocations."""
+        probe = _Probe()
+        with self._profile_lock:
+            if self._profiled:
+                probe.overlapped = True
+                for other in self._profiled:
+                    other.overlapped = True
+            self._profiled.add(probe)
+        return probe
+
+    def _profile_end(self, probe: Optional["_Probe"]) -> None:
+        if probe is not None:
+            with self._profile_lock:
+                self._profiled.discard(probe)
+
+
+_tracing_lock = threading.Lock()
+_tracing_users = 0                  # profiling workflows that hold tracemalloc open
+_tracing_started_here = False       # whether the SDK (not the application) started it
+_tracing_deferred: "collections.deque" = collections.deque()   # releases that met a held lock
+
+
+class _TracingHold:
+    """One profiling workflow's hold on ``tracemalloc``.
+
+    Tracing is shared by the whole process, so it is counted: it starts with the first hold
+    (unless the application already started it) and stops with the last release, and only if the
+    SDK started it.  ``release`` is safe to call twice, and runs by itself if the workflow is
+    garbage-collected without being closed.
+    """
+
+    def __init__(self) -> None:
+        global _tracing_users, _tracing_started_here
+        self._state = [True]        # [still held]; shared with the finalizer, not through self
+        with _tracing_lock:
+            _tracing_users += 1
+            if not tracemalloc.is_tracing():
+                tracemalloc.start()
+                _tracing_started_here = True
+            _drain_deferred()
+        _settle_deferred()
+        weakref.finalize(self, _release_tracing, self._state)
+
+    def release(self) -> None:
+        with _tracing_lock:                 # an explicit close can wait; only a finalizer must not
+            _release_one(self._state)
+            _drain_deferred()
+        _settle_deferred()
+
+
+def _release_one(state: list) -> None:
+    """Give back one hold; the caller has ``_tracing_lock``."""
+    global _tracing_users, _tracing_started_here
+    if not state[0]:
+        return
+    state[0] = False
+    _tracing_users -= 1
+    if _tracing_users == 0 and _tracing_started_here:
+        _tracing_started_here = False
+        if tracemalloc.is_tracing():
+            tracemalloc.stop()
+
+
+def _drain_deferred() -> None:
+    while True:
+        try:
+            state = _tracing_deferred.popleft()
+        except IndexError:
+            return
+        _release_one(state)
+
+
+def _settle_deferred() -> None:
+    """Run releases that arrived while the lock was held (by whoever held it)."""
+    while _tracing_deferred and _tracing_lock.acquire(blocking=False):
+        try:
+            _drain_deferred()
+        finally:
+            _tracing_lock.release()
+
+
+def _release_tracing(state: list) -> None:
+    """Release a hold.  This also runs as a garbage-collection finalizer, which can fire on a
+    thread that already holds ``_tracing_lock`` (an allocation inside the lock can start a
+    collection); waiting for the lock there would deadlock, so a release that finds it taken
+    is queued, and the holder (or the next caller) carries it out."""
+    if _tracing_lock.acquire(blocking=False):
+        try:
+            _release_one(state)
+            _drain_deferred()
+        finally:
+            _tracing_lock.release()
+        _settle_deferred()
+    else:
+        _tracing_deferred.append(state)
+
+
+class _Probe:
+    """One call being profiled; ``overlapped`` is set when another call ran at the same time."""
+    __slots__ = ("overlapped",)
+
+    def __init__(self) -> None:
+        self.overlapped = False
 
 
 def _close_abandoned(store: MemoryStore) -> None:
