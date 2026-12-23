@@ -26,6 +26,14 @@ def plant(wf):
     for i in range(4):
         wf.send("A", f"unrelated chatter number {i} about the weather")
     wf.memory_store.flush()
+    # Planting leaves a lagged search behind (it belongs to the last chatter turn).  With vector
+    # search the nearest notes come back whatever the query, so on a machine where it finishes
+    # first it would hand the code to the very next call.  Drop it: the tests below start clean.
+    memory = wf.agent_states["A"].memory
+    with memory._lock:
+        leftover, memory._lagged = memory._lagged, None
+    if leftover is not None:
+        leftover.result(10)
 
 
 def test_the_mode_is_validated():

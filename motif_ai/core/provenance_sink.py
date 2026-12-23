@@ -8,10 +8,16 @@ never fails or slows a turn beyond the call itself (FR-OBS-03).
 
 Sink contract (what a recorder implements):
 
-``begin_op(workflow, kind, agent, call_id, parent_id, after_id) -> token``
+``begin_op(workflow, kind, agent, call_id, parent_id, after_id, issue=None) -> token``
     A turn starts.  ``kind`` is ``send``, ``send_async``, ``stream`` or ``stream_async``; for a
     service-node call it is ``service`` or ``service_async`` and ``agent`` is the node's name.
     ``after_id`` is the last op that returned to the code issuing this one, or ``""``.
+    ``issue`` is the :class:`IssueTicket` of a call the runtime issued ahead of time (its
+    ``seq`` and ``issued`` time are those of the issue, not of the start), or ``None``.
+``next_seq() -> int``
+    A number for a call that is not issued ahead (the recorder numbers ops in issue order).
+``op_cancelled(ticket)``
+    An issued call that was cancelled before it started (fail-fast, spec 9.5); optional.
 ``service_inputs(token, args, kwargs)``
     A service-node call starts: what it was called with (the objects, not copies).
 ``op_prepared(token, prepared)``
@@ -139,6 +145,54 @@ class OpToken:
         self.kind = kind
 
 
+# -- calls the runtime issues ahead of time (M4b 2b) --------------------------------------------
+class IssueTicket:
+    """The record of one call issued ahead of time, made when it is issued: its place in the
+    order of the program (``seq``) and when it was issued.  ``after_failure`` is set by the
+    runtime if an earlier call failed while this one was running."""
+
+    __slots__ = ("seq", "issued", "kind", "workflow", "agent", "after_failure", "claimed")
+
+    def __init__(self, seq: int, kind: str, workflow: str, agent: str) -> None:
+        self.seq, self.kind, self.workflow, self.agent = seq, kind, workflow, agent
+        self.issued = time.time()
+        self.after_failure = False
+        self.claimed = False
+
+
+_issue: "contextvars.ContextVar[Optional[IssueTicket]]" = contextvars.ContextVar(
+    "motif_issue_ticket", default=None)
+
+
+def new_issue(kind: str, workflow: Any, agent: str) -> Optional[IssueTicket]:
+    """A ticket for a call about to be issued, or ``None`` when nothing is recorded."""
+    sink = _sink
+    if sink is None:
+        return None
+    try:
+        return IssueTicket(sink.next_seq(), kind, getattr(workflow, "name", "") or "", agent)
+    except Exception:                           # noqa: BLE001
+        _failed("issue")
+        return None
+
+
+def bind_issue(ticket: Optional[IssueTicket]) -> None:
+    """Make the next op started in this context the one ``ticket`` stands for."""
+    _issue.set(ticket)
+
+
+def op_cancelled(ticket: Optional[IssueTicket]) -> None:
+    sink = _sink
+    if sink is None or ticket is None:
+        return
+    try:
+        hook = getattr(sink, "op_cancelled", None)
+        if hook is not None:
+            hook(ticket)
+    except Exception:                           # noqa: BLE001
+        _failed("cancelled")
+
+
 # The last op that returned to the code running here (this thread or task): the next op this
 # code issues came after it, so it is its ``seq`` parent.  A context of its own per thread of
 # control, which is why ops that return in a copy of the caller's context (``send`` runs in one)
@@ -184,7 +238,14 @@ def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str 
         return None
     try:
         parent_id = parent_id or _service_op.get()
-        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id, _last_done.get())
+        ticket = _issue.get()
+        if ticket is not None:
+            _issue.set(None)                    # one ticket, one op: nested calls are their own
+            if ticket.claimed:
+                ticket = None
+            else:
+                ticket.claimed = True
+        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id, _last_done.get(), ticket)
         if inner is None:
             return None
         account = _cpu.get() if kind.endswith("async") else None   # async: counted by cpu_timed

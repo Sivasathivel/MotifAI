@@ -75,6 +75,18 @@ class Barrier:
 
 
 @dataclass
+class Plan:
+    """What the transformer does to one function: the single source of truth for the report and
+    for the rewrite.  Statements are named by their index in the function body."""
+    issues: Dict[int, Site] = field(default_factory=dict)          # index -> site started there
+    waits: Dict[int, List[str]] = field(default_factory=dict)      # index -> names to wait for first
+    end_waits: List[str] = field(default_factory=list)             # names to wait for at the end
+
+    def __bool__(self) -> bool:
+        return bool(self.issues)
+
+
+@dataclass
 class FunctionReport:
     qualname: str
     line: int
@@ -82,6 +94,8 @@ class FunctionReport:
     reason: str = ""
     sites: List[Site] = field(default_factory=list)
     barriers: List[Barrier] = field(default_factory=list)
+    plan: Plan = field(default_factory=Plan, repr=False, compare=False)
+    node: Optional[ast.AST] = field(default=None, repr=False, compare=False)
 
     @property
     def deferred(self) -> int:
@@ -263,6 +277,21 @@ def _is_opted_out(node: ast.AST) -> bool:
     return False
 
 
+def _escaping_names(node: ast.AST) -> Set[str]:
+    """Names a started call must never be hidden behind a handle for: those used by a nested
+    function, lambda or class (they can run while the call is pending, from anywhere) and those
+    declared ``global`` or ``nonlocal`` (other code can see them)."""
+    names: Set[str] = set()
+    for n in _walk(node, into_scopes=True):
+        if n is node:
+            continue
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            names.update(n.names)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            names.update(m.id for m in _walk(n) if isinstance(m, ast.Name))
+    return names
+
+
 # -- one function -------------------------------------------------------------------------------
 class _Pending:
     __slots__ = ("site", "args")
@@ -289,10 +318,17 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
         return report
 
     pending: Dict[str, _Pending] = {}
+    plan = report.plan
+    report.node = node
+    escaping = _escaping_names(node)
+    index = 0                                        # body index of the statement being read
 
     def settle(name: str, line: int, why: str) -> None:
         item = pending.pop(name)
         item.site.waited_at, item.site.wait_reason = line, why
+        waits = plan.waits.setdefault(index, [])
+        if name not in waits:
+            waits.append(name)
 
     def settle_all(line: int, why: str) -> List[str]:
         names = list(pending)
@@ -300,9 +336,13 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
             settle(name, line, why)
         return names
 
-    for stmt in node.body:
+    for index, stmt in enumerate(node.body):
         barrier = _barrier_kind(stmt)
         assign = None if barrier else _deferrable_assign(stmt)
+        hidden = ""
+        if assign is not None and assign[3] in escaping:
+            assign, hidden = None, (f"{stmt.targets[0].id} is used by a nested function or is "
+                                    "global/nonlocal")
         calls = [] if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else [
             c for c in (_managed_call(n) for n in _walk(stmt, into_scopes=False)) if c]
         line = stmt.lineno
@@ -310,7 +350,7 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
             kinds = ", ".join(sorted({m for _, m in calls}))
             nested = isinstance(stmt, _COMPOUND)
             why = ("inside a compound statement" if nested
-                   else "not a plain `name = call` assignment")
+                   else hidden or "not a plain `name = call` assignment")
             for call, method in calls:
                 report.sites.append(Site(call.lineno, call.col_offset, method,
                                          reason=f"{method}: {why}" if method in DEFERRABLE
@@ -344,9 +384,12 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
             if pending:
                 site.overlapped = True
             report.sites.append(site)
+            plan.issues[index] = site
             pending[target] = _Pending(site, _argument_names(call, method))
     end = node.end_lineno or node.lineno
-    settle_all(end, "end of function")
+    index = len(node.body)
+    plan.end_waits = settle_all(end, "end of function")
+    plan.waits.pop(index, None)
     return report
 
 
@@ -359,6 +402,13 @@ def analyse_source(source: str, path: str = "<string>") -> ModuleReport:
     except (SyntaxError, ValueError) as exc:
         report.error = f"{type(exc).__name__}: {exc}"
         return report
+    return analyse_tree(tree, path)
+
+
+def analyse_tree(tree: ast.Module, path: str = "<string>") -> ModuleReport:
+    """Analyse an already parsed module.  Each function report keeps its node and its plan, so
+    the transformer rewrites exactly what the report describes."""
+    report = ModuleReport(path=path)
 
     def visit(body: List[ast.stmt], prefix: str) -> None:
         for stmt in body:

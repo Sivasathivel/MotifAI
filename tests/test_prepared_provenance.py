@@ -55,8 +55,10 @@ def _talk(wf, agent, count=6, last="what about the tariff on steel?"):
     for i, topic in enumerate(TOPICS[:count - 1]):
         wf.send("A", f"turn {i}: {topic}")
         agent.wait_pending(10)
+        wf.memory_store.wait_for_embeddings(10)         # a slow runner has not embedded yet
     wf.send("A", last)
     agent.wait_pending(10)
+    wf.memory_store.wait_for_embeddings(10)
 
 
 def test_shown_nodes_carry_the_version_of_each_hot_node():

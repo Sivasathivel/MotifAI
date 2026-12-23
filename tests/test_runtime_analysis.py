@@ -245,7 +245,8 @@ def test_a_nested_function_that_mentions_a_pending_name_waits_where_it_is_define
             b = wf.send("B", "q")
             return later, b
     ''')
-    assert (f.sites[0].waited_at, f.sites[0].wait_reason) == (4, "read of a")
+    # a name a nested function mentions is never hidden behind a handle (M4b 2a)
+    assert not f.sites[0].deferred and "nested function" in f.sites[0].reason
 
 
 def test_a_lambda_that_captures_a_pending_name_waits_where_it_is_defined():
@@ -255,7 +256,7 @@ def test_a_lambda_that_captures_a_pending_name_waits_where_it_is_defined():
             g = lambda: a
             return g
     ''')
-    assert f.sites[0].waited_at == 4
+    assert not f.sites[0].deferred and "nested function" in f.sites[0].reason
 
 
 def test_a_nested_function_is_analysed_on_its_own_and_its_return_is_not_ours():
@@ -474,8 +475,10 @@ def test_the_analysis_never_raises_and_is_repeatable_on_real_code():
     for folder in ("motif_ai", "tests", "examples"):
         for path in python_files(os.path.join(root, folder)):
             first, second = analyse_file(path), analyse_file(path)
-            assert json.dumps(first, default=lambda o: o.__dict__, sort_keys=True) == \
-                json.dumps(second, default=lambda o: o.__dict__, sort_keys=True)
+            def dump(o):
+                return {k: v for k, v in o.__dict__.items() if k != "node"}
+            assert json.dumps(first, default=dump, sort_keys=True) == \
+                json.dumps(second, default=dump, sort_keys=True)
             count += 1
     assert count > 100
 

@@ -49,9 +49,12 @@ class _Op:
     """What the recorder knows of a running turn."""
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
-                 "first", "lock", "ended", "late", "late_written", "service")
+                 "first", "lock", "ended", "late", "late_written", "service", "started", "ticket")
 
-    def __init__(self, call_id, seq, kind, workflow, agent, issued, worker) -> None:
+    def __init__(self, call_id, seq, kind, workflow, agent, issued, worker,
+                 started=None, ticket=None) -> None:
+        self.started = issued if started is None else started
+        self.ticket = ticket
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
         self.call_id, self.seq = call_id, seq
         self.kind = "service" if self.service else kind
@@ -105,12 +108,34 @@ class ProvenanceRecorder:
                                  or self.store.failed_jobs or self.errors)}
 
     # -- sink contract: called on the application's threads ----------------------------------
+    def next_seq(self) -> int:
+        return next(self._seq)
+
+    def op_cancelled(self, ticket) -> None:
+        """A call issued ahead of time and cancelled before it started (spec 9.5)."""
+        run_id, ended = self.run_id, time.time()
+        service = ticket.kind.startswith("service")
+        call_id = f"cancelled-{ticket.seq}"
+
+        def job():
+            return [("ops", {
+                "run_id": run_id, "op_id": call_id, "seq": ticket.seq,
+                "kind": "service" if service else ticket.kind, "workflow_id": ticket.workflow,
+                "agent_id": None if service else ticket.agent, "node_id": ticket.agent,
+                "state": "cancelled", "issued": ticket.issued, "ended": ended, "attempt": 0,
+                "after_failure": 1})]
+        self.store.enqueue_job(job)
+
     def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = "",
-                 after_id: str = ""):
+                 after_id: str = "", issue=None):
         name = getattr(workflow, "name", "") or ""
         now = time.time()
-        op = _Op(call_id, next(self._seq), kind, name, agent, now,
-                 threading.current_thread().name)
+        if issue is None:
+            op = _Op(call_id, next(self._seq), kind, name, agent, now,
+                     threading.current_thread().name)
+        else:                                  # issued ahead of time: its place is that of the issue
+            op = _Op(call_id, issue.seq, kind, name, agent, issue.issued,
+                     threading.current_thread().name, started=now, ticket=issue)
         self._open[call_id] = op
         parents = []
         if op.service:
@@ -134,7 +159,7 @@ class ProvenanceRecorder:
             rows: List[tuple] = [("ops", {
                 "run_id": run_id, "op_id": call_id, "seq": op.seq, "kind": kind,
                 "workflow_id": name, "agent_id": agent_id, "node_id": agent, "state": "running",
-                "issued": now, "started": now, "worker": op.worker, "attempt": 1,
+                "issued": op.issued, "started": now, "worker": op.worker, "attempt": 1,
                 "after_failure": 0})]
             rows += [("op_parents", {"run_id": run_id, "op_id": call_id, "parent_id": pid,
                                      "kind": pk}) for pid, pk in parents]
@@ -177,7 +202,7 @@ class ProvenanceRecorder:
         reply = getattr(response, "content", None)       # the visible reply, without the block
         written = self._take_written(prepared)
         failure = None if error is None else (type(error).__name__, str(error))
-        run_id, started = self.run_id, op.issued
+        run_id, started = self.run_id, op.started
         if op.service:
             first = op.first
             with op.lock:
@@ -376,9 +401,9 @@ class ProvenanceRecorder:
         rows.append(("ops", {
             "run_id": run_id, "op_id": op.call_id, "seq": op.seq, "kind": "service",
             "workflow_id": op.workflow, "agent_id": None, "node_id": op.agent,
-            "state": "failed" if failure is not None else "completed", "issued": started,
+            "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
-            "after_failure": 0, "error_json": error_json,
+            "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json,
             "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
         args, kwargs = ((), {}) if inputs is None else (inputs["args"], inputs["kwargs"])
         if full:
@@ -411,9 +436,9 @@ class ProvenanceRecorder:
         rows.append(("ops", {
             "run_id": run_id, "op_id": op.call_id, "seq": op.seq, "kind": op.kind,
             "workflow_id": op.workflow, "agent_id": op.agent, "node_id": op.agent,
-            "state": "failed" if failure is not None else "completed", "issued": started,
+            "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
-            "after_failure": 0, "error_json": error_json, "state_json": state_json,
+            "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json, "state_json": state_json,
             "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
         if first is None and final is None:
             return rows                                  # a turn with no memory: no prompt to record

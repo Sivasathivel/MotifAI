@@ -130,6 +130,7 @@ def talk(wf, count=5):
                                "refund policy", "warehouse audit"][:count]):
         last = wf.send("A", f"turn {i}: {topic}")
         wf.agent_states["A"].memory.wait_pending(10)
+        wf.memory_store.wait_for_embeddings(10)         # a slow runner has not embedded yet
     return last
 
 

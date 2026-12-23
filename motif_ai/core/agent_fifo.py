@@ -17,6 +17,10 @@ same agent, so they complete in the order they were issued; different agents are
   :class:`~motif_ai.core.exceptions.AgentQueueTimeoutError` (``on_timeout="raise"``), which
   leaves the queue and does not disturb the call that holds the turn.
 
+* The runtime may take a place in the queue when a call is *issued* and use it later, from a
+  worker thread (:func:`reserve_turn`, :class:`Ticket`, :func:`ticket_turn`): calls to one agent
+  then run in the order the application issued them, although they start on other threads.
+
 Off by default: without ``configure_agent_fifo(True)`` nothing here has any effect.
 """
 from __future__ import annotations
@@ -247,6 +251,7 @@ def agent_turn(fifo: AgentFifo):
     if not enabled or _inside.get():
         yield
         return
+    warn_if_deferred_service()
     fifo.acquire(timeout, on_timeout)
     marker = _inside.set(True)
     try:
@@ -277,3 +282,101 @@ class agent_turn_async:
             self._held = False
             _reset_inside(self._marker)
             self._fifo.release()
+
+
+# -- a place taken when the call is issued (M4b 2b) --------------------------------------------
+# Set in the worker of a deferred service call: a service that calls an agent from there can be
+# overtaken by a later-issued call to that agent, so it should declare ``effects=True``.
+deferred_service: contextvars.ContextVar = contextvars.ContextVar(
+    "motif_deferred_service", default="")
+_warned_services: set = set()
+
+
+def warn_if_deferred_service() -> None:
+    name = deferred_service.get()
+    if name and name not in _warned_services:
+        _warned_services.add(name)
+        logger.warning("Service %r called an agent while the runtime ran it ahead of the "
+                       "statements after it; calls to that agent may then not keep the order of "
+                       "the program.  Declare ServiceNode(..., effects=True) so it is completed "
+                       "before the next statement.", name)
+
+
+class Ticket:
+    """A place in an agent's queue, taken by the code that issues a call and used by the worker
+    that makes it.  Exactly one of :meth:`claim` (then :meth:`release`) or :meth:`cancel`
+    gives the place back."""
+
+    _RESERVED, _CLAIMED, _CANCELLED, _RELEASED = range(4)
+
+    def __init__(self, fifo: AgentFifo, waiter: Optional[_Waiter]) -> None:
+        self._fifo, self._waiter = fifo, waiter
+        self._lock = threading.Lock()
+        self._state = self._RESERVED
+
+    def claim(self) -> bool:
+        """Wait until it is this call's turn.  ``False`` if the ticket was cancelled meanwhile
+        (the place is already given back); the same timeout rules as a plain call apply."""
+        waiter = self._waiter
+        if waiter is not None:
+            _, timeout, on_timeout = _current()
+            try:
+                while not waiter.event.wait(timeout):
+                    if self._state == self._CANCELLED:
+                        break
+                    self._fifo._timed_out(waiter, timeout, on_timeout)
+            except BaseException:
+                self.cancel()
+                raise
+        with self._lock:
+            if self._state == self._CANCELLED:
+                return False
+            self._state = self._CLAIMED
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._state != self._CLAIMED:
+                return
+            self._state = self._RELEASED
+        self._fifo.release()
+
+    def cancel(self) -> bool:
+        """Give the place back without using it.  ``True`` if it was cancelled now, ``False`` if
+        the worker already has it (or it was given back before)."""
+        with self._lock:
+            if self._state != self._RESERVED:
+                return False
+            self._state = self._CANCELLED
+        waiter = self._waiter
+        if waiter is None:
+            self._fifo.release()            # the turn had been handed over at once
+        else:
+            self._fifo._abandon(waiter)     # leave the queue, or pass the turn on if granted
+            waiter.event.set()              # wake the worker that waits on it
+        return True
+
+
+def reserve_turn(fifo: AgentFifo) -> Optional[Ticket]:
+    """Take a place in ``fifo`` now; ``None`` when the queue is off or the caller is inside a
+    call (such a call takes no turn)."""
+    enabled, _, _ = _current()
+    if not enabled or _inside.get():
+        return None
+    return Ticket(fifo, fifo._enter(_Waiter))
+
+
+@contextmanager
+def ticket_turn(ticket: Ticket):
+    """Hold the turn of ``ticket`` while the block runs; yields ``False`` (and the block should
+    do nothing) if the ticket had been cancelled.  Calls made inside run inline, as in
+    :func:`agent_turn`."""
+    if not ticket.claim():
+        yield False
+        return
+    marker = _inside.set(True)
+    try:
+        yield True
+    finally:
+        _reset_inside(marker)
+        ticket.release()

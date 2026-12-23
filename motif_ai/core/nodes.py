@@ -341,6 +341,13 @@ class AgentNode(BaseNode):
                 return marked == "all" or tool_name in marked or original in marked
         return False
 
+    def has_effects(self) -> bool:
+        """Whether any tool of this agent is marked as having effects (see
+        :meth:`tool_has_effects`).  The runtime completes a call to such an agent before the
+        next statement runs (FR-INF-04).  Judged from the toolset entries, so it does not need
+        the tool servers to be connected."""
+        return any(bool(config.get("effects")) for config in self.toolset)
+
     async def close(self) -> None:
         """Close all cached tool-client connections."""
         if self._tool_clients:
@@ -535,6 +542,11 @@ class ServiceNode(BaseNode):
         Any callable ``(*args, **kwargs) -> Any``.
     properties:
         Arbitrary key/value metadata forwarded to the graph layer.
+    effects:
+        ``True`` if the callable changes something outside its return value (writes a file,
+        sends a message) or calls agents of the workflow.  The runtime then completes the call
+        before the next statement of the application runs (FR-INF-04); without it the call may
+        overlap the statements that follow it.  Has no effect outside the runtime.
     """
 
     def __init__(
@@ -543,9 +555,11 @@ class ServiceNode(BaseNode):
         name: str,
         service_fn: Callable[..., Any],
         properties: Optional[Dict[str, Any]] = None,
+        effects: bool = False,
     ) -> None:
         super().__init__(name, "service", properties, workflow=workflow)
         self.service_fn = service_fn
+        self.effects = bool(effects)
 
     def execute(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
         """Invoke the wrapped callable.
