@@ -186,8 +186,9 @@ def _inspect(ns) -> int:
         except inspection.InspectError as exc:
             raise CliError(str(exc)) from None
         if not ops:
+            hint = "" if ns.op is not None else inspection.available_turns(store, run_id, ns.turn)
             raise CliError(f"nothing recorded in run {run_id} for "
-                           + (f"op {ns.op}" if ns.op is not None else f"turn {ns.turn}"))
+                           + (f"op {ns.op}" if ns.op is not None else f"turn {ns.turn}") + hint)
         views = [inspection.build(store, run_id, op) for op in ops]
     finally:
         store.close()

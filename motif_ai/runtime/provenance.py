@@ -350,7 +350,11 @@ class ProvenanceRecorder:
             "node_id": node.node_id, "version": node.version, "seq": node.seq,
             "parent_node_ids": list(node.parent_node_ids), "conversation_id": node.conversation_id,
             "turn_start": node.turn_start, "turn_end": node.turn_end,
-            "provisional": node.provisional, "problems": written["problems"]}
+            "provisional": node.provisional, "problems": written["problems"],
+            # ok: the model's own node; unusable: a block that could not be read (problems say
+            # why); missing: no block at all, so the node is an excerpt of the reply
+            "state_block": ("ok" if not node.provisional
+                            else "unusable" if written["problems"] else "missing")}
         if full:
             view.update(topic=node.topic, intent=node.intent, summary=node.summary,
                         beliefs=node.beliefs, state_variables=node.state_variables)

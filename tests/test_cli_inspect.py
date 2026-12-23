@@ -108,7 +108,42 @@ def test_a_reply_without_a_state_block_shows_the_problem(recorded, capsys):
         agent_workflow(reply=lambda n: "plain reply, no block").send("A", "hi").call_id))
     _, out, _ = inspect(capsys, run, "--op", ids[0], "--json")
     written = json.loads(out)["ops"][0]["turn"]["written"]
-    assert written["provisional"] is True
+    assert written["provisional"] is True and written["state_block"] == "missing"
+    _, text, _ = inspect(capsys, run, "--op", ids[0])
+    assert "state block missing" in text and "excerpt of the reply" in text
+
+
+def test_a_state_block_that_cannot_be_read_is_unusable_with_its_reason(recorded, capsys):
+    ids = []
+    run = recorded(lambda: ids.append(agent_workflow(
+        reply=lambda n: "text <motif_state>{not json</motif_state>").send("A", "hi").call_id))
+    _, out, _ = inspect(capsys, run, "--op", ids[0], "--json")
+    written = json.loads(out)["ops"][0]["turn"]["written"]
+    assert written["state_block"] == "unusable" and written["problems"]
+    _, text, _ = inspect(capsys, run, "--op", ids[0])
+    assert "state block unusable" in text
+
+
+def test_a_good_block_is_ok(recorded, capsys):
+    ids = []
+    run = recorded(lambda: ids.append(agent_workflow().send("A", "hi").call_id))
+    _, out, _ = inspect(capsys, run, "--op", ids[0], "--json")
+    assert json.loads(out)["ops"][0]["turn"]["written"]["state_block"] == "ok"
+    assert "state block" not in inspect(capsys, run, "--op", ids[0])[1].split("MEMORY NODE")[1].split("\n")[0]
+
+
+def test_a_missing_turn_lists_the_turns_the_run_holds(recorded, capsys):
+    def body():
+        wf = agent_workflow()
+        wf.send("A", "one")
+        wf.remember("A", "note", "kept")                    # takes a turn number of its own
+        wf.send("A", "two")
+    run = recorded(body)
+    code, _, err = inspect(capsys, run, "--turn", "A:7")
+    assert code == 2 and "turns of 'A'" in err and "wf:A:0" in err and "wf:A:2" in err
+    assert "need not be consecutive" in err
+    code, _, err = inspect(capsys, run, "--turn", "Nobody:7")
+    assert code == 2 and "no turn of agent 'Nobody'" in err
 
 
 def test_refs_capture_shows_ids_but_no_text(recorded, capsys):

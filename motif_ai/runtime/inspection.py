@@ -81,6 +81,24 @@ def find_by_turn(store: RunStore, run_id: str, spec: str) -> List[Dict[str, Any]
     return [row for row in rows if fits(row)]
 
 
+def available_turns(store: RunStore, run_id: str, spec: str) -> str:
+    """For a ``--turn`` that matched nothing: the turn numbers the run holds for that agent
+    (numbers also count the notes an application ``remember()``s, so they are not 0, 1, 2...)."""
+    try:
+        agent = parse_turn(spec)[1]
+    except InspectError:
+        return ""
+    rows = store._query(
+        "SELECT workflow_id, conversation_id, turn FROM turn_provenance WHERE run_id=? AND "
+        "agent_id=? ORDER BY turn", (run_id, agent))
+    if not rows:
+        return f"; the run holds no turn of agent {agent!r}"
+    shown = ", ".join(f"{r['workflow_id']}:{agent}:{r['turn']}" for r in rows[:12])
+    more = f" (and {len(rows) - 12} more)" if len(rows) > 12 else ""
+    return (f"; turns of {agent!r} in this run: {shown}{more}.  Turn numbers also count notes "
+            "the application remembers, so they need not be consecutive")
+
+
 # -- reading what was recorded -----------------------------------------------------------------
 def _text(store: RunStore, value: Optional[str]) -> Optional[str]:
     if isinstance(value, str) and value.startswith(BLOB_PREFIX):
@@ -235,7 +253,13 @@ def render(view: Dict[str, Any], full: bool = False) -> Tuple[str, int]:
             section(f"TOOL {tool.get('name')}", tool)
         written = turn["written"]
         if written:
-            section("MEMORY NODE WRITTEN", written)
+            block = written.get("state_block")
+            note = {"missing": "the reply had no state block: the node is an excerpt of the reply",
+                    "unusable": "the state block could not be read: "
+                                + "; ".join(written.get("problems") or ["no reason recorded"])
+                    }.get(block)
+            section("MEMORY NODE WRITTEN" + (f"  [state block {block}: {note}]" if note else ""),
+                    written)
         section("USAGE", turn["usage"])
     service = view.get("service")
     if service:
