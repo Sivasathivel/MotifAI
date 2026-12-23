@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS turn_provenance(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, agent_id TEXT,
   conversation_id TEXT, turn INTEGER, store_path TEXT, call_id TEXT, system_prompt TEXT,
   context_json TEXT, shown_json TEXT, retrieval_json TEXT, model_json TEXT, usage_json TEXT,
-  phases_json TEXT, PRIMARY KEY(run_id, op_id));
+  phases_json TEXT, reply_text TEXT, written_json TEXT, PRIMARY KEY(run_id, op_id));
 CREATE TABLE IF NOT EXISTS service_io(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, node_id TEXT, inputs TEXT,
   outputs TEXT, codec TEXT, PRIMARY KEY(run_id, op_id));
@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
 BLOB_LIMIT = 64 * 1024     # a value over this many bytes is stored as a blob file (spec 13.2)
 BLOB_GRACE_S = 600.0       # an unreferenced blob younger than this may belong to a run being written
@@ -78,6 +78,7 @@ WRITE_ATTEMPTS = 2
 DISABLE_AFTER = 5          # consecutive failed batches before the store stops recording
 BLOB_PREFIX = "blob:sha256:"
 _OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "TEXT"}
+_PROVENANCE_ADDED_COLUMNS = {"reply_text": "TEXT", "written_json": "TEXT"}
 _JOB = "\0job"
 _RUNS_ADDED_COLUMNS = {"exit_code": "INTEGER", "dropped": "INTEGER NOT NULL DEFAULT 0",
                        "error_json": "TEXT", "trace_id": "TEXT"}
@@ -174,6 +175,10 @@ class RunStore:
                 for column, kind in _OPS_ADDED_COLUMNS.items():
                     if column not in have_ops:
                         conn.execute(f"ALTER TABLE ops ADD COLUMN {column} {kind}")
+                have_prov = {row[1] for row in conn.execute("PRAGMA table_info(turn_provenance)")}
+                for column, kind in _PROVENANCE_ADDED_COLUMNS.items():
+                    if column not in have_prov:
+                        conn.execute(f"ALTER TABLE turn_provenance ADD COLUMN {column} {kind}")
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             try:
                 os.chmod(self.path, 0o600)

@@ -19,8 +19,9 @@ Sink contract (what a recorder implements):
     The turn ended, with a reply or an error.  ``call`` is the
     :class:`~motif_ai.core.observability.CallContext` (token tally), ``cpu_seconds`` the CPU
     time of the op, or ``None`` when it was not measured.
-``state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens)``
-    With early return, the state block arrived after the reply was handed back.
+``state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens, prepared)``
+    With early return, the state block arrived after the reply was handed back; ``prepared``
+    now holds the node the turn finally wrote.
 ``on_event(event)``
     Every observability event of a call (model requests, tool calls).
 """
@@ -211,12 +212,12 @@ def op_end(token: Optional[OpToken], workflow: Any, response: Any = None, prepar
 
 
 def op_state_stored(call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
-                    completion_tokens: int) -> None:
+                    completion_tokens: int, prepared: Any = None) -> None:
     sink = _sink
     if sink is None:
         return
     try:
-        sink.state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens)
+        sink.state_stored(call_id, usable, recalled, prompt_tokens, completion_tokens, prepared)
     except Exception:                           # noqa: BLE001
         _failed("state_stored")
 

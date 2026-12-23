@@ -79,3 +79,4 @@ include = ["motif_ai", "motif_ai.*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["."]          # tests import tests.benchmarks...; bare `pytest` does not add the root

@@ -438,6 +438,9 @@ def test_streamed_turns_are_ops_too_and_late_usage_updates_the_row(rec):
         o["state"] == "completed" for o in rows(store, "ops"))
     usage = json.loads(rows(store, "turn_provenance")[0]["usage_json"])
     assert usage.get("complete") is True and usage["state_usable"] is True
+    for row in rows(store, "turn_provenance"):          # the node the block finally wrote
+        written = json.loads(row["written_json"])
+        assert written["node_id"] and written["provisional"] is False and row["reply_text"]
     wf.close_sync()
     wf2.close_sync()
 
@@ -624,6 +627,8 @@ def test_an_older_store_gets_the_new_columns(tmp_path):
     store = RunStore(path)
     cols = {r["name"] for r in store._query("PRAGMA table_info(ops)")}
     assert {"state_json", "cpu_time_s", "cpu_basis"} <= cols
+    prov = {r["name"] for r in store._query("PRAGMA table_info(turn_provenance)")}
+    assert {"reply_text", "written_json"} <= prov
     store.close()
 
 

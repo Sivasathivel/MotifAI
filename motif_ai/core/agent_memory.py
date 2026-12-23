@@ -353,6 +353,10 @@ class PreparedTurn:
     # runtime, never stored by memory.
     shown_nodes: List[Dict[str, Any]] = field(default_factory=list)   # {agent_id, node_id, version, kind}
     retrievals: List[Dict[str, Any]] = field(default_factory=list)    # one per search, see _retrieve
+    # What the turn wrote (set when the reply is stored, read by the runtime, never stored): the
+    # node, and what was wrong with the state block (empty when it was fine).
+    written_node: Optional[StateNode] = None
+    state_problems: List[str] = field(default_factory=list)
 
     @property
     def vector_fallback(self) -> Optional[str]:
@@ -1196,6 +1200,7 @@ class AgentMemory:
             records.append(record(role, message.content, tool_call_id=message.tool_call_id))
         records.append(record("assistant", raw, call_id=call_id))
         self._commit([node], records)
+        prepared.written_node, prepared.state_problems = node, list(parsed.problems)
 
         if isinstance(raw, str):
             response.content = parsed.text
@@ -1244,6 +1249,7 @@ class AgentMemory:
                           prepared.turn, "recall", query)
             for query in prepared.recalls)
         self._commit([node], records)
+        prepared.written_node = node                     # provisional, until the block arrives
         pending = PendingTurn(prepared, node, parent, known, current, call_id, time.perf_counter())
         with self._lock:
             if current:
@@ -1306,6 +1312,7 @@ class AgentMemory:
         self._commit(nodes, [MessageRecord(
             self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
             "assistant", raw, call_id=pending.call_id)])
+        prepared.written_node, prepared.state_problems = node, list(parsed.problems)
         with self._lock:
             if pending.current and prepared.conversation_id == self.conversation_id and nodes:
                 self.hot = [node if n.node_id == node.node_id else n for n in self.hot]

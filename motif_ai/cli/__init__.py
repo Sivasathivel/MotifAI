@@ -34,6 +34,19 @@ def _build_parser() -> argparse.ArgumentParser:
     exp.add_argument("path", metavar="PATH", help="a Python file, or a folder of them")
     exp.add_argument("--json", action="store_true")
 
+    ins = sub.add_parser("inspect", help="what a run recorded of one op or turn",
+                         usage=f"{PROG} inspect RUN (--op ID | --turn [WF:]AGENT[:CONV]:TURN) "
+                               "[--full] [--json]")
+    ins.add_argument("run", metavar="RUN")
+    pick = ins.add_mutually_exclusive_group(required=True)
+    pick.add_argument("--op", metavar="ID", help="an op id or a unique prefix of it (op: allowed)")
+    pick.add_argument("--turn", metavar="WF:AGENT[:CONV]:TURN",
+                      help="a turn; workflow and conversation may be left out, and every "
+                           "turn that fits is shown")
+    ins.add_argument("--full", action="store_true",
+                     help="print long values whole (text output cuts each at 2000 characters)")
+    ins.add_argument("--json", action="store_true")
+
     runs = sub.add_parser("runs", help="run history")
     parser.set_defaults(runs_parser=runs)
     runs_sub = runs.add_subparsers(dest="runs_command", metavar="{list,show,prune}")

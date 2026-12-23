@@ -20,6 +20,7 @@ and queueing it:
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 import logging
@@ -51,7 +52,7 @@ class _Op:
     """What the recorder knows of a running turn."""
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
-                 "first", "lock", "ended", "late", "service")
+                 "first", "lock", "ended", "late", "late_written", "service")
 
     def __init__(self, call_id, seq, kind, workflow, agent, issued, worker) -> None:
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
@@ -64,6 +65,7 @@ class _Op:
         self.lock = threading.Lock()          # orders the end of the turn and a late state block
         self.ended = False
         self.late: Optional[Dict[str, Any]] = None
+        self.late_written: Optional[Dict[str, Any]] = None
 
 
 class ProvenanceRecorder:
@@ -148,7 +150,7 @@ class ProvenanceRecorder:
         """Take what the first request is made of.  Copies of small lists only."""
         op.first = {
             "turn": prepared.turn, "conversation_id": prepared.conversation_id,
-            "system_prompt": prepared.system_prompt, "context": list(prepared.context),
+            "user_input": prepared.user_input, "system_prompt": prepared.system_prompt, "context": list(prepared.context),
             "shown": list(prepared.shown_nodes), "refs": list(prepared.refs),
         }
 
@@ -171,6 +173,8 @@ class ProvenanceRecorder:
                      "conversation_id": prepared.conversation_id,
                      "recall_prompt": prepared.system_prompt if prepared.recalls else None}
         events = tuple(op.events)
+        reply = getattr(response, "content", None)       # the visible reply, without the block
+        written = self._take_written(prepared)
         failure = None if error is None else (type(error).__name__, str(error))
         run_id, started = self.run_id, op.issued
         if op.service:
@@ -185,26 +189,38 @@ class ProvenanceRecorder:
             op.ended = True
             if op.late is not None:                      # the state block came before the end
                 usage = op.late
+                written = op.late_written or written
             self.store.enqueue_job(lambda: self._end_rows(
                 run_id, op, started, ended, text, state_text, usage, first, final, events,
-                failure, cpu))
+                failure, cpu, reply, written))
         self._open.pop(op.call_id, None)
 
     def state_stored(self, call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
-                     completion_tokens: int) -> None:
-        """With early return the state block arrives after the reply: the whole call's usage."""
+                     completion_tokens: int, prepared=None) -> None:
+        """With early return the state block arrives after the reply: the whole call's usage,
+        and the node the turn finally wrote (``prepared``)."""
         run_id = self.run_id
+        written = self._take_written(prepared)
         usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                  "state_usable": usable, "recalled": recalled, "complete": True}
         op = self._open.get(call_id)
         if op is not None:
             with op.lock:
                 if not op.ended:                         # the turn has not ended: it will use this
-                    op.late = usage
+                    op.late, op.late_written = usage, written
                     return
-        self.store.enqueue_job(lambda: [(
-            "sql", "UPDATE turn_provenance SET usage_json=? WHERE run_id=? AND op_id=?",
-            (json.dumps(usage), run_id, call_id))])
+        full = self.capture == "full" and not self.store.under_pressure()
+
+        def job():
+            rows: List[tuple] = []
+            sets, values = "usage_json=?", [json.dumps(usage)]
+            if written is not None:
+                sets += ", written_json=?"
+                values.append(self._dump(rows, self._written_view(written, full)))
+            rows.append(("sql", f"UPDATE turn_provenance SET {sets} WHERE run_id=? AND op_id=?",
+                         (*values, run_id, call_id)))
+            return rows
+        self.store.enqueue_job(job)
 
     def on_event(self, event) -> None:
         op = self._open.get(event.span_id) or self._open.get(event.parent_span_id)
@@ -265,6 +281,35 @@ class ProvenanceRecorder:
         safe = self.redactor.redact(value)
         return self._blob(rows, json.dumps(safe, default=_lossy))
 
+    @staticmethod
+    def _take_written(prepared) -> Optional[Dict[str, Any]]:
+        """The node a turn wrote, as it is now (a copy, for the writer thread to serialise)."""
+        node = getattr(prepared, "written_node", None)
+        if node is None:
+            return None
+        try:
+            copy = dataclasses.replace(
+                node, parent_node_ids=list(node.parent_node_ids), refs=list(node.refs),
+                beliefs=dict(node.beliefs), state_variables=dict(node.state_variables))
+        except Exception:                                # noqa: BLE001
+            return None
+        return {"node": copy, "problems": list(getattr(prepared, "state_problems", ()))}
+
+    @staticmethod
+    def _written_view(written: Dict[str, Any], full: bool) -> Dict[str, Any]:
+        """What ``inspect`` shows of the node a turn wrote.  Ids, versions and the state block's
+        problems always; the text of the node only with full capture."""
+        node = written["node"]
+        view: Dict[str, Any] = {
+            "node_id": node.node_id, "version": node.version, "seq": node.seq,
+            "parent_node_ids": list(node.parent_node_ids), "conversation_id": node.conversation_id,
+            "turn_start": node.turn_start, "turn_end": node.turn_end,
+            "provisional": node.provisional, "problems": written["problems"]}
+        if full:
+            view.update(topic=node.topic, intent=node.intent, summary=node.summary,
+                        beliefs=node.beliefs, state_variables=node.state_variables)
+        return view
+
     def _service_rows(self, run_id, op, started, ended, full, inputs, result, failure,
                       cpu) -> List[tuple]:
         """The end of a service-node call: the op, and what went in and came out (FR-APP-05).
@@ -297,7 +342,7 @@ class ProvenanceRecorder:
         return rows
 
     def _end_rows(self, run_id, op, started, ended, text, state_text, usage, first, final,
-                  events, failure, cpu) -> List[tuple]:
+                  events, failure, cpu, reply=None, written=None) -> List[tuple]:
         rows: List[tuple] = []
         error_json = None
         if failure is not None:
@@ -334,7 +379,8 @@ class ProvenanceRecorder:
                   "vector_fallback": final.get("fallback"),
                   "recalls": recalls if full else len(recalls),
                   "tools": self._tools(events, full), "call_id": op.call_id,
-                  "recall_system_prompt": final.get("recall_prompt") if full else None}
+                  "recall_system_prompt": final.get("recall_prompt") if full else None,
+                  "input": first.get("user_input") if full else None}
         rows.append(("turn_provenance", {
             "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
             "agent_id": op.agent, "conversation_id": final.get("conversation_id")
@@ -347,7 +393,10 @@ class ProvenanceRecorder:
             "retrieval_json": self._dump(rows, retrievals),
             "model_json": self._dump(rows, self._requests(events, len(recalls))),
             "usage_json": json.dumps(usage),
-            "phases_json": self._dump(rows, phases)}))
+            "phases_json": self._dump(rows, phases),
+            "reply_text": self._blob(rows, reply) if full else None,
+            "written_json": None if written is None
+            else self._dump(rows, self._written_view(written, bool(full)))}))
         return rows
 
     @staticmethod

@@ -24,6 +24,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _resources(ns)
     if ns.command == "explain":
         return _explain(ns)
+    if ns.command == "inspect":
+        return _inspect(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
 
 
@@ -161,6 +163,50 @@ def _public(row: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             out[public] = None
     return out
+
+
+def _inspect(ns) -> int:
+    """Print what the run store holds of one op or turn.  Reads the store only (FR-REP-01)."""
+    from motif_ai.runtime import inspection
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        store, row = find_run(ns.run)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise CliError(str(exc)) from None
+    try:
+        run_id = row["run_id"]
+        try:
+            if ns.op is not None:
+                ops = inspection.find_by_op(store, run_id, ns.op)
+                if len(ops) > 1:
+                    raise CliError(f"op id prefix {ns.op!r} matches {len(ops)} ops; use more "
+                                   "characters: " + ", ".join(o["op_id"] for o in ops[:5]))
+            else:
+                ops = inspection.find_by_turn(store, run_id, ns.turn)
+        except inspection.InspectError as exc:
+            raise CliError(str(exc)) from None
+        if not ops:
+            raise CliError(f"nothing recorded in run {run_id} for "
+                           + (f"op {ns.op}" if ns.op is not None else f"turn {ns.turn}"))
+        views = [inspection.build(store, run_id, op) for op in ops]
+    finally:
+        store.close()
+    if ns.json:
+        _emit({"run_id": run_id, "ops": views})
+        return 0
+    cut = 0
+    if len(views) > 1:
+        print(f"{len(views)} turns fit {ns.turn!r}; showing all.  Name the workflow or "
+              "conversation to narrow it.\n")
+    for number, view in enumerate(views):
+        text, cut_here = inspection.render(view, ns.full)
+        cut += cut_here
+        print(("\n" + "=" * 72 + "\n\n" if number else "") + text, end="")
+    if cut:
+        print(f"{PROG}: warning: {cut} value{'s' if cut != 1 else ''} longer than "
+              f"{inspection.CUT_AT} characters {'was' if cut == 1 else 'were'} cut. "
+              "Use --full to print them whole (--json always does).", file=sys.stderr)
+    return 0
 
 
 def _runs_show(ns) -> int:

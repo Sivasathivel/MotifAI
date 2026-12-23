@@ -867,7 +867,7 @@ class Workflow:
             state.memory.complete_early(pending, finished.raw, finished.error)
             op_state_stored(span_id, pending.usable, bool(prepared.recalls),
                             call.prompt_tokens if call else 0,
-                            call.completion_tokens if call else 0)
+                            call.completion_tokens if call else 0, prepared)
             if self._observability:
                 _safe_emit(self._observability, AgentStateStored(
                     trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
