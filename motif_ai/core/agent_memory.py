@@ -31,6 +31,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
+from motif_ai.core import foreground
 from motif_ai.core.cpu_permits import cpu_permit
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.llm import Message
@@ -571,9 +572,11 @@ class AgentMemory:
         """Mark the time-critical part of a send, so that maintenance waits for it."""
         with self._lock:
             self._busy += 1
+        foreground.enter()                       # process-wide: background writers let it finish
         try:
             yield
         finally:
+            foreground.leave()
             with self._lock:
                 self._busy -= 1
 

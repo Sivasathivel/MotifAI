@@ -204,3 +204,69 @@ def test_canary_never_survives_any_path():
     record = {"prompt": f"use {CANARY}", "tool": {"args": {"headers": {"Authorization": f"Bearer {CANARY}"}}},
               "log": [f"Authorization: {CANARY}", b"x" + CANARY.encode()], "n": 1}
     assert CANARY not in json.dumps(safe.redact(record), default=lambda b: b.decode())
+
+
+# -- the pre-screen and the short-text memory change speed, never the answer (BM-06) ------------
+def _reference(redactor, text):
+    """The redaction as it was before the pre-screen and the memory: every pattern, every time."""
+    if not text:
+        return text
+    if redactor._env_regex is not None:
+        text = redactor._env_regex.sub(lambda m: marker_of(redactor._values[m.group(0)]), text)
+    for _, regex, replace in redactor._builtin:
+        text = regex.sub(replace, text)
+    for regex in redactor._configured:
+        text = regex.sub("[REDACTED:pattern]", text)
+    return text
+
+
+def marker_of(name):
+    return f"[REDACTED:{name}]"
+
+
+SAMPLES = [
+    "", "plain words", "node 3f2a9c1d8b7e4a65 version 12", "api.openai.com", "gpt-4.1-mini",
+    "Bearer abcdefgh12345678", "bearer abcdefgh12345678", "BEARER  abcdefgh12345678xyz",
+    "token sk-abcdefghijklmnopqrstuvwxyz0123 end", "SK-abcdefghijklmnopqrstuvwxyz0123",
+    "Authorization: Basic dXNlcjpwYXNz", "  authorization :secret\nnext line",
+    "X-API-KEY: 12345\nother: fine", "x-api-key:abc", "my key is canary-5d2e8a7c91b4 ok",
+    "canary-5d2e8a7c91b4", "sk-short", "bearer", "authorization", "Not a header: authorization",
+    "line one\nAuthorization: a\nline three\nBearer abcdefgh12345678",
+    "text " * 100 + "sk-abcdefghijklmnopqrstuvwxyz0123", "pattern-ZZ-77 and more",
+]
+
+
+@pytest.mark.parametrize("builtin", [True, False])
+def test_screened_redaction_gives_the_reference_answer(builtin):
+    redactor = DefaultRedactor(env={"OPENAI_API_KEY": "canary-5d2e8a7c91b4"},
+                               patterns=[r"pattern-[A-Z]{2}-\d+"], builtin_patterns=builtin)
+    for text in SAMPLES * 2:                            # twice: the second answer may be remembered
+        assert redactor.redact_text(text) == _reference(redactor, text), text
+
+
+def test_a_short_text_is_remembered_and_a_long_one_is_not_and_the_memory_is_bounded(monkeypatch):
+    from motif_ai.runtime import redact as module
+    redactor = DefaultRedactor(env={})
+    redactor.redact_text("short text")
+    redactor.redact_text("long " * 100)
+    assert "short text" in redactor._done and len(redactor._done) == 1
+    monkeypatch.setattr(module, "CACHE_ENTRIES", 5)
+    for i in range(20):
+        redactor.redact_text(f"id {i}")
+    assert len(redactor._done) <= 5
+
+
+def test_the_memory_is_safe_across_threads():
+    import threading
+    redactor = DefaultRedactor(env={"OPENAI_API_KEY": "canary-5d2e8a7c91b4"})
+    failures = []
+
+    def work():
+        for i in range(2000):
+            text = f"id {i % 50} canary-5d2e8a7c91b4"
+            if "canary" in redactor.redact_text(text):
+                failures.append(text)
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not failures

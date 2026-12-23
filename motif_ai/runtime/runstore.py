@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import apsw
 
+from motif_ai.core import foreground
 from motif_ai.core.datadir import data_dir
 
 log = logging.getLogger("motif_ai.runtime.runstore")
@@ -54,6 +55,8 @@ CREATE TABLE IF NOT EXISTS turn_provenance(
   conversation_id TEXT, turn INTEGER, store_path TEXT, call_id TEXT, system_prompt TEXT,
   context_json TEXT, shown_json TEXT, retrieval_json TEXT, model_json TEXT, usage_json TEXT,
   phases_json TEXT, reply_text TEXT, written_json TEXT, PRIMARY KEY(run_id, op_id));
+CREATE TABLE IF NOT EXISTS run_messages(
+  run_id TEXT NOT NULL, sha256 TEXT NOT NULL, body TEXT, PRIMARY KEY(run_id, sha256));
 CREATE TABLE IF NOT EXISTS service_io(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, node_id TEXT, inputs TEXT,
   outputs TEXT, codec TEXT, PRIMARY KEY(run_id, op_id));
@@ -69,8 +72,11 @@ CREATE INDEX IF NOT EXISTS events_by_agent ON events(run_id, workflow_id, agent_
 CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id);
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
-_RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs")
-SCHEMA_VERSION = 4
+_RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
+               "run_messages")
+SCHEMA_VERSION = 5
+DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
+SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
 BLOB_LIMIT = 64 * 1024     # a value over this many bytes is stored as a blob file (spec 13.2)
 BLOB_GRACE_S = 600.0       # an unreferenced blob younger than this may belong to a run being written
@@ -128,6 +134,7 @@ class RunStore:
     def __init__(self, path: str, *, create: bool = True, best_effort: bool = False):
         self.path = path
         self.available = False
+        self._flushing = 0      # callers waiting in flush(): the writer does not defer to turns
         self.dropped = 0        # records lost: queue full, store failing, or a job that raised
         self.degraded = 0       # records written without their text because the queue was filling
         self.failed_jobs = 0
@@ -394,6 +401,19 @@ class RunStore:
         self._warn(f"run store write failed ({last}); the batch was dropped")
         return False
 
+    def _resolve_politely(self, batch) -> List[Tuple[str, Sequence[Any]]]:
+        """:meth:`_resolve`, in slices, each after a moment when no turn is in its CPU phase.
+        Building the records is Python work that would compete with a turn for the interpreter
+        lock; the model call of a turn is the time it can run without that.  Never longer than
+        ``DEFER_S`` for a batch, never when someone waits for a flush, never at the end."""
+        deadline = time.monotonic() + DEFER_S
+        statements: List[Tuple[str, Sequence[Any]]] = []
+        for start in range(0, len(batch), SLICE_JOBS):
+            if not self._flushing and not any(b is None for b in batch):
+                foreground.wait_until_idle(deadline)
+            statements.extend(self._resolve(batch[start:start + SLICE_JOBS]))
+        return statements
+
     def _drain(self) -> None:
         failures = 0
         while True:
@@ -406,7 +426,7 @@ class RunStore:
                     break
             stop = any(b is None for b in batch)
             try:
-                statements = self._resolve(batch)
+                statements = self._resolve_politely(batch)
                 if statements and self.available:
                     if self._write(statements):
                         failures = 0
@@ -500,9 +520,13 @@ class RunStore:
 
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
-        while self._queue.unfinished_tasks and time.monotonic() < deadline:
-            time.sleep(0.005)
-        return not self._queue.unfinished_tasks
+        self._flushing += 1                               # the writer stops being polite
+        try:
+            while self._queue.unfinished_tasks and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return not self._queue.unfinished_tasks
+        finally:
+            self._flushing -= 1
 
     def close(self) -> None:
         if self._writer is not None:

@@ -119,6 +119,21 @@ def _edges(store: RunStore, run_id: str, op_id: str) -> Dict[str, List[Dict[str,
                              "op_id")}
 
 
+def _context(store: RunStore, run_id: str, recorded: Any) -> Any:
+    """The messages of a turn's first request.  A context is recorded as the ids of its messages
+    (each stored once per run); an older store holds the list itself."""
+    if not (isinstance(recorded, dict) and isinstance(recorded.get("messages"), list)):
+        return recorded
+    messages = []
+    for sha in recorded["messages"]:
+        rows = store._query("SELECT body FROM run_messages WHERE run_id=? AND sha256=?",
+                            (run_id, sha))
+        message = _json(store, rows[0]["body"]) if rows else None
+        messages.append(message if message is not None
+                        else {"role": None, "content": f"[message {sha[:12]} was not recorded]"})
+    return messages
+
+
 def build(store: RunStore, run_id: str, op: Dict[str, Any]) -> Dict[str, Any]:
     """Everything recorded for one op, values resolved (blobs read), as plain data."""
     op_id = op["op_id"]
@@ -139,7 +154,7 @@ def build(store: RunStore, run_id: str, op: Dict[str, Any]) -> Dict[str, Any]:
                         (run_id, op_id))
     if rows:
         t = rows[0]
-        context = _json(store, t["context_json"])
+        context = _context(store, run_id, _json(store, t["context_json"]))
         phases = _json(store, t["phases_json"]) or {}
         view["turn"] = {
             "conversation_id": t["conversation_id"], "turn": t["turn"],

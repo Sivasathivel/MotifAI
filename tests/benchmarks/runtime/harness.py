@@ -182,7 +182,8 @@ def now_utc() -> str:
 def make_result(benchmark: str, title: str, parameters: Dict[str, Any],
                 variants: Dict[str, Any], summary: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """The result document.  ``summary`` maps a metric name to ``{"value", "unit", "gate"}``
-    where ``gate`` is ``"p50"``, ``"p95"`` or ``None`` (not used by ``compare``)."""
+    where ``gate`` is ``"p50"``, ``"p95"``, ``"max"`` (then the entry also has ``limit``, in the same
+    unit) or ``None`` (not used by ``compare``)."""
     return {"schema": SCHEMA, "benchmark": benchmark, "title": title, "created": now_utc(),
             "metadata": host_metadata(), "parameters": parameters, "variants": variants,
             "runtime": RUNTIME_SLOT, "summary": summary}

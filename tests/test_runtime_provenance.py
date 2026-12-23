@@ -63,6 +63,16 @@ def rows(store, table, where="1=1", order="seq"):
     return store._query(f"SELECT * FROM {table} WHERE {where} ORDER BY {cols}")
 
 
+def context_of(store, row):
+    """The messages of a turn's first request, read back through ``run_messages``."""
+    bodies = {m["sha256"]: m["body"] for m in rows(store, "run_messages")}
+    out = []
+    for sha in json.loads(row["context_json"])["messages"]:
+        body = bodies[sha]
+        out.append(json.loads(store.read_blob(body)))
+    return out
+
+
 def workflow(reply=None, **config):
     options = dict(durable=False, min_similarity=None, hot_node_cap=2, retrieval_limit=3)
     options.update(config)
@@ -131,7 +141,7 @@ def test_full_capture_records_prompt_context_shown_retrieval_and_usage(rec):
     settle(store)
     row = rows(store, "turn_provenance")[-1]
     assert "the role" in row["system_prompt"]
-    context = json.loads(row["context_json"])
+    context = context_of(store, row)
     assert context[-1]["role"] == "user" and "tariff on steel" in context[-1]["content"]
     shown = json.loads(row["shown_json"])
     assert shown["shown"] and all({"node_id", "version", "kind"} <= set(n) for n in shown["shown"])
@@ -172,9 +182,9 @@ def test_a_secret_never_reaches_the_store_by_any_column(rec):
     wf.agent_states["A"].memory.wait_pending(10)
     wf.send("A", f"again {CANARY}")
     settle(store)
-    for table in ("ops", "op_parents", "turn_provenance", "run_blobs"):
+    for table in ("ops", "op_parents", "turn_provenance", "run_blobs", "run_messages"):
         assert CANARY not in json.dumps(rows(store, table), default=str), table
-    assert "[REDACTED:OPENAI_API_KEY]" in rows(store, "turn_provenance")[0]["context_json"]
+    assert any("[REDACTED:OPENAI_API_KEY]" in m["body"] for m in rows(store, "run_messages"))
     wf.close_sync()
 
 
@@ -312,10 +322,13 @@ def test_a_value_over_64_kib_is_a_blob_stored_once_and_cleaned_with_its_run(rec)
     wf.agent_states["A"].memory.wait_pending(10)
     wf.send("A", big)
     settle(store)
-    refs = [r["context_json"] for r in rows(store, "turn_provenance")]
-    assert all(r.startswith(runstore.BLOB_PREFIX) for r in refs)
+    # the context is the ids of its messages; the big one is a blob, and it is recorded once
+    refs = [m["body"] for m in rows(store, "run_messages")
+            if m["body"].startswith(runstore.BLOB_PREFIX)]
+    assert 1 <= len(refs) <= 2 and len(refs) == len(set(refs))     # (the input, with and without the reminder)
     text = store.read_blob(refs[0])
     assert "word word" in text and len(text) > runstore.BLOB_LIMIT
+    assert all(len(r["context_json"]) < 2000 for r in rows(store, "turn_provenance"))
     used = {r["sha256"] for r in rows(store, "run_blobs")}
     assert used and set(os.listdir(store.blob_dir)) >= used
     # a blob nobody refers to goes once it is old enough; a referenced one stays
@@ -730,3 +743,73 @@ def test_the_recorder_is_removed_when_the_run_ends(tmp_path):
     env = dict(os.environ, MOTIF_AI_DATA_DIR=str(tmp_path / "data"))
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert done.stdout.split()[-2:] == ["0", "None"], done.stderr
+
+
+# -- what repeats from turn to turn is recorded once (BM-06) -----------------------------------
+def test_a_message_that_comes_back_every_turn_is_recorded_once(rec):
+    store, recorder = rec()
+    wf = workflow()
+    talk(wf)
+    wf.send("A", "one more question")
+    settle(store)
+    turns = rows(store, "turn_provenance")
+    ids = [json.loads(t["context_json"])["messages"] for t in turns]
+    assert len(ids) >= 3 and max(map(len, ids)) > 1
+    stored = [m["sha256"] for m in rows(store, "run_messages")]
+    assert len(stored) == len(set(stored))
+    assert set().union(*map(set, ids)) == set(stored)               # nothing lost, nothing extra
+    assert sum(map(len, ids)) > len(stored)                         # and the history did repeat
+    assert [m["content"] for m in context_of(store, turns[-1])][-1].startswith("one more question")
+
+
+def test_the_same_secret_is_redacted_in_a_message_seen_again(rec):
+    store, _ = rec()
+    wf = workflow()
+    for i in range(3):
+        wf.send("A", f"turn {i}: my key is {CANARY}")
+        wf.agent_states["A"].memory.wait_pending(10)
+    settle(store)
+    assert CANARY not in json.dumps(rows(store, "run_messages"), default=str)
+    assert all("[REDACTED:OPENAI_API_KEY]" in json.dumps(context_of(store, t))
+               for t in rows(store, "turn_provenance"))
+
+
+def test_a_secret_in_a_non_json_value_or_a_key_is_still_redacted(rec):
+    store, recorder = rec()
+    out = []
+
+    class Thing:
+        def __repr__(self):
+            return f"Thing(key={CANARY})"
+    recorder.store.flush(5)
+    rows_out: list = []
+    recorder._dump(rows_out, {"value": Thing(), CANARY: 1, "nested": [{"k": CANARY}]})
+    text = recorder._dump(rows_out, {"a": Thing(), CANARY: 1, "n": [CANARY]})
+    assert CANARY not in text and "[REDACTED:OPENAI_API_KEY]" in text
+
+
+def test_the_system_prompt_is_redacted_once_per_distinct_text(rec):
+    store, recorder = rec()
+    calls = {"n": 0}
+    real = recorder.redactor.redact_text
+
+    def counting(text):
+        calls["n"] += 1
+        return real(text)
+    recorder.redactor.redact_text = counting
+    rows_out: list = []
+    first = recorder._prompt(rows_out, "the same notes " * 50)
+    before = calls["n"]
+    assert recorder._prompt(rows_out, "the same notes " * 50) == first
+    assert calls["n"] == before
+    assert recorder._prompt(rows_out, "other notes") != first
+
+
+def test_an_older_turn_store_with_the_context_as_a_list_is_still_read(tmp_path):
+    from motif_ai.runtime import inspection
+    store = RunStore(str(tmp_path / "old.db"))
+    assert inspection._context(store, "r", [{"role": "user", "content": "hi"}]) == \
+        [{"role": "user", "content": "hi"}]
+    assert inspection._context(store, "r", {"messages": ["a" * 64]})[0]["content"].startswith(
+        "[message aaaaaaaaaaaa was not recorded]")
+    store.close()

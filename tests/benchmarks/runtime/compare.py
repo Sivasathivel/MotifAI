@@ -2,8 +2,9 @@
 
     python3 -m tests.benchmarks.runtime.compare BASELINE.json NEW.json [--p50 10] [--p95 20] [--force]
 
-Only metrics whose ``gate`` is ``p50`` or ``p95`` are judged: a rise of more than 10% (p50) or
-20% (p95) is a regression.  Exit status 0: none; 1: at least one regression; 2: files not
+Only metrics whose ``gate`` is ``p50``, ``p95`` or ``max`` are judged: a rise of more than 10%
+(p50) or 20% (p95) is a regression; a ``max`` metric is a regression above its own ``limit``
+(an absolute limit of the spec, checked whatever the baseline holds).  Exit status 0: none; 1: at least one regression; 2: files not
 comparable (different benchmark, host, Python or CPU count; ``--force`` overrides the host check).
 The thresholds are proposals, to be confirmed after baselines exist on the reference hosts.
 """
@@ -50,6 +51,11 @@ def judge(old: Dict[str, Any], new: Dict[str, Any], p50: float, p95: float
     regressions, notes = [], []
     for name, entry in sorted(new.get("summary", {}).items()):
         gate = entry.get("gate")
+        if gate == "max":                  # an absolute limit of the spec, not a change
+            line = (f"{name}: {entry['value']:.3f} {entry['unit']} "
+                    f"(limit {entry['limit']:.3f} {entry['unit']})")
+            (regressions if entry["value"] > entry["limit"] else notes).append(line)
+            continue
         if gate not in limits:
             continue
         before = old.get("summary", {}).get(name)

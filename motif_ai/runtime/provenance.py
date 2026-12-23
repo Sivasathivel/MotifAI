@@ -21,6 +21,7 @@ and queueing it:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import itertools
 import json
 import logging
@@ -38,10 +39,6 @@ log = logging.getLogger("motif_ai.runtime.provenance")
 STATE_CAP = 64 * 1024            # FR-OBS-05: snapshot size cap (bytes of JSON)
 LOSSY_CHARS = 2000               # an object that is not JSON is stored as its repr, this long
 CAPTURE_MODES = ("full", "refs")
-
-
-def _lossy(value: Any) -> Any:
-    return {"_lossy": repr(value)[:LOSSY_CHARS]}
 
 
 def _note(value: Any) -> str:
@@ -82,6 +79,7 @@ class ProvenanceRecorder:
         self._seq = itertools.count(1)
         self._open: Dict[str, _Op] = {}
         self._last: Dict[Tuple[str, str], str] = {}
+        self._seen: Dict[str, str] = {}                  # writer thread only: raw digest -> stored id
         self._warned = False
 
     # -- install ---------------------------------------------------------------------------
@@ -264,7 +262,10 @@ class ProvenanceRecorder:
         reference."""
         if text is None:
             return None
-        text = self.redactor.redact_text(text)
+        return self._spill(rows, self.redactor.redact_text(text))
+
+    def _spill(self, rows: List[tuple], text: str) -> str:
+        """Text that is already redacted, or its blob reference when it is over BLOB_LIMIT."""
         if len(text) <= BLOB_LIMIT // 4 or len(text.encode("utf-8", "replace")) <= BLOB_LIMIT:
             return text                                  # (a character takes at most 4 bytes)
         try:
@@ -278,8 +279,53 @@ class ProvenanceRecorder:
     def _dump(self, rows: List[tuple], value: Any) -> Optional[str]:
         if value is None:
             return None
+        # One pass: the structure is redacted (strings, keys, header values); what is not JSON
+        # is written as its repr, redacted where it is made, so the text is not scanned again.
         safe = self.redactor.redact(value)
-        return self._blob(rows, json.dumps(safe, default=_lossy))
+        return self._spill(rows, json.dumps(safe, default=self._lossy_safe))
+
+    def _lossy_safe(self, value: Any) -> Any:
+        return {"_lossy": self.redactor.redact_text(repr(value)[:LOSSY_CHARS])}
+
+    # -- what repeats from turn to turn is recorded once (BM-06) -------------------------------
+    @staticmethod
+    def _key(*parts: Any) -> str:
+        """A digest of the raw values, for this recorder's memory only (never written).  The
+        hash runs in C and lets go of the interpreter lock for large texts."""
+        digest = hashlib.sha256()
+        for part in parts:
+            data = part.encode("utf-8", "replace") if isinstance(part, str) else repr(part).encode()
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+        return digest.hexdigest()
+
+    def _message_id(self, rows: List[tuple], message) -> str:
+        """The id a context message is stored under (``run_messages``).  A conversation sends
+        its whole history with every turn, so a message seen before costs one lookup, not a new
+        redaction, serialisation and write.  The id is the digest of the redacted body, so what
+        is stored reveals nothing the body does not."""
+        calls = getattr(message, "tool_calls", None)
+        key = self._key(getattr(message, "role", None), getattr(message, "tool_call_id", None),
+                        getattr(message, "content", None),
+                        [(c.tool_call_id, c.tool_name, c.arguments) for c in calls or ()])
+        known = self._seen.get(key)
+        if known is not None:
+            return known
+        body = self._dump(rows, self._message(message))
+        stored = hashlib.sha256((body or "").encode("utf-8", "replace")).hexdigest()
+        rows.append(("run_messages", {"run_id": self.run_id, "sha256": stored, "body": body}))
+        self._seen[key] = stored
+        return stored
+
+    def _prompt(self, rows: List[tuple], text: Optional[str]) -> Optional[str]:
+        """The system prompt, redacted once per distinct text (it changes only when the notes do)."""
+        if text is None:
+            return None
+        key = self._key(text)
+        known = self._seen.get(key)
+        if known is None:
+            known = self._seen[key] = self._blob(rows, text) or ""
+        return known
 
     @staticmethod
     def _take_written(prepared) -> Optional[Dict[str, Any]]:
@@ -372,7 +418,7 @@ class ProvenanceRecorder:
             retrievals = [{k: v for k, v in r.items() if k != "query"} for r in retrievals]
         context = None
         if full and first.get("context") is not None:
-            context = [self._message(m) for m in first["context"]]
+            context = {"messages": [self._message_id(rows, m) for m in first["context"]]}
         recalls = final.get("recalls", [])
         phases = {"kind": op.kind, "issued": started, "ended": ended,
                   "latency_s": round(ended - started, 6),
@@ -386,8 +432,8 @@ class ProvenanceRecorder:
             "agent_id": op.agent, "conversation_id": final.get("conversation_id")
             or first.get("conversation_id"), "turn": final.get("turn", first.get("turn")),
             "call_id": op.call_id,
-            "system_prompt": self._blob(rows, first.get("system_prompt")) if full else None,
-            "context_json": self._dump(rows, context) if context is not None else None,
+            "system_prompt": self._prompt(rows, first.get("system_prompt")) if full else None,
+            "context_json": json.dumps(context) if context is not None else None,
             "shown_json": self._dump(rows, {"shown": first.get("shown", []),
                                             "refs": first.get("refs", [])}),
             "retrieval_json": self._dump(rows, retrievals),

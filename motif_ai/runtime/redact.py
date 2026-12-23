@@ -72,6 +72,18 @@ _BUILTIN: Tuple[Tuple[str, Pattern[str], Callable[[Any], str]], ...] = (
 )
 
 
+# What a text must contain for a builtin pattern to be able to match: a cheap substring test
+# in C before the regular expression.  (Lower-cased for the case-insensitive patterns.)  A
+# pattern not listed here always runs.
+_TRIGGERS: Dict[str, Tuple[bool, Tuple[str, ...]]] = {
+    "bearer": (True, ("bearer",)),
+    "sk-key": (False, ("sk-",)),
+    "header": (True, ("authorization", "x-api-key")),
+}
+CACHE_TEXT_MAX = 200          # a text this short is remembered once redacted
+CACHE_ENTRIES = 8192          # and at most this many, then the memory starts again
+
+
 def secret_environment(env: Optional[Mapping[str, str]] = None,
                        min_length: int = MIN_SECRET_LENGTH) -> Dict[str, str]:
     """``{value: variable name}`` for environment variables whose names look secret."""
@@ -98,6 +110,7 @@ class DefaultRedactor:
         self._env_regex: Optional[Pattern[str]] = (
             re.compile("|".join(re.escape(v) for v in ordered)) if ordered else None)
         self._builtin = _BUILTIN if builtin_patterns else ()
+        self._done: Dict[str, str] = {}      # short texts already redacted (never changes the answer)
         self._configured: List[Pattern[str]] = []
         for pattern in patterns:
             try:
@@ -108,10 +121,30 @@ class DefaultRedactor:
     def redact_text(self, text: str) -> str:
         if not text:
             return text
+        short = len(text) <= CACHE_TEXT_MAX
+        if short:                       # ids, names and hosts come back turn after turn
+            done = self._done.get(text)
+            if done is not None:
+                return done
+        result = self._redact_text(text)
+        if short:
+            if len(self._done) >= CACHE_ENTRIES:
+                self._done.clear()
+            self._done[text] = result
+        return result
+
+    def _redact_text(self, text: str) -> str:
         if self._env_regex is not None:
             text = self._env_regex.sub(lambda m: marker(self._values[m.group(0)]), text)
-        for _, regex, replace in self._builtin:
-            text = regex.sub(replace, text)
+        if self._builtin:
+            low = text.lower()
+            for name, regex, replace in self._builtin:
+                trigger = _TRIGGERS.get(name)
+                if trigger is not None:
+                    haystack = low if trigger[0] else text
+                    if not any(t in haystack for t in trigger[1]):
+                        continue
+                text = regex.sub(replace, text)
         for regex in self._configured:
             text = regex.sub(marker("pattern"), text)
         return text
