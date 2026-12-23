@@ -105,7 +105,8 @@ class ProvenanceRecorder:
                                  or self.store.failed_jobs or self.errors)}
 
     # -- sink contract: called on the application's threads ----------------------------------
-    def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = ""):
+    def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = "",
+                 after_id: str = ""):
         name = getattr(workflow, "name", "") or ""
         now = time.time()
         op = _Op(call_id, next(self._seq), kind, name, agent, now,
@@ -124,6 +125,8 @@ class ProvenanceRecorder:
                 made_by = self._open.get(parent_id)     # a service call, or an episode step
                 parents.append((parent_id, "call" if made_by is not None and made_by.service
                                 else "episode"))
+        if after_id and after_id != call_id and all(after_id != pid for pid, _ in parents):
+            parents.append((after_id, "seq"))           # issued after that op returned here
         run_id = self.run_id
         agent_id = None if op.service else agent
 

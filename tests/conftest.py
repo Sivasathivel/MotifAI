@@ -31,3 +31,12 @@ def slowdown() -> float:
 def memory_data_dir(tmp_path, monkeypatch):
     """Durable memory goes to a folder of the test, never to the user's data directory."""
     monkeypatch.setenv("MOTIF_AI_DATA_DIR", str(tmp_path / "motif-data"))
+
+
+@pytest.fixture(autouse=True)
+def _no_last_returned_op():
+    """The op that last returned to the main thread belongs to one test, not the next."""
+    from motif_ai.core import provenance_sink
+    provenance_sink._last_done.set("")
+    yield
+    provenance_sink._last_done.set("")

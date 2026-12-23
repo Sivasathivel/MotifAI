@@ -8,9 +8,10 @@ never fails or slows a turn beyond the call itself (FR-OBS-03).
 
 Sink contract (what a recorder implements):
 
-``begin_op(workflow, kind, agent, call_id, parent_id) -> token``
+``begin_op(workflow, kind, agent, call_id, parent_id, after_id) -> token``
     A turn starts.  ``kind`` is ``send``, ``send_async``, ``stream`` or ``stream_async``; for a
     service-node call it is ``service`` or ``service_async`` and ``agent`` is the node's name.
+    ``after_id`` is the last op that returned to the code issuing this one, or ``""``.
 ``service_inputs(token, args, kwargs)``
     A service-node call starts: what it was called with (the objects, not copies).
 ``op_prepared(token, prepared)``
@@ -130,11 +131,26 @@ async def cpu_timed(coro, account: CpuAccount):
 class OpToken:
     """What the recorder returned for a turn, plus what the workflow needs at its end."""
 
-    __slots__ = ("sink", "inner", "cpu_start", "account", "call_id")
+    __slots__ = ("sink", "inner", "cpu_start", "account", "call_id", "kind")
 
-    def __init__(self, sink, inner, cpu_start, account, call_id="") -> None:
+    def __init__(self, sink, inner, cpu_start, account, call_id="", kind="") -> None:
         self.sink, self.inner, self.cpu_start, self.account = sink, inner, cpu_start, account
         self.call_id = call_id
+        self.kind = kind
+
+
+# The last op that returned to the code running here (this thread or task): the next op this
+# code issues came after it, so it is its ``seq`` parent.  A context of its own per thread of
+# control, which is why ops that return in a copy of the caller's context (``send`` runs in one)
+# are marked by the caller (``mark_returned``).  Concurrent children of one caller each see the
+# caller's value and none sees another's, so ops that overlapped are not linked as sequential.
+_last_done: "contextvars.ContextVar[str]" = contextvars.ContextVar("motif_last_done", default="")
+
+
+def mark_returned(call_id: Optional[str]) -> None:
+    """An op returned to the code running here (a no-op unless something is recorded)."""
+    if _sink is not None and call_id:
+        _last_done.set(call_id)
 
 
 # The service-node call the running code belongs to: an agent turn or service call made from
@@ -145,19 +161,21 @@ _service_op: "contextvars.ContextVar[str]" = contextvars.ContextVar("motif_servi
 class service_scope:
     """``with service_scope(token):`` makes the ops started inside children of a service call."""
 
-    __slots__ = ("_call_id", "_reset")
+    __slots__ = ("_call_id", "_reset", "_reset_last")
 
     def __init__(self, token: Optional[OpToken]) -> None:
         self._call_id = token.call_id if token is not None else ""
-        self._reset = None
+        self._reset = self._reset_last = None
 
     def __enter__(self) -> None:
         if self._call_id:
             self._reset = _service_op.set(self._call_id)
+            self._reset_last = _last_done.set(self._call_id)    # inside, the service is "before"
 
     def __exit__(self, *exc) -> None:
         if self._reset is not None:
             _service_op.reset(self._reset)
+            _last_done.reset(self._reset_last)
 
 
 def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str = "") -> Optional[OpToken]:
@@ -166,12 +184,12 @@ def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str 
         return None
     try:
         parent_id = parent_id or _service_op.get()
-        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id)
+        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id, _last_done.get())
         if inner is None:
             return None
         account = _cpu.get() if kind.endswith("async") else None   # async: counted by cpu_timed
         return OpToken(sink, inner, time.thread_time() if kind in ("send", "service") else None,
-                       account, call_id)
+                       account, call_id, kind)
     except Exception:                           # noqa: BLE001
         _failed("begin")
         return None
@@ -207,6 +225,8 @@ def op_end(token: Optional[OpToken], workflow: Any, response: Any = None, prepar
         else:
             cpu = None
         token.sink.end_op(token.inner, workflow, response, prepared, call, error, cpu)
+        if token.kind.startswith("stream"):     # a stream ends in the consumer's own context
+            _last_done.set(token.call_id)
     except Exception:                           # noqa: BLE001
         _failed("end")
 

@@ -180,13 +180,15 @@ def test_a_call_inside_an_op_has_it_as_parent(rec):
         (op["op_id"], "agent-span-1", "call")
 
 
-def test_a_call_outside_any_op_has_no_parent(rec):
+def test_a_call_outside_any_op_has_only_the_op_before_it_as_parent(rec):
     store, _ = rec()
     wf = workflow(add=lambda: 1)
     wf.call("add")
     wf.call("add")
-    assert rows(store, "op_parents") == []
-    assert [o["seq"] for o in rows(store, "ops")] == [1, 2]
+    first, second = rows(store, "ops")
+    assert [(e["op_id"], e["parent_id"], e["kind"]) for e in rows(store, "op_parents")] == \
+        [(second["op_id"], first["op_id"], "seq")]               # none for the first
+    assert [first["seq"], second["seq"]] == [1, 2]
 
 
 # -- async -------------------------------------------------------------------------------------
@@ -295,6 +297,7 @@ def test_the_scope_ends_with_the_call(rec):
     store, _ = rec()
     wf = workflow(noop=lambda: 1)
     AgentNode(wf, "A", role="r", llm=CustomLLM(lambda p, context=None, **k: "ok"))
-    wf.call("noop")
-    wf.send("A", "later")
-    assert rows(store, "op_parents") == []
+    noop = wf.call("noop") and rows(store, "ops")[0]["op_id"]
+    later = wf.send("A", "later")
+    edges = [(e["op_id"], e["parent_id"], e["kind"]) for e in rows(store, "op_parents")]
+    assert edges == [(later.call_id, noop, "seq")]                  # after it, not made by it

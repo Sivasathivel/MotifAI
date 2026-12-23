@@ -26,7 +26,8 @@ from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
-    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope)
+    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope,
+    mark_returned)
 from motif_ai.core.observability import (
     ToolCallEnd, ToolCallStart, _safe_emit, current_call, new_span_id)
 from motif_ai.core.tool_clients import BaseToolClient, create_tool_client, is_connection_lost
@@ -557,31 +558,51 @@ class ServiceNode(BaseNode):
         Under the runtime the call is an op of the run: its inputs, output or error and CPU
         time are recorded (FR-APP-05).  Otherwise this is just the call.
         """
+        return self._execute(workflow, args, kwargs, None)
+
+    def _execute(self, workflow: "Workflow", args: tuple, kwargs: dict, box: Optional[list]) -> Any:
+        """:meth:`execute`.  ``box`` receives the op id when the caller marks the return itself
+        (an async caller does, in its own context)."""
         op = self._begin("service", workflow, args, kwargs)
         if op is None:
             return self.service_fn(*args, **kwargs)
+        if box is not None:
+            box.append(op.call_id)
         try:
             with service_scope(op):
                 result = self.service_fn(*args, **kwargs)
         except BaseException as exc:
             op_end(op, workflow, None, None, None, exc)
+            if box is None:
+                mark_returned(op.call_id)
             raise
         op_end(op, workflow, result)
+        if box is None:
+            mark_returned(op.call_id)
         return result
 
     async def execute_async(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
         """Async variant of :meth:`execute`: a coroutine function is awaited on the event loop,
         any other callable runs in the SDK's worker pool so that it does not block the loop."""
-        if not inspect.iscoroutinefunction(self.service_fn):
-            return await offload(self.execute, workflow, *args, **kwargs)
         if current_sink() is None:
-            return await self.service_fn(*args, **kwargs)
-        # a task copies the context, so the CPU account bound for the op stays out of the caller's
-        return await asyncio.create_task(
-            cpu_timed(self._recorded_coroutine(workflow, args, kwargs), CpuAccount()))
+            if inspect.iscoroutinefunction(self.service_fn):
+                return await self.service_fn(*args, **kwargs)
+            return await offload(self.service_fn, *args, **kwargs)
+        box: list = []
+        try:
+            if not inspect.iscoroutinefunction(self.service_fn):
+                return await offload(self._execute, workflow, args, kwargs, box)
+            # a task copies the context, so the CPU account bound for the op stays out of the caller's
+            return await asyncio.create_task(
+                cpu_timed(self._recorded_coroutine(workflow, args, kwargs, box), CpuAccount()))
+        finally:
+            mark_returned(box[0] if box else None)         # in the caller's own context
 
-    async def _recorded_coroutine(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
+    async def _recorded_coroutine(self, workflow: "Workflow", args: tuple, kwargs: dict,
+                                  box: list) -> Any:
         op = self._begin("service_async", workflow, args, kwargs)
+        if op is not None:
+            box.append(op.call_id)
         try:
             with service_scope(op):
                 result = await self.service_fn(*args, **kwargs)

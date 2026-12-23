@@ -80,7 +80,8 @@ from motif_ai.core.exceptions import (
     WorkflowError,
 )
 from motif_ai.core.provenance_sink import (
-    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_prepared, op_state_stored)
+    CpuAccount, cpu_timed, current_sink, mark_returned, op_begin, op_end, op_prepared,
+    op_state_stored)
 from motif_ai.core.observability import (
     bind_call,
     call_context,
@@ -569,8 +570,10 @@ class Workflow:
         """
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
-        return contextvars.copy_context().run(
+        response = contextvars.copy_context().run(
             self._send_in_turn, agent_name, user_input, _parent_span_id, refs)
+        mark_returned(getattr(response, "call_id", None))     # in the caller's context
+        return response
 
     def _send_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
                       refs: Optional[Sequence[Any]]) -> Message:
@@ -734,7 +737,9 @@ class Workflow:
         turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
         if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
             turn = cpu_timed(turn, CpuAccount())
-        return await asyncio.create_task(turn)
+        response = await asyncio.create_task(turn)
+        mark_returned(getattr(response, "call_id", None))     # in the caller's context
+        return response
 
     async def _send_async_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
                                   refs: Optional[Sequence[Any]]) -> Message:
