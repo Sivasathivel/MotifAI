@@ -24,7 +24,7 @@ def log(monkeypatch):
     events = []
     stub = types.ModuleType(STUB)
 
-    def issue(target, method, attribute, args, kwargs):
+    def issue(target, method, attribute, args, kwargs, deps=()):
         events.append(("issue", method))
         value = getattr(target, method)(*args, **kwargs)
         return _Handle(getattr(value, attribute) if attribute else value)

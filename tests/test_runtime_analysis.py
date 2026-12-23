@@ -476,6 +476,8 @@ def test_the_analysis_never_raises_and_is_repeatable_on_real_code():
         for path in python_files(os.path.join(root, folder)):
             first, second = analyse_file(path), analyse_file(path)
             def dump(o):
+                if isinstance(o, (set, frozenset)):
+                    return sorted(o)
                 return {k: v for k, v in o.__dict__.items() if k != "node"}
             assert json.dumps(first, default=dump, sort_keys=True) == \
                 json.dumps(second, default=dump, sort_keys=True)

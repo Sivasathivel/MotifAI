@@ -127,7 +127,7 @@ class ProvenanceRecorder:
         self.store.enqueue_job(job)
 
     def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = "",
-                 after_id: str = "", issue=None):
+                 after_id: str = "", issue=None, data=()):
         name = getattr(workflow, "name", "") or ""
         now = time.time()
         if issue is None:
@@ -137,7 +137,7 @@ class ProvenanceRecorder:
             op = _Op(call_id, issue.seq, kind, name, agent, issue.issued,
                      threading.current_thread().name, started=now, ticket=issue)
         self._open[call_id] = op
-        parents = []
+        parents = [(pid, "data") for pid in dict.fromkeys(data) if pid != call_id]
         if op.service:
             if parent_id:
                 parents.append((parent_id, "call"))     # the op whose code made the call

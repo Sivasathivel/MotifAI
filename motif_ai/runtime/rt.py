@@ -214,17 +214,26 @@ def _conflicts(new: _Plan, earlier: Handle) -> bool:
 
 
 # -- issue -------------------------------------------------------------------------------------
-def issue(target: Any, method: str, attribute: Optional[str], args: tuple, kwargs: dict) -> Handle:
+def _data_from(deps: tuple) -> tuple:
+    """The call ids of the ops whose results the call is given (``deps`` are their handles)."""
+    return tuple(d.last_done for d in deps if isinstance(d, Handle) and d.last_done)
+
+
+def issue(target: Any, method: str, attribute: Optional[str], args: tuple, kwargs: dict,
+          deps: tuple = ()) -> Handle:
     """Start ``target.method(*args, **kwargs)[.attribute]`` early if it is a managed call, else
-    make it now.  Returns a handle for :func:`wait`."""
+    make it now.  ``deps`` are the handles of earlier calls whose results are among the
+    arguments (the run store records a ``data`` edge from each).  Returns a handle for
+    :func:`wait`."""
     config = _config
     plan = None
     if config.enabled and not _in_worker.get():
         plan = _classify(target, method, args, kwargs)
         if plan is not None and plan.kind == "send" and not agent_fifo_settings()["enabled"]:
             plan = None                       # without the queue the calls to one agent would race
+    data = _data_from(deps) if deps else ()
     if plan is None:
-        return _direct(target, method, attribute, args, kwargs)
+        return _direct(target, method, attribute, args, kwargs, data)
 
     scope = _scope()
     with scope.lock:
@@ -238,7 +247,7 @@ def issue(target: Any, method: str, attribute: Optional[str], args: tuple, kwarg
     handle.ticket = reserve_turn(plan.fifo) if plan.fifo is not None else None
     if plan.kind == "send" and handle.ticket is None:
         config.slots.release()                # inside a turn: no queue place, run it here
-        return _direct(target, method, attribute, args, kwargs)
+        return _direct(target, method, attribute, args, kwargs, data)
     handle.sink_ticket = provenance_sink.new_issue(plan.kind, plan.workflow, plan.name)
     with scope.lock:
         stopped = scope.stopped()
@@ -249,35 +258,42 @@ def issue(target: Any, method: str, attribute: Optional[str], args: tuple, kwarg
         return handle
 
     context = contextvars.copy_context()
-    config.pool.submit(_work, handle, plan, attribute, context)
+    config.pool.submit(_work, handle, plan, attribute, context, data)
     if plan.effectful:                        # FR-INF-04: done before the next statement
         _settle(scope, handle.seq)
     return handle
 
 
 def _direct(target: Any, method: str, attribute: Optional[str], args: tuple,
-            kwargs: dict) -> Handle:
-    value = getattr(target, method)(*args, **kwargs)
+            kwargs: dict, data: tuple = ()) -> Handle:
+    if data:
+        provenance_sink.bind_data(data)
+    try:
+        value = getattr(target, method)(*args, **kwargs)
+    finally:
+        if data:
+            provenance_sink.bind_data(())
     if attribute:
         value = getattr(value, attribute)
     handle = Handle(_scope(), None, frozenset())
     handle.value, handle.state = value, "done"
+    handle.last_done = provenance_sink._last_done.get()     # the op that just returned here
     handle.done.set()
     return handle
 
 
 def _work(handle: Handle, plan: _Plan, attribute: Optional[str],
-          context: contextvars.Context) -> None:
+          context: contextvars.Context, data: tuple = ()) -> None:
     """On a worker: wait for the agent's turn, then make the call in the caller's context."""
     try:
-        context.run(_run, handle, plan, attribute)
+        context.run(_run, handle, plan, attribute, data)
         handle.last_done = context.run(provenance_sink._last_done.get)
     finally:
         handle.slots.release()
         handle.done.set()
 
 
-def _run(handle: Handle, plan: _Plan, attribute: Optional[str]) -> None:
+def _run(handle: Handle, plan: _Plan, attribute: Optional[str], data: tuple = ()) -> None:
     _in_worker.set(True)
     try:
         if handle.ticket is not None:
@@ -285,12 +301,12 @@ def _run(handle: Handle, plan: _Plan, attribute: Optional[str]) -> None:
                 if not granted or not _start(handle):
                     _finish_cancelled(handle)
                     return
-                _call(handle, plan, attribute)
+                _call(handle, plan, attribute, data)
         else:
             if not _start(handle):
                 _finish_cancelled(handle)
                 return
-            _call(handle, plan, attribute)
+            _call(handle, plan, attribute, data)
     except BaseException as exc:                          # noqa: BLE001
         _fail(handle, exc)
 
@@ -303,8 +319,10 @@ def _start(handle: Handle) -> bool:
         return True
 
 
-def _call(handle: Handle, plan: _Plan, attribute: Optional[str]) -> None:
+def _call(handle: Handle, plan: _Plan, attribute: Optional[str], data: tuple = ()) -> None:
     provenance_sink.bind_issue(handle.sink_ticket)
+    if data:
+        provenance_sink.bind_data(data)
     if plan.kind == "service" and not plan.effectful:
         deferred_service.set(plan.name)
     value = plan.call()

@@ -112,6 +112,8 @@ def _explain(ns) -> int:
                 if s.deferred:
                     note = f"result needed at line {s.waited_at} ({s.wait_reason})"
                     note += "; overlaps another call" if s.overlapped else "; nothing to overlap with"
+                    if s.data_from:
+                        note += f"; given the result of {', '.join(s.data_from)}"
                     print(f"    line {s.line:<5} {s.method:<6} -> {s.target}: started early; {note}")
                 else:
                     print(f"    line {s.line:<5} {s.method:<6} runs where it is: {s.reason}")

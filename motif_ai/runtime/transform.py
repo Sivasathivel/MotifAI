@@ -66,7 +66,19 @@ def _wait(name: str, before: ast.AST) -> ast.stmt:
     return ast.copy_location(ast.Assign(targets=[store], value=call, lineno=0), before)
 
 
-def _issue(stmt: ast.Assign, method: str, attribute: Optional[str]) -> None:
+def hidden(name: str) -> str:
+    return f"__motif_h_{name}"
+
+
+def _keep(name: str, before: ast.AST) -> ast.stmt:
+    """``__motif_h_a = a``: the handle of ``a``, kept for the call that is given its result."""
+    load = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), before)
+    store = ast.copy_location(ast.Name(id=hidden(name), ctx=ast.Store()), before)
+    return ast.copy_location(ast.Assign(targets=[store], value=load, lineno=0), before)
+
+
+def _issue(stmt: ast.Assign, method: str, attribute: Optional[str],
+           deps: Optional[List[str]] = None) -> None:
     """Replace the right-hand side of ``name = X.method(...)[.content]`` in place."""
     value = stmt.value
     call = value.value if isinstance(value, ast.Attribute) else value
@@ -75,10 +87,13 @@ def _issue(stmt: ast.Assign, method: str, attribute: Optional[str]) -> None:
     keywords = ast.copy_location(ast.Dict(
         keys=[ast.copy_location(ast.Constant(k.arg), k.value) for k in call.keywords],
         values=[k.value for k in call.keywords]), call)
-    new = ast.Call(func=_rt("issue", value),
-                   args=[target, ast.copy_location(ast.Constant(method), value),
-                         ast.copy_location(ast.Constant(attribute), value), arguments, keywords],
-                   keywords=[])
+    args = [target, ast.copy_location(ast.Constant(method), value),
+            ast.copy_location(ast.Constant(attribute), value), arguments, keywords]
+    if deps:
+        args.append(ast.copy_location(ast.Tuple(
+            elts=[ast.copy_location(ast.Name(id=hidden(n), ctx=ast.Load()), value) for n in deps],
+            ctx=ast.Load()), value))
+    new = ast.Call(func=_rt("issue", value), args=args, keywords=[])
     stmt.value = ast.copy_location(new, value)
 
 
@@ -87,10 +102,12 @@ def _rewrite(function: FunctionReport) -> None:
     body: List[ast.stmt] = []
     for index, stmt in enumerate(node.body):
         for name in plan.waits.get(index, []):
+            if (index, name) in plan.keeps:
+                body.append(_keep(name, stmt))
             body.append(_wait(name, stmt))
         site = plan.issues.get(index)
         if site is not None:
-            _issue(stmt, site.method, site.attribute)
+            _issue(stmt, site.method, site.attribute, plan.deps.get(index))
         body.append(stmt)
     last = node.body[-1]
     for name in plan.end_waits:

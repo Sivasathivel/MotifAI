@@ -8,12 +8,14 @@ never fails or slows a turn beyond the call itself (FR-OBS-03).
 
 Sink contract (what a recorder implements):
 
-``begin_op(workflow, kind, agent, call_id, parent_id, after_id, issue=None) -> token``
+``begin_op(workflow, kind, agent, call_id, parent_id, after_id, issue=None, data=()) -> token``
     A turn starts.  ``kind`` is ``send``, ``send_async``, ``stream`` or ``stream_async``; for a
     service-node call it is ``service`` or ``service_async`` and ``agent`` is the node's name.
     ``after_id`` is the last op that returned to the code issuing this one, or ``""``.
     ``issue`` is the :class:`IssueTicket` of a call the runtime issued ahead of time (its
     ``seq`` and ``issued`` time are those of the issue, not of the start), or ``None``.
+    ``data`` is the call ids of earlier ops whose results were given to this one as arguments
+    (the runtime knows them for code it transformed), or ``()``.
 ``next_seq() -> int``
     A number for a call that is not issued ahead (the recorder numbers ops in issue order).
 ``op_cancelled(ticket)``
@@ -181,6 +183,14 @@ def bind_issue(ticket: Optional[IssueTicket]) -> None:
     _issue.set(ticket)
 
 
+_data: "contextvars.ContextVar[tuple]" = contextvars.ContextVar("motif_data_from", default=())
+
+
+def bind_data(call_ids: tuple) -> None:
+    """The next op started in this context was given the results of these ops."""
+    _data.set(tuple(call_ids))
+
+
 def op_cancelled(ticket: Optional[IssueTicket]) -> None:
     sink = _sink
     if sink is None or ticket is None:
@@ -245,7 +255,11 @@ def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str 
                 ticket = None
             else:
                 ticket.claimed = True
-        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id, _last_done.get(), ticket)
+        data = _data.get()
+        if data:
+            _data.set(())
+        inner = sink.begin_op(workflow, kind, agent, call_id, parent_id, _last_done.get(), ticket,
+                              data)
         if inner is None:
             return None
         account = _cpu.get() if kind.endswith("async") else None   # async: counted by cpu_timed

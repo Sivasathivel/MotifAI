@@ -32,7 +32,7 @@ from __future__ import annotations
 import ast
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 DEFERRABLE = frozenset({"send", "call", "execute"})
 NOT_DEFERRABLE = frozenset({"send_async", "stream", "stream_async"})
@@ -60,6 +60,7 @@ class Site:
     waited_at: Optional[int] = None       # line where its result is first needed
     wait_reason: str = ""                 # "read of v", "barrier: try", "end of function", ...
     overlapped: bool = False              # another call was started while this one ran
+    data_from: List[str] = field(default_factory=list)   # names holding results this call is given
 
     def to_dict(self) -> Dict[str, object]:
         return {k: v for k, v in self.__dict__.items() if v not in (None, "", False) or k in
@@ -81,6 +82,8 @@ class Plan:
     issues: Dict[int, Site] = field(default_factory=dict)          # index -> site started there
     waits: Dict[int, List[str]] = field(default_factory=dict)      # index -> names to wait for first
     end_waits: List[str] = field(default_factory=list)             # names to wait for at the end
+    deps: Dict[int, List[str]] = field(default_factory=dict)       # index -> names given as results
+    keeps: Set[Tuple[int, str]] = field(default_factory=set)       # (wait index, name): keep handle
 
     def __bool__(self) -> bool:
         return bool(self.issues)
@@ -228,6 +231,42 @@ def _may_change(stmt: ast.stmt, names: Set[str], exempt: Optional[ast.Call] = No
     return None
 
 
+def _stores(stmt: ast.stmt) -> Set[str]:
+    """Every name the statement may bind, rebind or delete (nested scopes included: more than
+    needed is safe)."""
+    names: Set[str] = set()
+    for n in _walk(stmt):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            names.add(n.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            names.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            names.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            names.update(n.names)
+    return names
+
+
+def _bare_argument_names(call: ast.Call) -> List[str]:
+    """Names given to the call as themselves: ``f(a)``, ``f(k=a)``, ``refs=[a, b]``.  A value
+    derived from a name (``a + "x"``, ``g(a)``, an f-string) is not the result of that call."""
+    found: List[str] = []
+
+    def take(node: ast.AST) -> None:
+        if isinstance(node, ast.Name) and node.id not in found:
+            found.append(node.id)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            for element in node.elts:
+                take(element)
+    for arg in call.args:
+        take(arg)
+    for keyword in call.keywords:
+        take(keyword.value)
+    return found
+
+
 def _barrier_kind(stmt: ast.stmt) -> Optional[Tuple[str, str]]:
     """``(kind, reason)`` if the statement is a barrier by itself."""
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -318,6 +357,7 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
         return report
 
     pending: Dict[str, _Pending] = {}
+    origins: Dict[str, List[Any]] = {}     # name -> [site, index of the wait that gave its value]
     plan = report.plan
     report.node = node
     escaping = _escaping_names(node)
@@ -326,6 +366,8 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
     def settle(name: str, line: int, why: str) -> None:
         item = pending.pop(name)
         item.site.waited_at, item.site.wait_reason = line, why
+        if name in origins and origins[name][0] is item.site:
+            origins[name][1] = index
         waits = plan.waits.setdefault(index, [])
         if name not in waits:
             waits.append(name)
@@ -365,6 +407,8 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
         if barrier is not None:
             waited = settle_all(line, f"barrier: {barrier[0]}")
             report.barriers.append(Barrier(line, barrier[0], barrier[1], waited))
+            for name in _stores(stmt):
+                origins.pop(name, None)
             continue
         touched = _touched(stmt)
         for name in [n for n in pending if n in touched]:
@@ -375,6 +419,14 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
             waited = settle_all(line, f"{changed} may change while a call uses it")
             report.barriers.append(Barrier(line, "mutation", f"{changed} is an argument of a "
                                            "pending call and may change here", waited))
+        given: List[str] = []
+        origins_wait: Dict[str, int] = {}
+        if assign is not None:                 # results of earlier calls this one is given
+            given = [n for n in _bare_argument_names(assign[0])
+                     if n in origins and origins[n][1] is not None]
+            origins_wait = {n: origins[n][1] for n in given}
+        for name in _stores(stmt):             # a name rebound here no longer holds a result
+            origins.pop(name, None)
         if assign is not None:
             call, method, attribute, target = assign
             for other in pending.values():
@@ -386,6 +438,12 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
             report.sites.append(site)
             plan.issues[index] = site
             pending[target] = _Pending(site, _argument_names(call, method))
+            origins[target] = [site, None]
+            if given:
+                site.data_from = list(given)
+                plan.deps[index] = list(given)
+                for name in given:
+                    plan.keeps.add((origins_wait[name], name))
     end = node.end_lineno or node.lineno
     index = len(node.body)
     plan.end_waits = settle_all(end, "end of function")
