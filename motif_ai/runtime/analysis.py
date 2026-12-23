@@ -143,6 +143,112 @@ def _walk(node: ast.AST, into_scopes: bool = True) -> Iterator[ast.AST]:
                 stack.append(child)
 
 
+class _Facts:
+    """Everything the analysis asks of one statement, found in a single walk."""
+    __slots__ = ("names", "bound", "stores", "calls", "barrier", "yields", "scope_names",
+                 "declared")
+
+    def __init__(self) -> None:
+        self.names: Set[str] = set()          # every Name, nested scopes included
+        self.bound: Set[str] = set()          # names bound by def, class, import, except, global
+        self.stores: Set[str] = set()         # Name in a Store/Del context
+        self.calls: List[Tuple[ast.Call, str]] = []     # managed calls outside nested scopes
+        self.barrier = False                  # may hold a barrier construct (outside nested scopes)
+        self.yields = False
+        self.scope_names: Set[str] = set()    # Names inside nested functions, lambdas, classes
+        self.declared: Set[str] = set()       # global / nonlocal names
+
+
+_BARRIER_NODES = (ast.Return, ast.Raise, ast.Assert, ast.Try, ast.With, ast.AsyncWith, ast.Delete,
+                  ast.Await, ast.AsyncFor)
+if hasattr(ast, "TryStar"):
+    _BARRIER_NODES += (ast.TryStar,)
+if hasattr(ast, "Match"):
+    _BARRIER_NODES += (ast.Match,)
+
+# What _scan does at each kind of node (nodes of any other kind only have their children visited).
+_NAME, _DEF, _LAMBDA, _IMPORT, _HANDLER, _DECLARE, _CALL, _YIELD, _BARRIER = range(1, 10)
+_CODES: Dict[type, int] = {ast.Name: _NAME, ast.FunctionDef: _DEF, ast.AsyncFunctionDef: _DEF,
+                           ast.ClassDef: _DEF, ast.Lambda: _LAMBDA, ast.Import: _IMPORT,
+                           ast.ImportFrom: _IMPORT, ast.ExceptHandler: _HANDLER,
+                           ast.Global: _DECLARE, ast.Nonlocal: _DECLARE, ast.Call: _CALL,
+                           ast.Yield: _YIELD, ast.YieldFrom: _YIELD}
+_CODES.update({kind: _BARRIER for kind in _BARRIER_NODES})
+_FIELDS: Dict[type, Tuple[str, ...]] = {}
+_AST = ast.AST
+
+
+def _scan(stmt: ast.stmt) -> _Facts:
+    """The facts of ``stmt``, found in one walk and kept on the node.  ``tops`` holds the nodes
+    outside every nested function, lambda and class, ``inner`` those inside one."""
+    facts = getattr(stmt, "_motif_facts", None)
+    if facts is not None:
+        return facts
+    facts = _Facts()
+    names, bound, stores, scope_names = facts.names, facts.bound, facts.stores, facts.scope_names
+    calls, codes, fields_of = facts.calls, _CODES, _FIELDS
+    tops: List[ast.AST] = [stmt]
+    inner: List[ast.AST] = []
+    while tops or inner:
+        top = bool(tops)
+        node = tops.pop() if top else inner.pop()
+        kind = type(node)
+        code = codes.get(kind, 0)
+        into = tops if top else inner               # where the children of this node go
+        if code:
+            if code == _NAME:
+                names.add(node.id)
+                if not top:
+                    scope_names.add(node.id)
+                if isinstance(node.ctx, (ast.Store, ast.Del)):
+                    stores.add(node.id)
+                continue
+            if code == _DEF or code == _LAMBDA:
+                if code == _DEF:
+                    bound.add(node.name)
+                into = inner                        # what is inside belongs to that scope
+            elif code == _IMPORT:
+                bound.update((a.asname or a.name).split(".")[0] for a in node.names)
+            elif code == _HANDLER:
+                if node.name:
+                    bound.add(node.name)
+            elif code == _DECLARE:
+                bound.update(node.names)
+                facts.declared.update(node.names)
+                if top:
+                    facts.barrier = True
+            elif top and node is not stmt:
+                if code == _CALL:
+                    func = node.func
+                    if func.__class__ is ast.Attribute:
+                        if func.attr in MANAGED:
+                            calls.append((node, func.attr))
+                        if func.attr in MEMORY_INSPECTION:
+                            facts.barrier = True
+                    elif func.__class__ is ast.Name and func.id in UNMODELLED_CALLS:
+                        facts.barrier = True
+                else:                               # a barrier construct, or a yield
+                    facts.barrier = True
+                    if code == _YIELD:
+                        facts.yields = True
+        fields = fields_of.get(kind)
+        if fields is None:
+            fields = fields_of[kind] = tuple(node._fields)
+        for name in fields:
+            value = getattr(node, name, None)
+            if value.__class__ is list:
+                for item in value:
+                    if isinstance(item, _AST):
+                        into.append(item)
+            elif isinstance(value, _AST):
+                into.append(value)
+    try:
+        stmt._motif_facts = facts
+    except AttributeError:                      # pragma: no cover
+        pass
+    return facts
+
+
 def _managed_call(node: ast.AST) -> Optional[Tuple[ast.Call, str]]:
     """``(call, method)`` if ``node`` is ``X.<managed>(...)``."""
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
@@ -175,17 +281,8 @@ def _names(node: ast.AST, ctx) -> Set[str]:
 def _touched(stmt: ast.stmt) -> Set[str]:
     """Every name the statement reads, rebinds or deletes, nested scopes included (a closure
     that mentions a name counts as touching it where it is defined)."""
-    names = {n.id for n in _walk(stmt) if isinstance(n, ast.Name)}
-    for n in _walk(stmt):                 # names bound by other statements
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(n.name)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)):
-            names.update((a.asname or a.name).split(".")[0] for a in n.names)
-        elif isinstance(n, ast.ExceptHandler) and n.name:
-            names.add(n.name)
-        elif isinstance(n, (ast.Global, ast.Nonlocal)):
-            names.update(n.names)
-    return names
+    facts = _scan(stmt)
+    return facts.names | facts.bound
 
 
 def _argument_names(call: ast.Call, method: str) -> Set[str]:
@@ -234,19 +331,8 @@ def _may_change(stmt: ast.stmt, names: Set[str], exempt: Optional[ast.Call] = No
 def _stores(stmt: ast.stmt) -> Set[str]:
     """Every name the statement may bind, rebind or delete (nested scopes included: more than
     needed is safe)."""
-    names: Set[str] = set()
-    for n in _walk(stmt):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-            names.add(n.id)
-        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(n.name)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)):
-            names.update((a.asname or a.name).split(".")[0] for a in n.names)
-        elif isinstance(n, ast.ExceptHandler) and n.name:
-            names.add(n.name)
-        elif isinstance(n, (ast.Global, ast.Nonlocal)):
-            names.update(n.names)
-    return names
+    facts = _scan(stmt)
+    return facts.stores | facts.bound
 
 
 def _bare_argument_names(call: ast.Call) -> List[str]:
@@ -283,6 +369,8 @@ def _barrier_kind(stmt: ast.stmt) -> Optional[Tuple[str, str]]:
         return "try", "try ends or changes what may be pending"
     if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
         return "unmodelled", "match statement is not modelled"
+    if not _scan(stmt).barrier:
+        return None                       # the common case, found without a second walk
     for n in _walk(stmt, into_scopes=False):
         if n is stmt:
             continue
@@ -321,13 +409,10 @@ def _escaping_names(node: ast.AST) -> Set[str]:
     function, lambda or class (they can run while the call is pending, from anywhere) and those
     declared ``global`` or ``nonlocal`` (other code can see them)."""
     names: Set[str] = set()
-    for n in _walk(node, into_scopes=True):
-        if n is node:
-            continue
-        if isinstance(n, (ast.Global, ast.Nonlocal)):
-            names.update(n.names)
-        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            names.update(m.id for m in _walk(n) if isinstance(m, ast.Name))
+    for stmt in node.body:
+        facts = _scan(stmt)
+        names |= facts.scope_names
+        names |= facts.declared
     return names
 
 
@@ -345,8 +430,7 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
         report.status, report.reason = "opted-out", "decorated with @sequential"
     elif isinstance(node, ast.AsyncFunctionDef):
         report.status, report.reason = "refused", "async function (not transformed in this version)"
-    elif any(isinstance(n, (ast.Yield, ast.YieldFrom))
-             for stmt in node.body for n in _walk(stmt, into_scopes=False)):
+    elif any(_scan(stmt).yields for stmt in node.body):
         report.status, report.reason = "refused", "generator function"
     if report.status != "analysed":
         for stmt in node.body:                       # still report where the calls are
@@ -385,8 +469,7 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
         if assign is not None and assign[3] in escaping:
             assign, hidden = None, (f"{stmt.targets[0].id} is used by a nested function or is "
                                     "global/nonlocal")
-        calls = [] if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else [
-            c for c in (_managed_call(n) for n in _walk(stmt, into_scopes=False)) if c]
+        calls = _scan(stmt).calls
         line = stmt.lineno
         if barrier is None and assign is None and calls:
             kinds = ", ".join(sorted({m for _, m in calls}))

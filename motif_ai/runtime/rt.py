@@ -241,6 +241,11 @@ def issue(target: Any, method: str, attribute: Optional[str], args: tuple, kwarg
     for h in earlier:
         h.done.wait()                         # it conflicts: this call comes after it, as written
 
+    if plan.effectful:
+        # An effect must not happen if the program would never have got this far: every earlier
+        # call has to finish first, and if one failed its failure is raised here, before this
+        # call is made (found by the differential suite; spec 9.1 (c), FR-INF-04).
+        _settle(scope, float("inf"))
     config.slots.acquire()                    # a full window holds the caller back
     handle = Handle(scope, plan.agent, plan.reads)
     handle.slots = config.slots
@@ -429,10 +434,20 @@ def leave(mark: int) -> None:
                                 key=lambda h: h.seq)
                 for h in failed:
                     h.raised = True
+            failed = [h for h in failed if h.error is not in_flight]
+            if failed and isinstance(in_flight, Exception):
+                # The statements after a call that failed run ahead of the failure.  One of them
+                # raised first, but in the program the earlier call failed first: that is the
+                # error the caller must see (it decides which ``except`` catches it).  The other
+                # one is kept as the context and in a note.
+                first = failed[0].error
+                _note(first, f"a later statement then raised {type(in_flight).__name__}: {in_flight}")
+                for h in failed[1:]:
+                    _note(first, f"also failed (issue_seq {h.seq}): {type(h.error).__name__}: {h.error}")
+                raise first
             for h in failed:
-                if h.error is not in_flight:
-                    _note(in_flight, f"a call started earlier also failed (issue_seq {h.seq}): "
-                                     f"{type(h.error).__name__}: {h.error}")
+                _note(in_flight, f"a call started earlier also failed (issue_seq {h.seq}): "
+                                 f"{type(h.error).__name__}: {h.error}")
     finally:
         with scope.lock:
             del scope.handles[mark:]

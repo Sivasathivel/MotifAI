@@ -236,7 +236,7 @@ def test_import_goes_after_docstring_and_future():
 
 
 def test_syntax_error_is_reported_not_raised():
-    result = transform_source("def f(:\n", "bad.py")
+    result = transform_source("def f(:\n    x = a.send(1)\n", "bad.py")
     assert result.error and result.tree is None and not result.changed
 
 

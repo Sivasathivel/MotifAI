@@ -67,6 +67,7 @@ dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.23",
     "cryptography>=42",  # self-signed certificates in the AgentOS TLS tests
+    "hypothesis>=6",     # the differential suite (tests/differential): dev only
 ]
 
 [tool.setuptools.packages.find]
@@ -79,4 +80,5 @@ include = ["motif_ai", "motif_ai.*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["differential: T-INF-DIFF, generated programs (CI raises MOTIF_DIFF_EXAMPLES to 500)"]
 pythonpath = ["."]          # tests import tests.benchmarks...; bare `pytest` does not add the root

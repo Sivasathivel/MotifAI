@@ -20,10 +20,13 @@ to start early are left as they are.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 from motif_ai.runtime.analysis import FunctionReport, ModuleReport, analyse_tree
+
+_STARTS_EARLY = re.compile(r"\.\s*(?:send|call|execute)\s*\(")   # the calls S1 starts early
 
 RT_MODULE = "motif_ai.runtime.rt"
 RT_NAME = "__motif_rt__"
@@ -53,17 +56,24 @@ class TransformResult:
         return compile(self.tree, self.path, "exec", dont_inherit=True)
 
 
+def _loc(node: ast.AST, like: ast.AST) -> ast.AST:
+    """``ast.copy_location``, without its checks: ``like`` is always a parsed node here."""
+    node.lineno, node.col_offset = like.lineno, like.col_offset
+    node.end_lineno, node.end_col_offset = like.end_lineno, like.end_col_offset
+    return node
+
+
 def _rt(attribute: str, like: ast.AST) -> ast.Attribute:
-    return ast.copy_location(
-        ast.Attribute(value=ast.copy_location(ast.Name(id=RT_NAME, ctx=ast.Load()), like),
+    return _loc(
+        ast.Attribute(value=_loc(ast.Name(id=RT_NAME, ctx=ast.Load()), like),
                       attr=attribute, ctx=ast.Load()), like)
 
 
 def _wait(name: str, before: ast.AST) -> ast.stmt:
-    load = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), before)
-    call = ast.copy_location(ast.Call(func=_rt("wait", before), args=[load], keywords=[]), before)
-    store = ast.copy_location(ast.Name(id=name, ctx=ast.Store()), before)
-    return ast.copy_location(ast.Assign(targets=[store], value=call, lineno=0), before)
+    load = _loc(ast.Name(id=name, ctx=ast.Load()), before)
+    call = _loc(ast.Call(func=_rt("wait", before), args=[load], keywords=[]), before)
+    store = _loc(ast.Name(id=name, ctx=ast.Store()), before)
+    return _loc(ast.Assign(targets=[store], value=call, lineno=0), before)
 
 
 def hidden(name: str) -> str:
@@ -72,9 +82,9 @@ def hidden(name: str) -> str:
 
 def _keep(name: str, before: ast.AST) -> ast.stmt:
     """``__motif_h_a = a``: the handle of ``a``, kept for the call that is given its result."""
-    load = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), before)
-    store = ast.copy_location(ast.Name(id=hidden(name), ctx=ast.Store()), before)
-    return ast.copy_location(ast.Assign(targets=[store], value=load, lineno=0), before)
+    load = _loc(ast.Name(id=name, ctx=ast.Load()), before)
+    store = _loc(ast.Name(id=hidden(name), ctx=ast.Store()), before)
+    return _loc(ast.Assign(targets=[store], value=load, lineno=0), before)
 
 
 def _issue(stmt: ast.Assign, method: str, attribute: Optional[str],
@@ -83,18 +93,18 @@ def _issue(stmt: ast.Assign, method: str, attribute: Optional[str],
     value = stmt.value
     call = value.value if isinstance(value, ast.Attribute) else value
     target = call.func.value
-    arguments = ast.copy_location(ast.Tuple(elts=list(call.args), ctx=ast.Load()), call)
-    keywords = ast.copy_location(ast.Dict(
-        keys=[ast.copy_location(ast.Constant(k.arg), k.value) for k in call.keywords],
+    arguments = _loc(ast.Tuple(elts=list(call.args), ctx=ast.Load()), call)
+    keywords = _loc(ast.Dict(
+        keys=[_loc(ast.Constant(k.arg), k.value) for k in call.keywords],
         values=[k.value for k in call.keywords]), call)
-    args = [target, ast.copy_location(ast.Constant(method), value),
-            ast.copy_location(ast.Constant(attribute), value), arguments, keywords]
+    args = [target, _loc(ast.Constant(method), value),
+            _loc(ast.Constant(attribute), value), arguments, keywords]
     if deps:
-        args.append(ast.copy_location(ast.Tuple(
-            elts=[ast.copy_location(ast.Name(id=hidden(n), ctx=ast.Load()), value) for n in deps],
+        args.append(_loc(ast.Tuple(
+            elts=[_loc(ast.Name(id=hidden(n), ctx=ast.Load()), value) for n in deps],
             ctx=ast.Load()), value))
     new = ast.Call(func=_rt("issue", value), args=args, keywords=[])
-    stmt.value = ast.copy_location(new, value)
+    stmt.value = _loc(new, value)
 
 
 def _rewrite(function: FunctionReport) -> None:
@@ -130,18 +140,18 @@ def _bracket(node: ast.AST, body: List[ast.stmt]) -> List[ast.stmt]:
         doc, body = body[:1], body[1:]
     first = body[0]
     end = node.end_lineno or first.lineno
-    enter = ast.copy_location(ast.Assign(
-        targets=[ast.copy_location(ast.Name(id=MARK, ctx=ast.Store()), first)],
-        value=ast.copy_location(ast.Call(func=_rt("enter", first), args=[], keywords=[]), first),
+    enter = _loc(ast.Assign(
+        targets=[_loc(ast.Name(id=MARK, ctx=ast.Store()), first)],
+        value=_loc(ast.Call(func=_rt("enter", first), args=[], keywords=[]), first),
         lineno=0), first)
     leave_call = ast.Call(func=_rt("leave", first),
-                          args=[ast.copy_location(ast.Name(id=MARK, ctx=ast.Load()), first)],
+                          args=[_loc(ast.Name(id=MARK, ctx=ast.Load()), first)],
                           keywords=[])
-    leave = ast.copy_location(ast.Expr(value=ast.copy_location(leave_call, first)), first)
+    leave = _loc(ast.Expr(value=_loc(leave_call, first)), first)
     for n in ast.walk(leave):
         if hasattr(n, "lineno"):
             n.lineno = n.end_lineno = end
-    guarded = ast.copy_location(ast.Try(body=body, handlers=[], orelse=[], finalbody=[leave]), first)
+    guarded = _loc(ast.Try(body=body, handlers=[], orelse=[], finalbody=[leave]), first)
     guarded.end_lineno = end
     return doc + [enter, guarded]
 
@@ -161,8 +171,12 @@ def _import_position(tree: ast.Module) -> int:
 
 def transform_source(source: str, path: str = "<string>", rt_module: str = RT_MODULE) -> TransformResult:
     """Rewrite ``source``.  Never raises: a file that cannot be parsed comes back with ``error``
-    set and no tree."""
+    set and no tree.  A source with no ``.send(``, ``.call(`` or ``.execute(`` in it is not even
+    parsed (nothing in it could start early), so a syntax error in it is not reported here;
+    compiling it reports it."""
     result = TransformResult(path=path)
+    if not _STARTS_EARLY.search(source):
+        return result                        # no call that could start early: nothing to parse
     try:
         tree = ast.parse(source, filename=path)
     except (SyntaxError, ValueError) as exc:
@@ -179,9 +193,9 @@ def transform_source(source: str, path: str = "<string>", rt_module: str = RT_MO
     if result.changed:
         position = _import_position(tree)
         anchor = tree.body[position] if position < len(tree.body) else tree.body[-1]
-        statement = ast.copy_location(
-            ast.Import(names=[ast.alias(name=rt_module, asname=RT_NAME)]), anchor)
-        statement.end_lineno, statement.end_col_offset = statement.lineno, statement.col_offset
+        alias = _loc(ast.alias(name=rt_module, asname=RT_NAME), anchor)
+        statement = _loc(ast.Import(names=[alias]), anchor)
+        alias.end_lineno = statement.end_lineno = statement.lineno
+        alias.end_col_offset = statement.end_col_offset = statement.col_offset
         tree.body.insert(position, statement)
-        ast.fix_missing_locations(tree)
     return result

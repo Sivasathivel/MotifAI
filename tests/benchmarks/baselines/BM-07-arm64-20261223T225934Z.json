@@ -1,0 +1,502 @@
+{
+  "benchmark": "BM-07",
+  "created": "20261223T225934Z",
+  "metadata": {
+    "commit": "05739cd3ef35b06b7ba685d492ac7b4acbab4535",
+    "dependencies": [
+      "Jinja2==3.1.6",
+      "MarkupSafe==3.0.3",
+      "PyJWT==2.12.1",
+      "PyYAML==6.0.3",
+      "Pygments==2.19.2",
+      "annotated-types==0.7.0",
+      "anyio==4.12.1",
+      "apsw==3.54.1.0",
+      "astroid==4.4.1",
+      "attrs==26.1.0",
+      "build==1.4.0",
+      "certifi==2026.2.25",
+      "cffi==2.0.0",
+      "charset-normalizer==3.4.6",
+      "choreo-mini==0.2.0",
+      "click==8.5.1",
+      "cryptography==48.0.0",
+      "dill==0.4.1",
+      "docutils==0.22.4",
+      "fastembed==0.9.1",
+      "filelock==4.3.2",
+      "flatbuffers==25.12.19",
+      "fsspec==2026.9.0",
+      "googleapis-common-protos==1.76.0",
+      "grpcio==1.86.0",
+      "h11==0.16.0",
+      "hf-xet==1.8.0",
+      "httpcore==1.0.9",
+      "httpx-sse==0.4.3",
+      "httpx==0.28.1",
+      "huggingface_hub==1.33.0",
+      "hypothesis==6.177.3",
+      "id==1.6.1",
+      "idna==3.11",
+      "iniconfig==2.3.0",
+      "isort==9.0.2",
+      "jaraco.classes==3.4.0",
+      "jaraco.context==6.1.1",
+      "jaraco.functools==4.4.0",
+      "jsonpatch==1.33",
+      "jsonpointer==3.0.0",
+      "jsonschema-specifications==2025.9.1",
+      "jsonschema==4.26.0",
+      "keyring==25.7.0",
+      "langchain-core==1.2.19",
+      "langgraph-checkpoint==4.0.1",
+      "langgraph-prebuilt==1.0.8",
+      "langgraph-sdk==0.3.11",
+      "langgraph==1.1.2",
+      "langsmith==0.7.18",
+      "loguru==0.7.3",
+      "markdown-it-py==4.0.0",
+      "mccabe==0.7.0",
+      "mcp==1.27.1",
+      "mdurl==0.1.2",
+      "mmh3==5.3.1",
+      "more-itertools==10.8.0",
+      "motif-ai-model-bge-small==0.1.0",
+      "motif-ai==0.3.1",
+      "motif-ai==0.3.1",
+      "mypy_extensions==1.2.0",
+      "nh3==0.3.3",
+      "numpy==2.5.5",
+      "onnxruntime==1.32.0",
+      "opentelemetry-api==1.46.1",
+      "opentelemetry-exporter-http-transport==0.67b1",
+      "opentelemetry-exporter-otlp-common==0.67b1",
+      "opentelemetry-exporter-otlp-proto-common==1.46.1",
+      "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+      "opentelemetry-exporter-otlp-proto-http==1.46.1",
+      "opentelemetry-proto==1.46.1",
+      "opentelemetry-sdk==1.46.1",
+      "opentelemetry-semantic-conventions==0.67b1",
+      "orjson==3.11.7",
+      "ormsgpack==1.12.2",
+      "packaging==26.0",
+      "pillow==13.0.0",
+      "pip==26.1.1",
+      "platformdirs==4.14.10",
+      "pluggy==1.6.0",
+      "protobuf==7.36.2",
+      "py_rust_stemmers==0.1.8",
+      "pycparser==3.0",
+      "pydantic-settings==2.14.1",
+      "pydantic==2.12.5",
+      "pydantic_core==2.41.5",
+      "pylint==4.2.0",
+      "pyproject_hooks==1.2.0",
+      "pytest-asyncio==1.3.0",
+      "pytest==9.0.2",
+      "python-dotenv==1.2.2",
+      "python-multipart==0.0.28",
+      "readme_renderer==44.0",
+      "referencing==0.37.0",
+      "requests-toolbelt==1.0.0",
+      "requests==2.32.5",
+      "rfc3986==2.0.0",
+      "rich==14.3.3",
+      "rpds-py==0.30.0",
+      "sortedcontainers==2.4.0",
+      "sqlite-vec==0.1.9",
+      "sse-starlette==3.4.4",
+      "starlette==1.0.0",
+      "tenacity==9.1.4",
+      "tokenizers==0.23.3",
+      "tomlkit==0.15.3",
+      "tqdm==4.70.1",
+      "twine==6.2.0",
+      "typing-inspection==0.4.2",
+      "typing_extensions==4.15.0",
+      "urllib3==2.6.3",
+      "uuid_utils==0.14.1",
+      "uvicorn==0.46.0",
+      "xxhash==3.6.0",
+      "zstandard==0.25.0"
+    ],
+    "dirty": true,
+    "implementation": "CPython",
+    "machine": "arm64",
+    "python": "3.13.1",
+    "resources": {
+      "cpu_count": 8,
+      "cpu_eff": 8,
+      "cpu_permits": 7,
+      "cpu_quota": null,
+      "cpu_reserve": 1,
+      "cpus_allowed": 8,
+      "memory_bytes": 8589934592,
+      "memory_source": "sysctl hw.memsize",
+      "platform": "darwin",
+      "pressure": null,
+      "schema": 1,
+      "unknown": {
+        "pressure": "not available on macOS"
+      }
+    },
+    "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "tuning": {
+      "cpu_permits": null,
+      "cpu_permits_available": 7,
+      "embedder_threads": null,
+      "load_average_1_5_15": [
+        2.83,
+        3.22,
+        4.25
+      ],
+      "runtime_plan": {
+        "busy_cpus_deducted": 3,
+        "cpu_permits": 4,
+        "embedder_threads": 2,
+        "vector_slots": 2
+      },
+      "vector_search": {
+        "per_store_slots": 4,
+        "slots": null,
+        "timeout_floor": null,
+        "wait": false
+      }
+    }
+  },
+  "parameters": {
+    "gate": "transform+compile of a 2000-line module, median of reps",
+    "limit_ms": 50.0,
+    "reps": 5,
+    "runs_per_rep": 15,
+    "sizes_lines": [
+      200,
+      1000,
+      2000,
+      5000
+    ]
+  },
+  "runtime": {
+    "available": false,
+    "reason": "runtime executor arrives in milestone M2"
+  },
+  "schema": 1,
+  "summary": {
+    "BM-07 analyse 1000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 10.655875084921718
+    },
+    "BM-07 analyse 200 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 2.1178750321269035
+    },
+    "BM-07 analyse 2000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 24.98145797289908
+    },
+    "BM-07 analyse 5000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 65.18416700419039
+    },
+    "BM-07 cache load 1000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 0.10033405851572752
+    },
+    "BM-07 cache load 200 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 0.04316703416407108
+    },
+    "BM-07 cache load 2000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 0.1703340094536543
+    },
+    "BM-07 cache load 5000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 0.38733298424631357
+    },
+    "BM-07 compile 1000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 3.996417042799294
+    },
+    "BM-07 compile 200 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 0.7613329216837883
+    },
+    "BM-07 compile 2000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 8.56429198756814
+    },
+    "BM-07 compile 5000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 24.188749957829714
+    },
+    "BM-07 transform 1000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 16.821375000290573
+    },
+    "BM-07 transform 200 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 2.9444589745253325
+    },
+    "BM-07 transform 2000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 33.478957950137556
+    },
+    "BM-07 transform 5000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 87.28929201606661
+    },
+    "BM-07 transform+compile 1000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 22.433833102695644
+    },
+    "BM-07 transform+compile 200 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 4.093167022801936
+    },
+    "BM-07 transform+compile 2000 lines p50": {
+      "gate": "max",
+      "limit": 50.0,
+      "unit": "ms",
+      "value": 44.61054096464068
+    },
+    "BM-07 transform+compile 5000 lines p50": {
+      "gate": "p50",
+      "unit": "ms",
+      "value": 115.06174993701279
+    }
+  },
+  "title": "Transformation cost: analyse, rewrite and compile a module",
+  "variants": {
+    "1000": {
+      "analyse": {
+        "p50_ms": 10.655875084921718,
+        "per_rep_ms": [
+          10.704083018936217,
+          10.655875084921718,
+          10.897292057052255,
+          10.538874892517924,
+          10.444500017911196
+        ]
+      },
+      "cache load": {
+        "p50_ms": 0.10033405851572752,
+        "per_rep_ms": [
+          0.1011659624055028,
+          0.10033405851572752,
+          0.10404095519334078,
+          0.09829201735556126,
+          0.09845790918916464
+        ]
+      },
+      "compile": {
+        "p50_ms": 3.996417042799294,
+        "per_rep_ms": [
+          3.996417042799294,
+          4.000999964773655,
+          4.1180000407621264,
+          3.922166069969535,
+          3.9512079674750566
+        ]
+      },
+      "lines": 989,
+      "transform": {
+        "p50_ms": 16.821375000290573,
+        "per_rep_ms": [
+          16.821375000290573,
+          16.71037496998906,
+          16.874667024239898,
+          16.313000000081956,
+          17.00754091143608
+        ]
+      },
+      "transform+compile": {
+        "p50_ms": 22.433833102695644,
+        "per_rep_ms": [
+          23.441834026016295,
+          22.634749999269843,
+          22.38175005186349,
+          22.433833102695644,
+          22.38375006709248
+        ]
+      }
+    },
+    "200": {
+      "analyse": {
+        "p50_ms": 2.1178750321269035,
+        "per_rep_ms": [
+          2.3091250332072377,
+          2.1178750321269035,
+          2.266624942421913,
+          2.1128340158611536,
+          2.10320798214525
+        ]
+      },
+      "cache load": {
+        "p50_ms": 0.04316703416407108,
+        "per_rep_ms": [
+          0.042749918065965176,
+          0.04433398135006428,
+          0.04683295264840126,
+          0.04283303860574961,
+          0.04316703416407108
+        ]
+      },
+      "compile": {
+        "p50_ms": 0.7613329216837883,
+        "per_rep_ms": [
+          0.7782089523971081,
+          0.7567910943180323,
+          0.8337079780176282,
+          0.7576249772682786,
+          0.7613329216837883
+        ]
+      },
+      "lines": 197,
+      "transform": {
+        "p50_ms": 2.9444589745253325,
+        "per_rep_ms": [
+          3.0797499930486083,
+          2.9444589745253325,
+          3.1336660031229258,
+          2.9327499214559793,
+          2.91929196100682
+        ]
+      },
+      "transform+compile": {
+        "p50_ms": 4.093167022801936,
+        "per_rep_ms": [
+          4.211583989672363,
+          4.093167022801936,
+          4.312625038437545,
+          4.0900829480960965,
+          4.082625033333898
+        ]
+      }
+    },
+    "2000": {
+      "analyse": {
+        "p50_ms": 24.98145797289908,
+        "per_rep_ms": [
+          23.904207977466285,
+          24.98145797289908,
+          25.238458067178726,
+          23.658249992877245,
+          27.089125011116266
+        ]
+      },
+      "cache load": {
+        "p50_ms": 0.1703340094536543,
+        "per_rep_ms": [
+          0.1699170097708702,
+          0.1703340094536543,
+          0.17054204363375902,
+          0.1687080366536975,
+          0.1729999203234911
+        ]
+      },
+      "compile": {
+        "p50_ms": 8.56429198756814,
+        "per_rep_ms": [
+          8.56429198756814,
+          9.137499961070716,
+          8.520875009708107,
+          8.382041938602924,
+          8.615208906121552
+        ]
+      },
+      "lines": 1997,
+      "transform": {
+        "p50_ms": 33.478957950137556,
+        "per_rep_ms": [
+          33.81812490988523,
+          33.478957950137556,
+          33.10883301310241,
+          33.84533303324133,
+          33.46558299381286
+        ]
+      },
+      "transform+compile": {
+        "p50_ms": 44.61054096464068,
+        "per_rep_ms": [
+          44.30754098575562,
+          44.84729201067239,
+          44.61054096464068,
+          43.73862501233816,
+          46.60662496462464
+        ]
+      }
+    },
+    "5000": {
+      "analyse": {
+        "p50_ms": 65.18416700419039,
+        "per_rep_ms": [
+          65.33779203891754,
+          65.39741600863636,
+          65.03545807208866,
+          64.6280839573592,
+          65.18416700419039
+        ]
+      },
+      "cache load": {
+        "p50_ms": 0.38733298424631357,
+        "per_rep_ms": [
+          0.3867499763146043,
+          0.38733298424631357,
+          0.40862499736249447,
+          0.3899579169228673,
+          0.38595893420279026
+        ]
+      },
+      "compile": {
+        "p50_ms": 24.188749957829714,
+        "per_rep_ms": [
+          24.095249944366515,
+          24.188749957829714,
+          24.085500044748187,
+          24.29499989375472,
+          24.90091696381569
+        ]
+      },
+      "lines": 4985,
+      "transform": {
+        "p50_ms": 87.28929201606661,
+        "per_rep_ms": [
+          91.10141696874052,
+          87.01491705141962,
+          86.506332969293,
+          87.33662508893758,
+          87.28929201606661
+        ]
+      },
+      "transform+compile": {
+        "p50_ms": 115.06174993701279,
+        "per_rep_ms": [
+          127.80212506186217,
+          114.17004105169326,
+          115.03237497527152,
+          118.75795805826783,
+          115.06174993701279
+        ]
+      }
+    }
+  }
+}

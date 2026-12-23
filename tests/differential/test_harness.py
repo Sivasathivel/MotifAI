@@ -42,3 +42,7 @@ def test_unknown_mode_is_refused():
 def test_the_cli_launch_matches_plain_python():
     """Until the runtime overlaps anything, running through motif-ai must not change a thing."""
     assert_equivalent(PROGRAM, modes=("plain", "runtime"))
+
+
+def test_the_runtime_gives_the_same_calls_and_result_as_plain_python():     # M4b
+    assert_equivalent(PROGRAM, modes=("plain", "runtime"))

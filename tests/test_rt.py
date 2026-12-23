@@ -281,13 +281,39 @@ def test_a_failure_nobody_waited_for_is_raised_when_the_function_ends():
     assert not _stopped()
 
 
-def test_at_the_end_of_a_function_failing_on_its_own_it_is_attached_not_raised():
+def test_a_function_failing_on_its_own_after_a_failed_call_raises_the_call_s_failure():
     wf, log = make(["A"], fail=("A",))
     mark = rt.enter()
     rt.issue(wf, "send", "content", ("A", "x"), {})
-    with pytest.raises(KeyError) as info:
+    with pytest.raises(RuntimeError, match="A failed") as info:
         try:
             raise KeyError("own")
+        finally:
+            rt.leave(mark)
+    assert isinstance(info.value.__context__, KeyError)          # kept as the context
+
+
+def test_a_statement_that_raises_after_a_failed_call_does_not_hide_its_failure():
+    """The statements after a call run ahead of its failure; the program would have stopped at
+    the call, so its error is the one raised, and the statement's is kept as a note."""
+    wf, log = make(["A"], fail=("A",))
+    mark = rt.enter()
+    rt.issue(wf, "send", "content", ("A", "x"), {})
+    with pytest.raises(RuntimeError, match="A failed") as info:
+        try:
+            raise KeyError("a later statement")
+        finally:
+            rt.leave(mark)
+    assert any("KeyError" in n for n in getattr(info.value, "__notes__", []))
+
+
+def test_a_system_exit_after_a_failed_call_is_not_replaced():
+    wf, log = make(["A"], fail=("A",))
+    mark = rt.enter()
+    rt.issue(wf, "send", "content", ("A", "x"), {})
+    with pytest.raises(SystemExit) as info:
+        try:
+            raise SystemExit(3)
         finally:
             rt.leave(mark)
     assert any("A failed" in n for n in getattr(info.value, "__notes__", []))

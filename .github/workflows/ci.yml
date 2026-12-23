@@ -40,4 +40,15 @@ jobs:
         run: python -c "import motif_ai; print('motif-ai', motif_ai.__version__, 'OK')"
 
       - name: Run tests
-        run: pytest --tb=short -q tests/
+        run: pytest --tb=short -q -m "not differential" tests/
+
+      - name: Differential suite (plain Python vs runtime, 500 generated programs)
+        env:
+          MOTIF_DIFF_EXAMPLES: "500"
+          MOTIF_DIFF_DERANDOMIZE: "1"
+        run: pytest --tb=short -q -m differential tests/differential/test_differential.py
+
+      - name: Examples run the same under the runtime
+        env:
+          MOTIF_DIFF_RUN_EXAMPLES: "1"
+        run: pytest --tb=short -q tests/differential/test_examples.py
