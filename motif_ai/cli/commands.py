@@ -26,6 +26,10 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _explain(ns)
     if ns.command == "inspect":
         return _inspect(ns)
+    handler = {"trace": _trace, "graph": _graph, "logs": _logs, "diff": _diff,
+               "export": _export}.get(ns.command)
+    if handler:
+        return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
 
 
@@ -278,4 +282,124 @@ def _runs_prune(ns) -> int:
         finally:
             store.close()
     print(f"removed {removed} run(s)")
+    return 0
+
+
+# -- read-only views (M6-1) ---------------------------------------------------------------------
+def _open(prefix: str):
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        return find_run(prefix)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise CliError(str(exc)) from None
+
+
+def _write_lines(lines) -> None:
+    """Print lines as they come; a reader that goes away (``| head``) ends the command quietly."""
+    try:
+        for line in lines:
+            sys.stdout.write(line if line.endswith("\n") else line + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+
+
+def _trace(ns) -> int:
+    from motif_ai.runtime import views
+    store, row = _open(ns.run)
+    try:
+        render = {"text": views.trace_text, "chrome": views.trace_chrome,
+                  "otlp": views.trace_otlp}[ns.format]
+        _write_lines(render(store, row, ns.workflow, ns.agent, ns.node))
+    finally:
+        store.close()
+    return 0
+
+
+def _graph(ns) -> int:
+    from motif_ai.runtime import views
+    if ns.max_ops < 1:
+        raise CliError("--max-ops must be at least 1")
+    store, row = _open(ns.run)
+    try:
+        data = views.graph_data(store, row["run_id"], ns.max_ops)
+    finally:
+        store.close()
+    if ns.format == "json":
+        _emit(data)
+    else:
+        _write_lines(views.graph_text(data, ns.format))
+    if data["omitted"]:
+        print(f"{PROG}: warning: {data['omitted']} more ops are not drawn; raise --max-ops",
+              file=sys.stderr)
+    return 0
+
+
+def _logs(ns) -> int:
+    from motif_ai.runtime import views
+    store, row = _open(ns.run)
+    try:
+        t0 = row["started"]
+        source = (views.follow_logs if ns.follow else views.iter_logs)(
+            store, row["run_id"], ns.workflow, ns.agent, ns.node)
+        lines = (json.dumps(e, default=str) if ns.json else views.log_line(e, t0)
+                 for e in source)
+        try:
+            _write_lines(lines)
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        store.close()
+    return 0
+
+
+def _diff(ns) -> int:
+    from motif_ai.runtime import views
+    store_a, row_a = _open(ns.run_a)
+    try:
+        store_b, row_b = _open(ns.run_b)
+    except CliError:
+        store_a.close()
+        raise
+    try:
+        result = views.diff_runs(store_a, row_a["run_id"], store_b, row_b["run_id"])
+    finally:
+        store_a.close()
+        store_b.close()
+    if ns.json:
+        _emit(result)
+    else:
+        _write_lines(views.diff_text(result))
+    return 0 if result["identical"] else 1
+
+
+def _export(ns) -> int:
+    from motif_ai.runtime import views
+    if ns.blob_limit < 0:
+        raise CliError("--blob-limit must not be negative")
+    store, row = _open(ns.run)
+    try:
+        dest = None if ns.output == "-" else (ns.output or f"{row['run_id']}.motif-export.jsonl.gz")
+        if dest is None and sys.stdout.isatty():
+            raise CliError("not writing a compressed bundle to a terminal; use -o FILE")
+        try:
+            result = views.export_run(store, row, dest, include_values=ns.include_values,
+                                      blob_limit=ns.blob_limit)
+        except views.ViewError as exc:
+            raise CliError(str(exc)) from None
+        except OSError as exc:
+            raise CliError(f"cannot write the export: {exc}", 5) from None
+    finally:
+        store.close()
+    notes = []
+    if result["missing_blobs"]:
+        notes.append(f"{result['missing_blobs']} blob(s) were missing from the blob folder")
+    if result["omitted_blobs"]:
+        notes.append(f"{result['omitted_blobs']} blob(s) over --blob-limit are listed, not inlined")
+    where = result["path"] or "standard output"
+    print(f"{PROG}: exported run {result['run_id']} to {where}  sha256 {result['sha256']}"
+          + (" ; " + "; ".join(notes) if notes else ""), file=sys.stderr)
     return 0

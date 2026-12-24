@@ -556,6 +556,19 @@ class RunStore:
             rows = cur.fetchall()
         return [dict(zip(names, row)) for row in rows]
 
+    def iter_query(self, sql: str, params: Sequence[Any] = ()) -> Iterator[Dict[str, Any]]:
+        """Rows one at a time, so a large run is read in constant memory.  For the read-only
+        commands: the store's lock is held while the generator is open (it is re-entrant, so the
+        loop may run other reads), and the generator must be exhausted or closed."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, params)
+            names: Optional[List[str]] = None
+            for row in cur:
+                if names is None:
+                    names = [d[0] for d in cur.getdescription()]
+                yield dict(zip(names, row))
+
     def list_runs(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM runs ORDER BY started DESC"
         return self._query(sql + (f" LIMIT {int(limit)}" if limit else ""))

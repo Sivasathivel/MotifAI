@@ -47,6 +47,45 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="print long values whole (text output cuts each at 2000 characters)")
     ins.add_argument("--json", action="store_true")
 
+    def scoped(cmd):
+        cmd.add_argument("run", metavar="RUN")
+        cmd.add_argument("--workflow", metavar="WF")
+        group = cmd.add_mutually_exclusive_group()
+        group.add_argument("--agent", metavar="A")
+        group.add_argument("--node", metavar="N")
+
+    trc = sub.add_parser("trace", help="timeline of the ops of a run")
+    scoped(trc)
+    trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
+                     help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
+
+    grp = sub.add_parser("graph", help="the ops of a run and what each came after")
+    grp.add_argument("run", metavar="RUN")
+    grp.add_argument("--format", choices=("mermaid", "dot", "json"), default="mermaid")
+    grp.add_argument("--max-ops", type=int, default=2000, metavar="N",
+                     help="draw the first N ops (default 2000)")
+
+    lgs = sub.add_parser("logs", help="the events of a run, in time order")
+    scoped(lgs)
+    lgs.add_argument("--follow", "-f", action="store_true",
+                     help="keep reading while the run is active")
+    lgs.add_argument("--json", action="store_true", help="one JSON object per line")
+
+    dif = sub.add_parser("diff", help="compare two runs", description="Exit 0 when the runs do "
+                         "not differ, 1 when they do (timing is shown, not compared).")
+    dif.add_argument("run_a", metavar="RUN_A")
+    dif.add_argument("run_b", metavar="RUN_B")
+    dif.add_argument("--json", action="store_true")
+
+    exp2 = sub.add_parser("export", help="a run as a redacted, checksummed bundle")
+    exp2.add_argument("run", metavar="RUN")
+    exp2.add_argument("-o", "--output", metavar="FILE",
+                      help="file to write (default RUN.motif-export.jsonl.gz); - for stdout")
+    exp2.add_argument("--include-values", action="store_true",
+                      help="allow a run recorded with capture=full (its inputs and outputs)")
+    exp2.add_argument("--blob-limit", type=int, default=1 << 20, metavar="BYTES",
+                      help="blobs over this size are listed, not inlined (default 1 MiB)")
+
     runs = sub.add_parser("runs", help="run history")
     parser.set_defaults(runs_parser=runs)
     runs_sub = runs.add_subparsers(dest="runs_command", metavar="{list,show,prune}")
