@@ -217,3 +217,8 @@ class ToolOutcomeUnknownError(WorkflowError):
 
 class MemoryStoreError(MotifError):
     """Raised when agent memory cannot be opened, written or read."""
+
+
+class ForkUnavailableError(MemoryStoreError):
+    """The memory store cannot be forked: its backend does not support it (a state service
+    that offers no ``ForkConversation``), or the fork cannot be made as asked."""

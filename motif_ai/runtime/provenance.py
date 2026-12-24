@@ -178,6 +178,7 @@ class ProvenanceRecorder:
             "turn": prepared.turn, "conversation_id": prepared.conversation_id,
             "user_input": prepared.user_input, "system_prompt": prepared.system_prompt, "context": list(prepared.context),
             "shown": list(prepared.shown_nodes), "refs": list(prepared.refs),
+            "store_seq": getattr(prepared, "store_seq", 0),
         }
 
     def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
@@ -458,7 +459,8 @@ class ProvenanceRecorder:
                   "recalls": recalls if full else len(recalls),
                   "tools": self._tools(events, full), "call_id": op.call_id,
                   "recall_system_prompt": final.get("recall_prompt") if full else None,
-                  "input": first.get("user_input") if full else None}
+                  "input": first.get("user_input") if full else None,
+                  "store_seq": first.get("store_seq")}
         rows.append(("turn_provenance", {
             "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
             "agent_id": op.agent, "conversation_id": final.get("conversation_id")

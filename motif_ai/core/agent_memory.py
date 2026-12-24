@@ -33,7 +33,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tu
 
 from motif_ai.core import foreground
 from motif_ai.core.cpu_permits import cpu_permit
-from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.exceptions import IncompleteReplyError, MemoryStoreError
 from motif_ai.core.llm import Message
 from motif_ai.core.memory import (
     _STOPWORDS,
@@ -358,6 +358,9 @@ class PreparedTurn:
     # node, and what was wrong with the state block (empty when it was fine).
     written_node: Optional[StateNode] = None
     state_problems: List[str] = field(default_factory=list)
+    # Where the store stood when this turn began (``MemoryStore.current_seq``): the cut a fork
+    # of the memory as this turn saw it is made at.  Read by the runtime, never stored.
+    store_seq: int = 0
 
     @property
     def vector_fallback(self) -> Optional[str]:
@@ -535,6 +538,7 @@ class AgentMemory:
         self._registered = False                 # with the maintenance daemon
         self._resume_lock = threading.Lock()
         self._resumed = not config.resumes       # the newest stored conversation has been taken up
+        self._adopt_id: Optional[str] = None     # a conversation to take up instead of the newest
         self._open: Optional[Dict[str, Any]] = None      # a turn the last run stopped in
         self._gave_up: Optional[str] = None      # the input of a turn that was given up on
         self._maintenance_closed = False
@@ -728,6 +732,18 @@ class AgentMemory:
             logger.debug("Could not mark turn %d of agent %r as failed", prepared.turn,
                          self.agent_id, exc_info=True)
 
+    def adopt_conversation(self, conversation_id: str) -> None:
+        """Carry on the stored conversation ``conversation_id`` of this agent instead of its
+        newest, when it first needs memory (MEMCHG-5).  Only before the agent has taken up any
+        conversation; a conversation the store does not hold starts the agent empty."""
+        with self._resume_lock:
+            if self._resumed and (self.turn or self.recent or self.head is not None):
+                raise MemoryStoreError(
+                    f"Agent {self.agent_id!r} has already taken up a conversation; adopt one "
+                    "before its first call.")
+            self._adopt_id = conversation_id
+            self._resumed = False
+
     def _ensure_resumed(self, store: MemoryStore) -> None:
         """Take up the newest stored conversation of this agent, once, before it first needs it.
 
@@ -741,7 +757,8 @@ class AgentMemory:
             if self._resumed:
                 return
             try:
-                info = store.resume_info(self.workflow_id, self.agent_id, self.config.raw_turns)
+                info = store.resume_info(self.workflow_id, self.agent_id, self.config.raw_turns,
+                                         self._adopt_id)
             except Exception as exc:               # a store that cannot say starts empty
                 logger.warning("Memory of agent %r could not be resumed: %s", self.agent_id, exc)
                 info = None
@@ -777,7 +794,10 @@ class AgentMemory:
         ref_nodes = self._resolve_refs(refs or [], store)
         self.wait_pending()        # the previous reply's state block, if it is still arriving
         with cpu_permit(), self._foreground():     # the permit only after that wait (FR-SCH-04)
-            return self._prepare(store, user_input, base_prompt, tag, ref_nodes)
+            seq = store.current_seq
+            prepared = self._prepare(store, user_input, base_prompt, tag, ref_nodes)
+            prepared.store_seq = seq
+            return prepared
 
     def latest_ref(self) -> Optional[Dict[str, str]]:
         """A reference to this agent's newest node, or ``None`` if it has none yet.  Never waits

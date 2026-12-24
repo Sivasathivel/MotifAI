@@ -41,6 +41,7 @@ from motif_ai.core.exceptions import (
     LLMError,
     IncompleteReplyError,
     MemoryStoreError,
+    ForkUnavailableError,
 )
 from motif_ai.core.observability import (
     ObservabilityHook,
@@ -125,6 +126,7 @@ __all__ = [
     "LLMError",
     "IncompleteReplyError",
     "MemoryStoreError",
+    "ForkUnavailableError",
     # Observability
     "ObservabilityHook",
     "ObservabilityEvent",

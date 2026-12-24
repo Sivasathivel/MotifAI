@@ -65,3 +65,21 @@ def workflow_db_path(workflow_name: str, instance=None) -> str:
     readable = re.sub(r"[^A-Za-z0-9._-]+", "_", workflow_name).strip("._")[:60] or "workflow"
     digest = hashlib.sha256(workflow_name.encode("utf-8")).hexdigest()[:10]
     return os.path.join(folder, f"{readable}-{digest}.db")
+
+
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def check_branch_id(branch_id: str) -> str:
+    """A branch id is 1 to 64 letters, digits, ``.``, ``_`` or ``-`` (it is part of a file name)."""
+    if not isinstance(branch_id, str) or not _BRANCH.fullmatch(branch_id):
+        raise ValueError("branch_id must be 1 to 64 characters of letters, digits, '.', '_' "
+                         "or '-', starting with a letter or digit")
+    return branch_id
+
+
+def fork_db_path(db_path: str, branch_id: str) -> str:
+    """The file of a fork of the store at ``db_path``: next to it, ``<name>~fork~<branch>.db``."""
+    check_branch_id(branch_id)
+    stem, ext = os.path.splitext(db_path)
+    return f"{stem}~fork~{branch_id}{ext or '.db'}"

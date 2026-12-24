@@ -35,6 +35,7 @@ import atexit
 import hashlib
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -48,7 +49,7 @@ import apsw
 
 from motif_ai.core.embedding import Embedder, default_embedder
 from motif_ai.core.thread_count import track
-from motif_ai.core.exceptions import MemoryStoreError
+from motif_ai.core.exceptions import ForkUnavailableError, MemoryStoreError
 from motif_ai.core.journal import Journal
 
 logger = logging.getLogger(__name__)
@@ -570,18 +571,29 @@ class SQLiteBackend:
                     ],
                 )
 
-    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int) -> Optional[dict]:
+    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int,
+                    conversation_id: Optional[str] = None) -> Optional[dict]:
         """What an agent needs to carry on its newest conversation, or ``None`` if it has none.
+
+        ``conversation_id`` names the conversation to take up instead of the newest (``None``
+        if the agent has no such conversation).
 
         ``conversation_id``; ``next_turn``; ``live`` (the latest version of each node of that
         conversation that has not been merged, oldest first); ``exchanges`` (the last
         ``raw_turns`` turns as ``(user, assistant)`` text, with ``None`` for a missing reply).
         """
-        rows = self._read(
-            "SELECT conversation_id FROM (SELECT seq, conversation_id FROM messages "
-            "WHERE workflow_id = ?1 AND agent_id = ?2 UNION ALL SELECT seq, conversation_id "
-            "FROM nodes WHERE workflow_id = ?1 AND agent_id = ?2) ORDER BY seq DESC LIMIT 1",
-            (workflow_id, agent_id))
+        if conversation_id is not None:
+            rows = self._read(
+                "SELECT conversation_id FROM (SELECT seq, conversation_id FROM messages "
+                "WHERE workflow_id = ?1 AND agent_id = ?2 AND conversation_id = ?3 UNION ALL "
+                "SELECT seq, conversation_id FROM nodes WHERE workflow_id = ?1 AND agent_id = ?2 "
+                "AND conversation_id = ?3) LIMIT 1", (workflow_id, agent_id, conversation_id))
+        else:
+            rows = self._read(
+                "SELECT conversation_id FROM (SELECT seq, conversation_id FROM messages "
+                "WHERE workflow_id = ?1 AND agent_id = ?2 UNION ALL SELECT seq, conversation_id "
+                "FROM nodes WHERE workflow_id = ?1 AND agent_id = ?2) ORDER BY seq DESC LIMIT 1",
+                (workflow_id, agent_id))
         if not rows:
             return None
         conversation = rows[0][0]
@@ -651,6 +663,165 @@ class SQLiteBackend:
             "'tool') ORDER BY seq", (workflow_id, agent_id, conversation, last))]
         return {"turn": last, "input": user_input, "attempts": 1 + roles.count("turn_attempt"),
                 "tools": tools}
+
+    # -- forking (MEMCHG-5) -------------------------------------------------------------------
+    _COPY_BATCH = 2000
+
+    def _open_turns_as_of(self, workflow_id: str, cut: int) -> List[Tuple[str, str, int]]:
+        """``(agent, conversation, turn)`` of each agent's newest turn at ``cut`` that was still
+        open: an input stored with no reply, no failure marker and no node, which resuming would
+        take for an interrupted turn and run again."""
+        out: List[Tuple[str, str, int]] = []
+        for agent_id, conversation in self._read(
+                "SELECT agent_id, conversation_id FROM (SELECT seq, agent_id, conversation_id "
+                "FROM messages WHERE workflow_id = ?1 AND seq <= ?2 UNION ALL SELECT seq, "
+                "agent_id, conversation_id FROM nodes WHERE workflow_id = ?1 AND seq <= ?2) "
+                "GROUP BY agent_id HAVING seq = MAX(seq)", (workflow_id, cut)):
+            last = self._read(
+                "SELECT MAX(turn) FROM messages WHERE workflow_id = ? AND agent_id = ? AND "
+                "conversation_id = ? AND seq <= ? AND role != 'conversation_start'",
+                (workflow_id, agent_id, conversation, cut))[0][0]
+            if last is None:
+                continue
+            roles = [r[0] for r in self._read(
+                "SELECT role FROM messages WHERE workflow_id = ? AND agent_id = ? AND "
+                "conversation_id = ? AND turn = ? AND seq <= ?",
+                (workflow_id, agent_id, conversation, last, cut))]
+            if "user" not in roles or "assistant" in roles or "turn_failed" in roles:
+                continue
+            if self._read("SELECT 1 FROM nodes WHERE workflow_id = ? AND agent_id = ? AND "
+                          "conversation_id = ? AND turn_start = ? AND seq <= ? LIMIT 1",
+                          (workflow_id, agent_id, conversation, last, cut)):
+                continue
+            out.append((agent_id, conversation, last))
+        return out
+
+    def copy_as_of(self, dest: "apsw.Connection", up_to_seq: int,
+                   workflow_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Copy what the store held when its sequence number was ``up_to_seq`` into ``dest``, a
+        connection to an empty store of the same schema (the caller owns its transaction).
+
+        Messages, node versions, state entries and the edges of those nodes, and the vectors of
+        those messages (when this store has them and ``sqlite-vec`` loads in ``dest``; if not,
+        the fork embeds them again in the background).  Sequence numbers, node ids and versions
+        are kept, so references stay valid.  A turn that was still open at the cut (an input
+        stored, no reply) is left out.  Derived relevance is not copied: the fork's own
+        maintenance computes it.  The source is read in one transaction, so the copy is one
+        consistent moment, and is not written to.
+        """
+        counts = {"messages": 0, "nodes": 0, "state_entries": 0, "edges": 0, "vectors": 0,
+                  "open_turns_left_out": 0}
+        with self._read_lock:
+            reader = self._reader
+            reader.execute("BEGIN")
+            try:
+                if workflow_ids is None:
+                    workflow_ids = [r[0] for r in reader.execute(
+                        "SELECT workflow_id FROM messages WHERE seq <= ?1 UNION "
+                        "SELECT workflow_id FROM nodes WHERE seq <= ?1", (up_to_seq,))]
+                for workflow_id in workflow_ids:
+                    self._copy_workflow(dest, workflow_id, up_to_seq, counts)
+                if self._vector_table:
+                    self._copy_vectors(dest, workflow_ids, up_to_seq, counts)
+            finally:
+                reader.execute("ROLLBACK")
+        return counts
+
+    def _batches(self, sql: str, params: Sequence[Any]):
+        batch: List[tuple] = []
+        for row in self._reader.execute(sql, params):
+            batch.append(row)
+            if len(batch) >= self._COPY_BATCH:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+    def _copy_workflow(self, dest, workflow_id: str, cut: int, counts: Dict[str, Any]) -> None:
+        open_turns = self._open_turns_as_of(workflow_id, cut)
+        counts["open_turns_left_out"] += len(open_turns)
+        skip = "".join(" AND NOT (agent_id = ? AND conversation_id = ? AND turn = ?)"
+                       for _ in open_turns)
+        skip_params = [v for turn in open_turns for v in turn]
+        for batch in self._batches(
+                f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE workflow_id = ? AND seq <= ?"
+                f"{skip} ORDER BY seq", [workflow_id, cut, *skip_params]):
+            dest.executemany(
+                f"INSERT INTO messages ({_MESSAGE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)", batch)
+            counts["messages"] += len(batch)
+        edges = set()
+        for batch in self._batches(
+                "SELECT seq, workflow_id, agent_id, node_id, version, status, conversation_id, "
+                "turn_start, turn_end, topic, intent, summary, state_text, payload FROM nodes "
+                "WHERE workflow_id = ? AND seq <= ? ORDER BY seq", (workflow_id, cut)):
+            dest.executemany("INSERT INTO nodes (seq, workflow_id, agent_id, node_id, version, "
+                             "status, conversation_id, turn_start, turn_end, topic, intent, "
+                             "summary, state_text, payload) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             batch)
+            counts["nodes"] += len(batch)
+            for row in batch:           # edges are rebuilt from the nodes copied, as write() does
+                payload = json.loads(row[13])
+                for parent in payload.get("parent_node_ids") or []:
+                    edges.add((workflow_id, row[2], row[3], row[2], parent, "parent"))
+                for ref in payload.get("refs") or []:
+                    edges.add((workflow_id, row[2], row[3], ref["agent_id"], ref["node_id"],
+                               "ref"))
+        if edges:
+            dest.executemany("INSERT OR IGNORE INTO edges VALUES (?,?,?,?,?,?)", sorted(edges))
+            counts["edges"] += len(edges)
+        for batch in self._batches(
+                "SELECT * FROM state_entries WHERE workflow_id = ? AND seq <= ? ORDER BY seq",
+                (workflow_id, cut)):
+            dest.executemany("INSERT INTO state_entries VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
+            counts["state_entries"] += len(batch)
+
+    def _copy_vectors(self, dest, workflow_ids: Sequence[str], cut: int,
+                      counts: Dict[str, Any]) -> None:
+        """The vectors of the copied messages for this store's embedding model.  Best effort: a
+        failure leaves the fork without them (it embeds the messages again), never without data."""
+        import sqlite_vec
+
+        model = self._read("SELECT model_id, model_version, dimension FROM embedding_models "
+                           "WHERE model_key = ?", (self._model_key,))
+        if not model:
+            return
+        dest.execute("SAVEPOINT vectors")
+        try:
+            dest.enable_load_extension(True)
+            try:
+                sqlite_vec.load(dest)
+            finally:
+                dest.enable_load_extension(False)
+            dest.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {self._vector_table} USING vec0("
+                "chunk_id integer primary key, scope text partition key, "
+                f"embedding float[{int(model[0][2])}] distance_metric=cosine)")
+            dest.execute("INSERT OR IGNORE INTO embedding_models VALUES (?,?,?,?)",
+                         (self._model_key, *model[0]))
+            for workflow_id in workflow_ids:
+                for batch in self._batches(
+                        "SELECT c.chunk_id, c.model_key, c.message_seq, c.chunk_index "
+                        "FROM message_chunks c JOIN messages m ON m.seq = c.message_seq "
+                        "WHERE c.model_key = ? AND m.workflow_id = ? AND m.seq <= ? "
+                        "ORDER BY c.chunk_id", (self._model_key, workflow_id, cut)):
+                    dest.executemany("INSERT INTO message_chunks VALUES (?,?,?,?)", batch)
+                    ids = [r[0] for r in batch]
+                    for start in range(0, len(ids), 500):
+                        part = ids[start:start + 500]
+                        marks = ",".join("?" * len(part))
+                        vectors = self._reader.execute(
+                            f"SELECT chunk_id, scope, embedding FROM {self._vector_table} "
+                            f"WHERE chunk_id IN ({marks})", part).fetchall()
+                        dest.executemany(f"INSERT INTO {self._vector_table} "
+                                         "(chunk_id, scope, embedding) VALUES (?,?,?)", vectors)
+                        counts["vectors"] += len(vectors)
+            dest.execute("RELEASE vectors")
+        except Exception as exc:                                  # noqa: BLE001
+            dest.execute("ROLLBACK TO vectors")
+            dest.execute("RELEASE vectors")
+            counts["vectors"] = 0
+            logger.warning("Fork: the vectors were not copied (%s: %s); the fork embeds the "
+                           "messages again.", type(exc).__name__, exc)
 
     def set_relevance(self, rows: Sequence[tuple]) -> None:
         """Store derived relevance: ``(workflow_id, agent_id, node_id, relevance,
@@ -1171,6 +1342,9 @@ class MemoryStore:
     embedding_retries:
         How often a message whose embedding failed is tried again; after that it is left until
         the store is reopened.  See :meth:`embedding_status`.
+    vectors:
+        ``False``: keyword search only, and no embedder is looked for or loaded (a store that
+        has no vectors, and a fork of one).  Default ``True``.
     """
 
     def __init__(
@@ -1187,6 +1361,7 @@ class MemoryStore:
         embedding_retries: int = 2,
         vector_slots: Optional[int] = None,
         wait_for_slot: Optional[bool] = None,
+        vectors: bool = True,
     ) -> None:
         if embedding_queue_size is not None and embedding_queue_size < 1:
             raise ValueError("embedding_queue_size must be at least 1, or None for no limit")
@@ -1233,14 +1408,14 @@ class MemoryStore:
         self._warned: Dict[str, Tuple[float, int]] = {}
         self._owned_embedder: Any = None  # an AgentOS embedder channel this store opened
         try:
-            if embedder is None:
+            if embedder is None and vectors:
                 from motif_ai.agentos import embedder_from_env
 
                 # An AgentOS embedder that cannot be used always raises, whatever
                 # require_vectors says: AgentOS would otherwise believe it owns the vectors.
                 embedder = embedder_from_env(retry)
                 self._owned_embedder = embedder
-            self._embedder = self._start_vectors(embedder, require_vectors)
+            self._embedder = self._start_vectors(embedder, require_vectors) if vectors else None
         except BaseException:
             if self._journal is not None:
                 self._journal.close()
@@ -1650,14 +1825,96 @@ class MemoryStore:
         """Whether a commit that has returned survives a crash of the process."""
         return self._journal is not None
 
-    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int) -> Optional[dict]:
-        """The newest conversation of an agent, as stored (see :meth:`SQLiteBackend.resume_info`);
-        ``None`` if it has none or the backend cannot say (AgentOS keeps its own state)."""
+    def resume_info(self, workflow_id: str, agent_id: str, raw_turns: int,
+                    conversation_id: Optional[str] = None) -> Optional[dict]:
+        """The newest conversation of an agent (or the one named by ``conversation_id``), as
+        stored (see :meth:`SQLiteBackend.resume_info`); ``None`` if it has none or the backend
+        cannot say (AgentOS keeps its own state)."""
         info = getattr(self.backend, "resume_info", None)
         if info is None:
             return None
         self.flush()
-        return info(workflow_id, agent_id, raw_turns)
+        if conversation_id is None:
+            return info(workflow_id, agent_id, raw_turns)
+        return info(workflow_id, agent_id, raw_turns, conversation_id)
+
+    @property
+    def current_seq(self) -> int:
+        """The sequence number of the newest write accepted so far (what a fork cut is)."""
+        return self._seq
+
+    def fork(self, up_to_seq: int, branch_id: str,
+             workflow_ids: Optional[Sequence[str]] = None) -> "MemoryStore":
+        """A new, independent store holding what this one held when its sequence number was
+        ``up_to_seq`` (MEMCHG-5).
+
+        For a replay that runs against memory it may write to without touching this one.  This
+        store is only read: nothing in it changes, and nothing the fork receives reaches it.  A
+        file store forks to ``<name>~fork~<branch_id>.db`` next to it (never over an existing
+        file); a store in memory forks to one in memory.  ``workflow_ids`` limits the copy
+        (default: every workflow in the store).  The returned store is open, with the same
+        embedder, and the caller closes it.
+
+        What is copied is documented on :meth:`SQLiteBackend.copy_as_of`.  Backends that cannot
+        do it (a state service without ``ForkConversation``) raise
+        :class:`~motif_ai.core.exceptions.ForkUnavailableError`.
+        """
+        from motif_ai.core.datadir import check_branch_id, fork_db_path
+
+        check_branch_id(branch_id)
+        if not isinstance(up_to_seq, int) or isinstance(up_to_seq, bool) or up_to_seq < 0:
+            raise ValueError("up_to_seq must be an integer of 0 or more")
+        if not isinstance(self.backend, SQLiteBackend):
+            raise ForkUnavailableError(
+                f"{type(self.backend).__name__} cannot fork: only the SQLite backend can, and a "
+                "state service when it offers ForkConversation.")
+        if self._closed:
+            raise MemoryStoreError("The memory store is closed.")
+        self.flush()
+        if up_to_seq > self._seq:
+            raise ValueError(f"up_to_seq {up_to_seq} is beyond the newest write ({self._seq})")
+        kept = dict(embedder=self._embedder, vectors=self._embedder is not None,
+                    require_vectors=False, vector_timeout=self.vector_timeout)
+        source = self.backend
+        if source.db_path == ":memory:":
+            fork_backend = SQLiteBackend(":memory:")
+            try:
+                with fork_backend._write_lock, fork_backend._writer:
+                    source.copy_as_of(fork_backend._writer, up_to_seq, workflow_ids)
+                return MemoryStore(backend=fork_backend, **kept)
+            except BaseException:
+                fork_backend.close()
+                raise
+        dest = fork_db_path(source.db_path, branch_id)
+        if os.path.exists(dest) or os.path.exists(dest + ".motif-journal"):
+            raise ForkUnavailableError(f"The fork {dest!r} already exists; use another branch id.")
+        tmp = f"{dest}.{os.getpid()}.tmp"
+        try:
+            conn = SQLiteBackend._connect(tmp)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                with conn:
+                    conn.execute(_SCHEMA)
+                with conn:
+                    source.copy_as_of(conn, up_to_seq, workflow_ids)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        except BaseException:
+            for leftover in (tmp, tmp + "-wal", tmp + "-shm"):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+            raise
+        return MemoryStore(dest, journal="auto", **kept)
 
     def tagged_reply(self, workflow_id: str, agent_id: str, tag: str) -> Optional[str]:
         """The stored reply of the turn with this episode tag, if it was answered."""
