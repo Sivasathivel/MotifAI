@@ -80,3 +80,19 @@ def test_agentos_retention_overrides_everything(tmp_path):
 def test_agentos_retention_invalid(tmp_path, bad):
     with pytest.raises(ConfigError):
         load_config(str(tmp_path), env={"MOTIF_AGENTOS_RUNS_KEEP": bad})
+
+
+def test_loops_setting_defaults_on_and_can_be_turned_off(tmp_path):
+    from motif_ai.runtime.config import ConfigError, load_config
+    cfg, _ = load_config(str(tmp_path), env={})
+    assert cfg.loops == "on" and cfg.to_dict()["runtime"]["loops"] == "on"
+    cfg, _ = load_config(str(tmp_path), env={"MOTIF_AI_LOOPS": "off"})
+    assert cfg.loops == "off"
+    cfg, _ = load_config(str(tmp_path), env={}, overrides={"runtime.loops": "off"})
+    assert cfg.loops == "off"
+    try:
+        load_config(str(tmp_path), env={"MOTIF_AI_LOOPS": "maybe"})
+    except ConfigError as exc:
+        assert "loops" in str(exc)
+    else:
+        raise AssertionError("an invalid value must be refused")

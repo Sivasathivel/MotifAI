@@ -34,6 +34,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "name": ("str", None, "MOTIF_AI_NAME"),
     "runtime.parallelism": ("enum", ("on", "off"), "MOTIF_AI_PARALLELISM"),
     "runtime.window": ("int", 1, "MOTIF_AI_WINDOW"),
+    "runtime.loops": ("enum", ("on", "off"), "MOTIF_AI_LOOPS"),
     "runtime.include": ("strs", None, None),
     "runtime.exclude": ("strs", None, None),
     "runtime.max_inflight": ("int", 1, "MOTIF_AI_MAX_INFLIGHT"),
@@ -67,6 +68,7 @@ class Config:
     name: Optional[str] = None
     parallelism: str = "on"
     window: int = 8
+    loops: str = "on"                      # on: iterations of eligible loops overlap (spec 9.3, S2)
     include: Tuple[str, ...] = ()          # globs: also transform these files (spec 9.2, FR-INF-01)
     exclude: Tuple[str, ...] = ()          # globs: never transform these files
     max_inflight: int = 64
@@ -104,7 +106,7 @@ class Config:
             "schema": SCHEMA,
             "name": self.name,
             "runtime": {
-                "parallelism": self.parallelism, "window": self.window,
+                "parallelism": self.parallelism, "window": self.window, "loops": self.loops,
                 "include": list(self.include), "exclude": list(self.exclude),
                 "max_inflight": self.max_inflight, "cpu_reserve": self.cpu_reserve,
                 "shutdown_grace_s": self.shutdown_grace_s,
@@ -130,7 +132,7 @@ class Config:
 
 
 _FIELD_OF_KEY = {
-    "name": "name", "runtime.parallelism": "parallelism", "runtime.window": "window",
+    "name": "name", "runtime.parallelism": "parallelism", "runtime.window": "window", "runtime.loops": "loops",
     "runtime.include": "include", "runtime.exclude": "exclude",
     "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
     "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",

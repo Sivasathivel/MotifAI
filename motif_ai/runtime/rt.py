@@ -56,6 +56,9 @@ class _Config:
         self.window = DEFAULT_WINDOW
         self.pool: Optional[ThreadPoolExecutor] = None
         self.slots: Optional[threading.BoundedSemaphore] = None
+        self.loops = False                                  # Tier S2: iterations at the same time
+        self.rule: Any = None                               # the ordering rule (runtime/ordering.py)
+        self.loop_pool: Optional[ThreadPoolExecutor] = None
 
 
 _config = _Config()
@@ -66,8 +69,11 @@ _in_worker: "contextvars.ContextVar[bool]" = contextvars.ContextVar("motif_in_is
 _local = threading.local()
 
 
-def configure(enabled: bool = True, window: int = DEFAULT_WINDOW) -> None:
-    """Turn early starts on or off.  Turning off waits for calls still running."""
+def configure(enabled: bool = True, window: int = DEFAULT_WINDOW, loops: bool = True,
+              rule: Any = None) -> None:
+    """Turn early starts on or off.  Turning off waits for calls still running.  ``loops`` lets
+    the iterations of eligible loops run at the same time (Tier S2) under ``rule`` (default:
+    ``ordering.DefaultRule``)."""
     global _config
     if isinstance(window, bool) or not isinstance(window, int) or window < 1:
         raise ValueError(f"window must be a positive integer, got {window!r}")
@@ -77,9 +83,13 @@ def configure(enabled: bool = True, window: int = DEFAULT_WINDOW) -> None:
             new.enabled, new.window = True, window
             new.pool = ThreadPoolExecutor(max_workers=window, thread_name_prefix="motif-issue")
             new.slots = threading.BoundedSemaphore(window)
+            if loops:
+                new.loops, new.rule = True, rule
+                new.loop_pool = ThreadPoolExecutor(max_workers=window, thread_name_prefix="motif-loop")
         _config = new
-    if old.pool is not None:
-        old.pool.shutdown(wait=True, cancel_futures=True)
+    for pool in (old.pool, old.loop_pool):
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
 
 def enabled() -> bool:
@@ -451,3 +461,11 @@ def leave(mark: int) -> None:
     finally:
         with scope.lock:
             del scope.handles[mark:]
+
+
+# -- loops (Tier S2) ---------------------------------------------------------------------------
+def loop(items: Any, body: Any, sites: Any = ()) -> None:
+    """Run ``body(item, ctx)`` for each item: the iterations at the same time when the runtime
+    may, else in order (``runtime/looprt.py``)."""
+    from motif_ai.runtime import looprt
+    looprt.run(items, body, sites)

@@ -75,6 +75,7 @@ class LoopSite:
     position: int                   # order in the body
     conditional: bool = False       # inside an ``if``/``try``/``with``/``match`` of the body
     repeats: bool = False           # inside an inner loop
+    reads: bool = False             # passes ``refs=``: may read other agents' notes
 
     def to_dict(self) -> Dict[str, object]:
         return {k: v for k, v in self.__dict__.items() if v not in (None, "", False)}
@@ -554,7 +555,8 @@ class _Loop:
             if managed:
                 kind, target = _site_of(*managed)
                 found.append(LoopSite(node.lineno, node.col_offset, managed[1], kind, target, 0,
-                                      conditional, repeats))
+                                      conditional, repeats,
+                                      any(k.arg == "refs" for k in node.keywords)))
             cond = conditional or isinstance(node, (ast.If, ast.Try, ast.With, ast.IfExp, ast.BoolOp))
             rep = repeats or isinstance(node, (ast.For, ast.While) + _COMPREHENSIONS)
             for child in ast.iter_child_nodes(node):

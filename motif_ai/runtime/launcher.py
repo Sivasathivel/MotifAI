@@ -33,6 +33,7 @@ from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
 from motif_ai.runtime.provenance import ProvenanceRecorder
+from motif_ai.runtime.ordering import build_rule
 from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
 from motif_ai.runtime.resources import Resources, discover
@@ -98,7 +99,7 @@ def _apply_limits(config: Config, resources: Resources) -> None:
               "%d CPU(s) busy at launch", threads, slots, config.vector_wait, permits, busy)
 
 
-def _start_parallelism(config: Config, root: str, script: str):
+def _start_parallelism(config: Config, root: str, script: str, rule=None):
     """Tier S1 (spec 9.2): transform the application and let calls start early.  Returns the
     hook, or ``None`` when parallelism is off or cannot work."""
     if config.parallelism != "on":
@@ -112,7 +113,7 @@ def _start_parallelism(config: Config, root: str, script: str):
     from motif_ai.runtime.importhook import ApplicationHook
     hook = ApplicationHook(root, script, config.include, config.exclude,
                            os.path.join(data_dir(), "transform-cache"))
-    rt.configure(True, config.window)
+    rt.configure(True, config.window, config.loops == "on", rule)
     hook.install()
     global _hook
     _hook = hook
@@ -314,6 +315,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
 
     try:
         redactor = build_redactor(config.redact_patterns, env)     # Agent OS may supply it
+        ordering_rule = build_rule(env)                            # so may the loop ordering rule
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
 
@@ -359,7 +361,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         fault_file = _enable_faulthandler(store, identity.run_id)
         sys.argv = [script, *args]
         sys.path.insert(0, os.path.dirname(script))
-        hook = _start_parallelism(config, root, script)
+        hook = _start_parallelism(config, root, script, ordering_rule)
         store.set_status(identity.run_id, "inprogress")
         log.info("application started")
         if hook is not None:
