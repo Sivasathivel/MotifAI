@@ -5,6 +5,7 @@ that depend on its input and the program's seed, so the order calls finish in is
 
 from __future__ import annotations
 
+import faulthandler
 import hashlib
 import os
 import random
@@ -41,6 +42,7 @@ class Env:
     def __init__(self, seed: int) -> None:
         self.calls: Dict[str, List[Tuple[int, str, str]]] = {a: [] for a in AGENTS}
         self.effects: List[str] = []
+        self.service_calls: Dict[str, List[str]] = {"pure": [], "eff": [], "boom": []}
         self._lock = threading.Lock()
         self.wf = Workflow("diff", memory=MemoryConfig(
             durable=False, require_vectors=False, pre_retrieval=False, ledger_tokens=0,
@@ -70,6 +72,8 @@ class Env:
 
     def _service(self, name: str, seed: int, effect: bool):
         def run(text):
+            with self._lock:
+                self.service_calls[name].append(text)            # in the order the calls began
             time.sleep(_delay(seed, name, text))
             if name == "boom" or effect:
                 if MARK in text:
@@ -103,9 +107,13 @@ def run_once(program: Program, transformed: bool) -> Dict[str, Any]:
     # A source with nothing to start early is run as written, as the import hook does.
     code = (result.compile() if result is not None and result.tree is not None
             else compile(program.source, "prog.py", "exec", dont_inherit=True))
-    namespace: Dict[str, Any] = {"LOCK": threading.Lock()}
+    state: Dict[str, Any] = {"k": [], "d": {}}
+    namespace: Dict[str, Any] = {"LOCK": threading.Lock(), "STATE": state}
     exec(code, namespace)
     log: List[Any] = []
+    # A run that does not end (a deadlock in the runtime) is reported with every thread's stack.
+    faulthandler.dump_traceback_later(float(os.environ.get("MOTIF_DIFF_WATCHDOG_S", "120")),
+                                      exit=True)
     try:
         if transformed:
             configure_agent_fifo(True)
@@ -117,9 +125,10 @@ def run_once(program: Program, transformed: bool) -> Dict[str, Any]:
         finally:
             rt.configure(False)
             configure_agent_fifo(old["enabled"], old["timeout_s"], old["on_timeout"])
-        return {"value": value, "log": log, "error": error, "calls": env.calls,
+        return {"value": value, "log": log, "error": error, "calls": env.calls, "state": state, "service_calls": env.service_calls,
                 "effects": env.effects, "history": env.history(), "ops": _ops(store)}
     finally:
+        faulthandler.cancel_dump_traceback_later()
         recorder.uninstall()
         env.wf.close_sync()
         store.close()
@@ -131,6 +140,8 @@ def differences(program: Program) -> List[str]:
     sequential = run_once(program, transformed=False)
     runtime = run_once(program, transformed=True)
     found: List[str] = []
+    if program.loop:
+        return _loop_differences(sequential, runtime)
     if sequential["error"] != runtime["error"]:
         found.append(f"error: {sequential['error']} != {runtime['error']}")
     if sequential["error"] is None:
@@ -159,6 +170,44 @@ def _after_failure(sequential: Dict[str, Any], runtime: Dict[str, Any]) -> List[
             found.append(f"a call after the failure was left running: {later}")
     if sequential["effects"] != runtime["effects"]:
         found.append(f"effects after a failure: {sequential['effects']} != {runtime['effects']}")
+    for agent in AGENTS:
+        mine, theirs = sequential["history"][agent], runtime["history"][agent]
+        if theirs[:len(mine)] != mine:
+            found.append(f"history of {agent} is not an extension of the sequential one")
+        done = sequential["calls"][agent]
+        if runtime["calls"][agent][:len(done)] != done:
+            found.append(f"calls of {agent} differ before the failure")
+    return found
+
+
+def _loop_differences(sequential: Dict[str, Any], runtime: Dict[str, Any]) -> List[str]:
+    """A loop's iterations overlap, so the ops are not in the order of a sequential run: what must
+    be equal is the outcome (value, the reductions in ``log`` and ``STATE``, effects, each agent's
+    calls and history) and the ops as a set.  After a failure the runtime may have started more
+    calls of later iterations (they were already running), so calls and histories may extend the
+    sequential ones; the reductions of the iterations before the failure, and of the failing one up
+    to it, and the effects, must be exactly the sequential ones."""
+    found: List[str] = []
+    if sequential["error"] != runtime["error"]:
+        found.append(f"error: {sequential['error']} != {runtime['error']}")
+    for key in ("log", "state", "effects"):
+        if sequential[key] != runtime[key]:
+            found.append(f"{key}: {sequential[key]!r} != {runtime[key]!r}")
+    if sequential["error"] is None:
+        for key in ("value", "calls", "history", "service_calls"):
+            if sequential[key] != runtime[key]:
+                found.append(f"{key}: {sequential[key]!r} != {runtime[key]!r}")
+        seq_ops = sorted(o[:3] for o in sequential["ops"])
+        run_ops = sorted(o[:3] for o in runtime["ops"])
+        if seq_ops != run_ops:
+            found.append(f"ops: {seq_ops} != {run_ops}")
+        return found
+    for later in runtime["ops"]:
+        if later[2] == "running":
+            found.append(f"a call was left running after the failure: {later}")
+    for service, done in sequential["service_calls"].items():
+        if runtime["service_calls"][service][:len(done)] != done:
+            found.append(f"calls of the service {service} differ before the failure")
     for agent in AGENTS:
         mine, theirs = sequential["history"][agent], runtime["history"][agent]
         if theirs[:len(mine)] != mine:

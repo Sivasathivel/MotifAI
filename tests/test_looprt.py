@@ -413,3 +413,54 @@ def test_calls_to_each_agent_come_in_iteration_order(plan, delays):
     for k, name in enumerate(agents):
         expected = [f"m{i}" for i in range(len(plan)) if plan[i][k]]
         assert [m.content for m in wf.get_history(name) if m.role == "user"] == expected
+
+
+# -- cancellation of a call that was queued behind a failing one ------------------------------------
+def test_a_later_iterations_queued_call_is_cancelled_when_an_earlier_iteration_fails():
+    wf, log = make(["A", "B"], delay=0.2, fail=("A",))
+    # iteration 0 calls A (slow, then fails); iteration 1 queues its call to A behind it
+
+    def body(item, ctx):
+        ctx.issue(1, wf, "send", "content", ("A", f"m{item}"), {})
+    with pytest.raises(RuntimeError, match="A failed"):
+        rt.loop([0, 1, 2], body, [site(1, "agent", "A")])
+    assert [e for e in log.events if e[0] == "start"] == [("start", "A#1")]
+
+
+def test_a_read_of_another_agents_notes_waits_for_that_agents_call_in_flight():
+    wf, log = make(["A", "B"], delay=0.2, memory=memory_config())
+    order = []
+
+    def body(item, ctx):
+        if item == 0:
+            ctx.issue(1, wf, "send", "content", ("B", "b0"), {})
+            order.append("b0 done")
+        else:
+            order.append("a1 asks")
+            ctx.issue(2, wf, "send", "content", ("A", "a1"), {"refs": ["B"]})
+            order.append("a1 done")
+    rt.loop([0, 1], body, [site(1, "agent", "B"), site(2, "agent", "A", reads=True)])
+    events = [(e[0], e[1]) for e in log.events]
+    assert events.index(("end", "B#1")) < events.index(("start", "A#1"))
+    assert order.index("b0 done") < order.index("a1 done")
+
+
+def test_a_graph_search_agent_waits_for_every_earlier_iteration_to_finish():
+    from motif_ai import MaintenanceConfig, MemoryConfig
+    graph = MemoryConfig(durable=False, require_vectors=False, min_similarity=None, ledger_tokens=0,
+                         search_scope="graph", maintenance=MaintenanceConfig(enabled=False))
+    wf, log = make(["A", "B"], delay=0.05, memory=graph)
+    done = []
+
+    def body(item, ctx):
+        if item == 0:
+            time.sleep(0.2)                                  # the first iteration is slow
+            ctx.issue(1, wf, "send", "content", ("B", "slow"), {})
+            done.append(0)
+        else:
+            ctx.issue(1, wf, "send", "content", ("A", f"fast{item}"), {})     # reads everything
+            done.append(item)
+    rt.loop([0, 1, 2], body, [site(1, "agent", "B"), site(1, "agent", "A")])
+    assert done == [0, 1, 2]
+    names = [(e[0], e[1]) for e in log.events]
+    assert names.index(("end", "B#1")) < names.index(("start", "A#1"))

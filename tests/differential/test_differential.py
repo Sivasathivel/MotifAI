@@ -13,7 +13,7 @@ import pytest
 from hypothesis import HealthCheck, Phase, given, settings
 
 from .diff_harness import differences
-from .diff_programs import programs
+from .diff_programs import loop_programs, programs
 
 pytestmark = pytest.mark.differential
 
@@ -35,5 +35,19 @@ def test_runtime_equals_sequential(program):
 @SETTINGS
 @given(programs(fail=True))
 def test_failures_follow_the_fail_fast_rules(program):
+    found = differences(program)
+    assert not found, "\n".join(found) + "\n--- program ---\n" + program.source
+
+
+@SETTINGS
+@given(loop_programs(fail=False))
+def test_loops_equal_sequential(program):
+    found = differences(program)
+    assert not found, "\n".join(found) + "\n--- program ---\n" + program.source
+
+
+@SETTINGS
+@given(loop_programs(fail=True))
+def test_a_failing_iteration_follows_the_fail_fast_rules(program):
     found = differences(program)
     assert not found, "\n".join(found) + "\n--- program ---\n" + program.source

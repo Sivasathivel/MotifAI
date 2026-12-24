@@ -407,9 +407,9 @@ class _Loop:
         def reduce(path: Tuple[str, ...], kind: str, line: int, nodes: List[ast.AST],
                    stmt: ast.AST) -> None:
             known = reductions.get(path)
-            if known and known[0] != kind:
+            if known and known[0] != kind and {known[0], kind} != {"append", "concat"}:
                 raise _Refuse(f"{_text(path)} is changed in two ways ({known[0]} and {kind})")
-            reductions[path] = (kind, line)
+            reductions.setdefault(path, (kind, line))
             self.report.reductions.append(Reduction(line, kind, _text(path), stmt))
             for n in nodes:
                 own.update(id(m) for m in ast.walk(n))

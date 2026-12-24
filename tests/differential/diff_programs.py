@@ -25,6 +25,7 @@ class Program:
     fails: bool
     seed: int
     window: int
+    loop: bool = False                  # a program built around a ``for`` loop (Tier S2)
 
 
 def _expr(draw, names: List[str], inject: List[bool]) -> str:
@@ -151,3 +152,150 @@ def programs(draw, fail: bool = False) -> Program:
     source = "def run(wf, log):\n" + "\n".join(line for block in blocks for line in block) + "\n" + lines[0] + "\n"
     return Program(source=source, fails=MARK in source,
                    seed=draw(st.integers(0, 10 ** 6)), window=draw(st.integers(1, 8)))
+
+
+# -- loops (Tier S2) -------------------------------------------------------------------------------
+ITEMS = ("alpha", "b", "gamma", "dd", "epsilon", "f")
+
+
+@st.composite
+def loop_programs(draw, fail: bool = False) -> Program:
+    """``def run(wf, log)`` with one ``for`` loop: independent iterations (pipelines of calls to
+    named and computed agents, services with and without effects, conditionals, ``continue``, an
+    inner loop, reads of other agents' notes) writing only reductions (``log``, ``STATE``), and,
+    now and then, a loop that must stay sequential (an accumulator carried from one iteration to
+    the next, a counter, a read of the history).  ``fail`` puts a failure in one iteration."""
+    count = draw(st.integers(2, 5))
+    item_var = draw(st.booleans())
+    items = list(ITEMS[:count])
+    iterable = f"enumerate({items!r})" if item_var else f"range({count})"
+    target = "i, item" if item_var else "i"
+    pre = draw(st.booleans())
+    lines: List[str] = []
+    slots: List[str] = []                              # the arguments, so one can be made to fail
+    names: List[str] = []
+    variant = draw(st.sampled_from(["plain"] * 8 + ["carried", "counter", "history", "readlog"]))
+
+    def token(expr: str) -> str:
+        slots.append(expr)
+        return f"@@{len(slots) - 1}@@"
+
+    def expr() -> str:
+        options = [lambda: repr(f"t{draw(st.integers(0, 9))}"), lambda: "str(i)",
+                   lambda: f"f'{{i}}-{draw(st.integers(0, 3))}'"]
+        if item_var:
+            options += [lambda: "item", lambda: "item.upper()"]
+        if pre:
+            options += [lambda: "pre", lambda: "pre[:5]"]
+        if names:
+            name = draw(st.sampled_from(names))
+            options += [lambda: name, lambda: f"{name} + '-y'", lambda: f"{name}[:6]"]
+        return draw(st.sampled_from(options))()
+
+    def agent() -> str:
+        if draw(st.integers(0, 3)) == 0:
+            return f'"ABC"[{"len(item)" if item_var and draw(st.booleans()) else "i"} % 3]'
+        return repr(draw(st.sampled_from(AGENTS)))
+
+    def sent() -> str:
+        refs = ""
+        if draw(st.integers(0, 5)) == 0:
+            refs = f", refs=[{draw(st.sampled_from(AGENTS))!r}]"
+        return f"wf.send({agent()}, {token(expr())}{refs})"
+
+    def service() -> str:
+        name = draw(st.sampled_from(("pure", "pure", "eff", "eff", "eff", "boom")))
+        return f"wf.call({name!r}, {token(expr())})"
+
+    def reduction(indent: str) -> str:
+        kind = draw(st.sampled_from(["append", "append", "extend", "concat", "item"]))
+        value = expr()
+        if kind == "append":
+            return f"{indent}log.append({value})"
+        if kind == "extend":
+            return f"{indent}log += [{value}]"
+        if kind == "concat":
+            return f"{indent}STATE['k'] = STATE['k'] + [{value}]"
+        return f"{indent}STATE['d'][str(i)] = {value}"
+
+    def statement(indent: str, depth: int) -> List[str]:
+        kind = draw(st.sampled_from(
+            ["send"] * 6 + ["call"] * 4 + ["reduce"] * 5 + ["unassigned"] * 2
+            + (["if", "continue", "inner", "try"] * 1 if depth == 0 else [])))
+        if kind == "send":
+            name = f"b{len(names)}"
+            line = f"{indent}{name} = {sent()}.content"
+            names.append(name)
+            return [line]
+        if kind == "call":
+            name = f"b{len(names)}"
+            line = f"{indent}{name} = {service()}"
+            names.append(name)
+            return [line]
+        if kind == "unassigned":
+            return [f"{indent}{sent() if draw(st.booleans()) else service()}"]
+        if kind == "reduce":
+            return [reduction(indent)]
+        if kind == "if":
+            before = list(names)
+            test = f"len({expr()}) % 2 == 0"
+            body = statement(indent + "    ", 1)
+            other = statement(indent + "    ", 1)
+            names[:] = before                              # a name set on one path only is unsafe
+            return [f"{indent}if {test}:", *body, f"{indent}else:", *other]
+        if kind == "continue":
+            return [f"{indent}if len({expr()}) % 3 == 0:", f"{indent}    continue"]
+        if kind == "inner":
+            before = list(names)
+            body = f"{indent}    log.append({sent()}.content)"
+            names[:] = before
+            return [f"{indent}for _ in range({draw(st.integers(1, 2))}):", body]
+        if kind == "try":
+            return [f"{indent}try:", f"{indent}    {service()}", f"{indent}except RuntimeError:",
+                    f"{indent}    log.append('caught')"]
+        return [f"{indent}log.append('noop')"]
+
+    body: List[str] = []
+    if variant == "carried":
+        body.append("        acc = acc + str(i)")
+    for _ in range(draw(st.integers(1, 5))):
+        body.extend(statement("        ", 0))
+    if variant == "carried":
+        body.append(f"        log.append(wf.send('A', 'k' + acc).content)")
+    elif variant == "counter":
+        body.append("        total += 1")
+    elif variant == "history":
+        body.append("        log.append(len(wf.get_history('A')))")
+    elif variant == "readlog":
+        body.append("        log.append(len(log))")
+    lines.append("def run(wf, log):")
+    if pre:
+        lines.append("    pre = wf.send('C', 't0').content")
+    if variant == "carried":
+        lines.append("    acc = ''")
+    if variant == "counter":
+        lines.append("    total = 0")
+    lazy = not item_var and draw(st.integers(0, 7)) == 0       # a generator with a side effect
+    if lazy:
+        lines.append("    def produce(n):")
+        lines.append("        for k in range(n):")
+        lines.append("            log.append(f'made {k}')")
+        lines.append("            yield k")
+        iterable = f"produce({count})"
+    lines.append(f"    for {target} in {iterable}:")
+    lines.extend(body)
+    if draw(st.booleans()):
+        lines.append("    log.append(len(wf.get_history('A')))")
+    if draw(st.booleans()):
+        lines.append("    post = wf.send('B', 'tend').content")
+        lines.append("    log.append(post)")
+    lines.append(f"    return log, [{'pre' if pre else ''}]")
+    text = "\n".join(lines) + "\n"
+    fail_at = draw(st.integers(0, count - 1)) if fail and slots else -1
+    chosen = draw(st.integers(0, len(slots) - 1)) if fail_at >= 0 else -1
+    for index, original in enumerate(slots):
+        replacement = (f"('{MARK}-{fail_at}' if i == {fail_at} else {original})"
+                       if index == chosen else original)
+        text = text.replace(f"@@{index}@@", replacement)
+    return Program(source=text, fails=chosen >= 0, seed=draw(st.integers(0, 10 ** 6)),
+                   window=draw(st.integers(1, 8)), loop=True)

@@ -244,13 +244,20 @@ def test_a_reduction_target_that_is_also_the_iterable_is_refused():
         """, "iterates")
 
 
-def test_two_kinds_of_change_to_one_target_are_refused():
+def test_two_kinds_of_change_to_one_target_are_refused_but_append_and_extend_mix():
     refused("""
         for item in items:
             r = self.send("A", item).content
             results.append(r)
-            results += [r]
+            results[0] = r
         """, "two ways")
+    lp = loops("""
+        for item in items:
+            r = self.send("A", item).content
+            results.append(r)
+            results += [r]
+        """)
+    assert lp.eligible and sorted(x.kind for x in lp.reductions) == ["append", "concat"]
 
 
 def test_a_state_path_read_next_to_a_reduction_is_refused_but_another_key_is_fine():

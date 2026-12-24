@@ -1,0 +1,1567 @@
+{
+  "benchmark": "BM-05",
+  "created": "20261224T042304Z",
+  "metadata": {
+    "commit": "7710151215340a7f725a3e4e76bcb767f80da1bc",
+    "dependencies": [
+      "Jinja2==3.1.6",
+      "MarkupSafe==3.0.3",
+      "PyJWT==2.12.1",
+      "PyYAML==6.0.3",
+      "Pygments==2.19.2",
+      "annotated-types==0.7.0",
+      "anyio==4.12.1",
+      "apsw==3.54.1.0",
+      "astroid==4.4.1",
+      "attrs==26.1.0",
+      "build==1.4.0",
+      "certifi==2026.2.25",
+      "cffi==2.0.0",
+      "charset-normalizer==3.4.6",
+      "choreo-mini==0.2.0",
+      "click==8.5.1",
+      "cryptography==48.0.0",
+      "dill==0.4.1",
+      "docutils==0.22.4",
+      "fastembed==0.9.1",
+      "filelock==4.3.2",
+      "flatbuffers==25.12.19",
+      "fsspec==2026.9.0",
+      "googleapis-common-protos==1.76.0",
+      "grpcio==1.86.0",
+      "h11==0.16.0",
+      "hf-xet==1.8.0",
+      "httpcore==1.0.9",
+      "httpx-sse==0.4.3",
+      "httpx==0.28.1",
+      "huggingface_hub==1.33.0",
+      "hypothesis==6.177.3",
+      "id==1.6.1",
+      "idna==3.11",
+      "iniconfig==2.3.0",
+      "isort==9.0.2",
+      "jaraco.classes==3.4.0",
+      "jaraco.context==6.1.1",
+      "jaraco.functools==4.4.0",
+      "jsonpatch==1.33",
+      "jsonpointer==3.0.0",
+      "jsonschema-specifications==2025.9.1",
+      "jsonschema==4.26.0",
+      "keyring==25.7.0",
+      "langchain-core==1.2.19",
+      "langgraph-checkpoint==4.0.1",
+      "langgraph-prebuilt==1.0.8",
+      "langgraph-sdk==0.3.11",
+      "langgraph==1.1.2",
+      "langsmith==0.7.18",
+      "loguru==0.7.3",
+      "markdown-it-py==4.0.0",
+      "mccabe==0.7.0",
+      "mcp==1.27.1",
+      "mdurl==0.1.2",
+      "mmh3==5.3.1",
+      "more-itertools==10.8.0",
+      "motif-ai-model-bge-small==0.1.0",
+      "motif-ai==0.3.1",
+      "motif-ai==0.3.1",
+      "mypy_extensions==1.2.0",
+      "nh3==0.3.3",
+      "numpy==2.5.5",
+      "onnxruntime==1.32.0",
+      "opentelemetry-api==1.46.1",
+      "opentelemetry-exporter-http-transport==0.67b1",
+      "opentelemetry-exporter-otlp-common==0.67b1",
+      "opentelemetry-exporter-otlp-proto-common==1.46.1",
+      "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+      "opentelemetry-exporter-otlp-proto-http==1.46.1",
+      "opentelemetry-proto==1.46.1",
+      "opentelemetry-sdk==1.46.1",
+      "opentelemetry-semantic-conventions==0.67b1",
+      "orjson==3.11.7",
+      "ormsgpack==1.12.2",
+      "packaging==26.0",
+      "pillow==13.0.0",
+      "pip==26.1.1",
+      "platformdirs==4.14.10",
+      "pluggy==1.6.0",
+      "protobuf==7.36.2",
+      "py_rust_stemmers==0.1.8",
+      "pycparser==3.0",
+      "pydantic-settings==2.14.1",
+      "pydantic==2.12.5",
+      "pydantic_core==2.41.5",
+      "pylint==4.2.0",
+      "pyproject_hooks==1.2.0",
+      "pytest-asyncio==1.3.0",
+      "pytest==9.0.2",
+      "python-dotenv==1.2.2",
+      "python-multipart==0.0.28",
+      "readme_renderer==44.0",
+      "referencing==0.37.0",
+      "requests-toolbelt==1.0.0",
+      "requests==2.32.5",
+      "rfc3986==2.0.0",
+      "rich==14.3.3",
+      "rpds-py==0.30.0",
+      "sortedcontainers==2.4.0",
+      "sqlite-vec==0.1.9",
+      "sse-starlette==3.4.4",
+      "starlette==1.0.0",
+      "tenacity==9.1.4",
+      "tokenizers==0.23.3",
+      "tomlkit==0.15.3",
+      "tqdm==4.70.1",
+      "twine==6.2.0",
+      "typing-inspection==0.4.2",
+      "typing_extensions==4.15.0",
+      "urllib3==2.6.3",
+      "uuid_utils==0.14.1",
+      "uvicorn==0.46.0",
+      "xxhash==3.6.0",
+      "zstandard==0.25.0"
+    ],
+    "dirty": true,
+    "implementation": "CPython",
+    "machine": "arm64",
+    "python": "3.13.1",
+    "resources": {
+      "cpu_count": 8,
+      "cpu_eff": 8,
+      "cpu_permits": 7,
+      "cpu_quota": null,
+      "cpu_reserve": 1,
+      "cpus_allowed": 8,
+      "memory_bytes": 8589934592,
+      "memory_source": "sysctl hw.memsize",
+      "platform": "darwin",
+      "pressure": null,
+      "schema": 1,
+      "unknown": {
+        "pressure": "not available on macOS"
+      }
+    },
+    "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "tuning": {
+      "cpu_permits": null,
+      "cpu_permits_available": 7,
+      "embedder_threads": null,
+      "load_average_1_5_15": [
+        2.1,
+        3.08,
+        3.69
+      ],
+      "runtime_plan": {
+        "busy_cpus_deducted": 2,
+        "cpu_permits": 5,
+        "embedder_threads": 2,
+        "vector_slots": 2
+      },
+      "vector_search": {
+        "per_store_slots": 4,
+        "slots": null,
+        "timeout_floor": null,
+        "wait": false
+      }
+    }
+  },
+  "parameters": {
+    "cases": [
+      2,
+      4,
+      6,
+      8
+    ],
+    "coverage_floor_percent": 50.0,
+    "model_latency_s": 0.05,
+    "reps": 5,
+    "speedup_floor": 1.5
+  },
+  "runtime": {
+    "available": false,
+    "reason": "runtime executor arrives in milestone M2"
+  },
+  "schema": 1,
+  "summary": {
+    "BM-05 coverage examples % overlapped": {
+      "gate": "min",
+      "limit": 50.0,
+      "unit": "%",
+      "value": 86.66666666666667
+    },
+    "BM-05 coverage generated loop programs % overlapped": {
+      "gate": null,
+      "unit": "%",
+      "value": 75.32894736842105
+    },
+    "BM-05 coverage generated straight-line programs % overlapped": {
+      "gate": null,
+      "unit": "%",
+      "value": 72.42524916943522
+    },
+    "BM-05 customer-ops cases=2 identical results": {
+      "gate": null,
+      "unit": "1=yes",
+      "value": 1.0
+    },
+    "BM-05 customer-ops cases=2 speed-up": {
+      "gate": null,
+      "unit": "x",
+      "value": 1.5134940147736178
+    },
+    "BM-05 customer-ops cases=4 identical results": {
+      "gate": null,
+      "unit": "1=yes",
+      "value": 1.0
+    },
+    "BM-05 customer-ops cases=4 speed-up": {
+      "gate": null,
+      "unit": "x",
+      "value": 1.9769842487049227
+    },
+    "BM-05 customer-ops cases=6 identical results": {
+      "gate": null,
+      "unit": "1=yes",
+      "value": 1.0
+    },
+    "BM-05 customer-ops cases=6 speed-up": {
+      "gate": null,
+      "unit": "x",
+      "value": 2.137488662440605
+    },
+    "BM-05 customer-ops cases=8 identical results": {
+      "gate": null,
+      "unit": "1=yes",
+      "value": 1.0
+    },
+    "BM-05 customer-ops cases=8 speed-up": {
+      "gate": "min",
+      "limit": 1.5,
+      "unit": "x",
+      "value": 2.269033787873843
+    },
+    "BM-05 customer-ops plain cases=2 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 330.28904208913445
+    },
+    "BM-05 customer-ops plain cases=4 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 644.4565840065479
+    },
+    "BM-05 customer-ops plain cases=6 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 1028.138458961621
+    },
+    "BM-05 customer-ops plain cases=8 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 1342.070708051324
+    },
+    "BM-05 customer-ops runtime cases=2 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 218.22949999477714
+    },
+    "BM-05 customer-ops runtime cases=4 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 325.9796249913052
+    },
+    "BM-05 customer-ops runtime cases=6 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 481.00299993529916
+    },
+    "BM-05 customer-ops runtime cases=8 wall p50": {
+      "gate": null,
+      "unit": "ms",
+      "value": 591.4723329478875
+    }
+  },
+  "title": "Inference coverage and speed-up",
+  "variants": {
+    "comparison": {
+      "2": {
+        "identical": true,
+        "speedup": 1.5134940147736178
+      },
+      "4": {
+        "identical": true,
+        "speedup": 1.9769842487049227
+      },
+      "6": {
+        "identical": true,
+        "speedup": 2.137488662440605
+      },
+      "8": {
+        "identical": true,
+        "speedup": 2.269033787873843
+      }
+    },
+    "coverage": {
+      "examples": {
+        "early": 8,
+        "files": 6,
+        "in_loops": 5,
+        "per_file": {
+          "examples/cusma_negotiation.py": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "examples/customer_ops_observability.py": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "examples/customer_ops_url.py": {
+            "early": 2,
+            "in_loops": 5,
+            "sites": 7
+          },
+          "examples/llm_pool_scheduling.py": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "examples/marl_huf_experiment.py": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "examples/multi_agent_debate.py": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 2
+          }
+        },
+        "percent": 86.66666666666667,
+        "sites": 15
+      },
+      "generated loop programs": {
+        "early": 84,
+        "files": 100,
+        "in_loops": 145,
+        "per_file": {
+          "p0": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p1": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p10": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p11": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p12": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p13": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p14": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p15": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p16": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p17": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p18": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p19": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p2": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p20": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p21": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p22": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p23": {
+            "early": 1,
+            "in_loops": 2,
+            "sites": 3
+          },
+          "p24": {
+            "early": 1,
+            "in_loops": 2,
+            "sites": 3
+          },
+          "p25": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p26": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p27": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p28": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p29": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p3": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p30": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p31": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p32": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p33": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p34": {
+            "early": 0,
+            "in_loops": 2,
+            "sites": 2
+          },
+          "p35": {
+            "early": 0,
+            "in_loops": 2,
+            "sites": 2
+          },
+          "p36": {
+            "early": 0,
+            "in_loops": 3,
+            "sites": 3
+          },
+          "p37": {
+            "early": 0,
+            "in_loops": 3,
+            "sites": 3
+          },
+          "p38": {
+            "early": 0,
+            "in_loops": 3,
+            "sites": 3
+          },
+          "p39": {
+            "early": 2,
+            "in_loops": 1,
+            "sites": 3
+          },
+          "p4": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 7
+          },
+          "p40": {
+            "early": 2,
+            "in_loops": 1,
+            "sites": 3
+          },
+          "p41": {
+            "early": 0,
+            "in_loops": 3,
+            "sites": 3
+          },
+          "p42": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p43": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p44": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p45": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p46": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p47": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p48": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p49": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p5": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p50": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p51": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p52": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p53": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p54": {
+            "early": 0,
+            "in_loops": 1,
+            "sites": 1
+          },
+          "p55": {
+            "early": 0,
+            "in_loops": 3,
+            "sites": 3
+          },
+          "p56": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p57": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p58": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p59": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p6": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p60": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p61": {
+            "early": 0,
+            "in_loops": 4,
+            "sites": 4
+          },
+          "p62": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p63": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p64": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p65": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p66": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p67": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p68": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p69": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p7": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p70": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p71": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p72": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p73": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p74": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p75": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p76": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p77": {
+            "early": 1,
+            "in_loops": 2,
+            "sites": 3
+          },
+          "p78": {
+            "early": 0,
+            "in_loops": 2,
+            "sites": 2
+          },
+          "p79": {
+            "early": 0,
+            "in_loops": 2,
+            "sites": 2
+          },
+          "p8": {
+            "early": 1,
+            "in_loops": 3,
+            "sites": 4
+          },
+          "p80": {
+            "early": 0,
+            "in_loops": 2,
+            "sites": 2
+          },
+          "p81": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p82": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p83": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p84": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p85": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p86": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p87": {
+            "early": 2,
+            "in_loops": 4,
+            "sites": 6
+          },
+          "p88": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p89": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p9": {
+            "early": 1,
+            "in_loops": 1,
+            "sites": 2
+          },
+          "p90": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p91": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p92": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p93": {
+            "early": 2,
+            "in_loops": 2,
+            "sites": 4
+          },
+          "p94": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p95": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p96": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p97": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p98": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p99": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          }
+        },
+        "percent": 75.32894736842105,
+        "sites": 304
+      },
+      "generated straight-line programs": {
+        "early": 212,
+        "files": 100,
+        "in_loops": 6,
+        "per_file": {
+          "p0": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p1": {
+            "early": 5,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p10": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p11": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p12": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p13": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p14": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p15": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p16": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p17": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p18": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p19": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p2": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p20": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p21": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p22": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p23": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p24": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p25": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p26": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p27": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p28": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p29": {
+            "early": 0,
+            "in_loops": 0,
+            "sites": 0
+          },
+          "p3": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p30": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p31": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p32": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p33": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p34": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p35": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p36": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p37": {
+            "early": 4,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p38": {
+            "early": 4,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p39": {
+            "early": 4,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p4": {
+            "early": 2,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p40": {
+            "early": 4,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p41": {
+            "early": 4,
+            "in_loops": 1,
+            "sites": 6
+          },
+          "p42": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p43": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p44": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p45": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p46": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p47": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p48": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p49": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p5": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p50": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p51": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p52": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p53": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p54": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p55": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p56": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p57": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p58": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p59": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p6": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p60": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p61": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p62": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p63": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p64": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p65": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p66": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 6
+          },
+          "p67": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p68": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p69": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p7": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p70": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p71": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p72": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p73": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 2
+          },
+          "p74": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p75": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p76": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p77": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p78": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p79": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p8": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p80": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p81": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p82": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p83": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 4
+          },
+          "p84": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p85": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p86": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p87": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p88": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p89": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p9": {
+            "early": 4,
+            "in_loops": 0,
+            "sites": 5
+          },
+          "p90": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p91": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p92": {
+            "early": 1,
+            "in_loops": 0,
+            "sites": 1
+          },
+          "p93": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p94": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p95": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p96": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p97": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p98": {
+            "early": 2,
+            "in_loops": 0,
+            "sites": 3
+          },
+          "p99": {
+            "early": 3,
+            "in_loops": 0,
+            "sites": 7
+          }
+        },
+        "percent": 72.42524916943522,
+        "sites": 301
+      }
+    },
+    "plain": {
+      "2": {
+        "cpu_s_per_rep": [
+          0.0015729999999999356,
+          0.0011430000000000051,
+          0.0019320000000000448,
+          0.0016599999999999948,
+          0.001615000000000033
+        ],
+        "wall_ms": {
+          "max_ms": 331.73887501470745,
+          "mean_ms": 327.8732000151649,
+          "min_ms": 321.8805829528719,
+          "n": 5,
+          "p50_ms": 330.28904208913445,
+          "p95_ms": 331.73887501470745,
+          "p99_ms": 331.73887501470745
+        },
+        "wall_s_per_rep": [
+          0.3218805829528719,
+          0.3310874169692397,
+          0.324370083049871,
+          0.33173887501470745,
+          0.33028904208913445
+        ]
+      },
+      "4": {
+        "cpu_s_per_rep": [
+          0.003062000000000009,
+          0.0022849999999999815,
+          0.002623000000000042,
+          0.002438999999999969,
+          0.0034929999999999684
+        ],
+        "wall_ms": {
+          "max_ms": 652.9021250316873,
+          "mean_ms": 645.2094170032069,
+          "min_ms": 637.2062499867752,
+          "n": 5,
+          "p50_ms": 644.4565840065479,
+          "p95_ms": 652.9021250316873,
+          "p99_ms": 652.9021250316873
+        },
+        "wall_s_per_rep": [
+          0.6372062499867752,
+          0.6519040419952944,
+          0.6444565840065479,
+          0.6529021250316873,
+          0.6395780839957297
+        ]
+      },
+      "6": {
+        "cpu_s_per_rep": [
+          0.004244999999999943,
+          0.00498299999999996,
+          0.0043799999999999395,
+          0.0041520000000000445,
+          0.0049560000000000715
+        ],
+        "wall_ms": {
+          "max_ms": 1036.41062497627,
+          "mean_ms": 1026.4380000298843,
+          "min_ms": 1016.6861250763759,
+          "n": 5,
+          "p50_ms": 1028.138458961621,
+          "p95_ms": 1036.41062497627,
+          "p99_ms": 1036.41062497627
+        },
+        "wall_s_per_rep": [
+          1.03641062497627,
+          1.0188202910358086,
+          1.016686125076376,
+          1.032134500099346,
+          1.028138458961621
+        ]
+      },
+      "8": {
+        "cpu_s_per_rep": [
+          0.007262999999999908,
+          0.007561999999999958,
+          0.006585000000000063,
+          0.006052000000000168,
+          0.005675000000000097
+        ],
+        "wall_ms": {
+          "max_ms": 1354.1509999195114,
+          "mean_ms": 1339.8450918262824,
+          "min_ms": 1320.324584026821,
+          "n": 5,
+          "p50_ms": 1342.070708051324,
+          "p95_ms": 1354.1509999195114,
+          "p99_ms": 1354.1509999195114
+        },
+        "wall_s_per_rep": [
+          1.320324584026821,
+          1.3541509999195114,
+          1.333500917069614,
+          1.342070708051324,
+          1.349178250064142
+        ]
+      }
+    },
+    "runtime": {
+      "2": {
+        "cpu_s_per_rep": [
+          0.01400200000000007,
+          0.0024380000000000512,
+          0.0032450000000000534,
+          0.0016570000000000196,
+          0.0031050000000000244
+        ],
+        "wall_ms": {
+          "max_ms": 226.01108404342085,
+          "mean_ms": 219.3359584081918,
+          "min_ms": 216.7583330301568,
+          "n": 5,
+          "p50_ms": 218.22949999477714,
+          "p95_ms": 226.01108404342085,
+          "p99_ms": 226.01108404342085
+        },
+        "wall_s_per_rep": [
+          0.22601108404342085,
+          0.21863795793615282,
+          0.2167583330301568,
+          0.21822949999477714,
+          0.2170429170364514
+        ]
+      },
+      "4": {
+        "cpu_s_per_rep": [
+          0.005761999999999934,
+          0.005523999999999973,
+          0.0044840000000000435,
+          0.006225999999999954,
+          0.0043360000000000065
+        ],
+        "wall_ms": {
+          "max_ms": 332.6167919440195,
+          "mean_ms": 324.70120838843286,
+          "min_ms": 317.43458402343094,
+          "n": 5,
+          "p50_ms": 325.9796249913052,
+          "p95_ms": 332.6167919440195,
+          "p99_ms": 332.6167919440195
+        },
+        "wall_s_per_rep": [
+          0.32098795799538493,
+          0.32648708298802376,
+          0.31743458402343094,
+          0.3259796249913052,
+          0.3326167919440195
+        ]
+      },
+      "6": {
+        "cpu_s_per_rep": [
+          0.009618000000000015,
+          0.009904000000000024,
+          0.011372000000000049,
+          0.00921800000000006,
+          0.009730000000000016
+        ],
+        "wall_ms": {
+          "max_ms": 490.71116698905826,
+          "mean_ms": 481.2528081703931,
+          "min_ms": 473.0257079936564,
+          "n": 5,
+          "p50_ms": 481.00299993529916,
+          "p95_ms": 490.71116698905826,
+          "p99_ms": 490.71116698905826
+        },
+        "wall_s_per_rep": [
+          0.48100299993529916,
+          0.473913999972865,
+          0.48761016596108675,
+          0.49071116698905826,
+          0.4730257079936564
+        ]
+      },
+      "8": {
+        "cpu_s_per_rep": [
+          0.014100000000000001,
+          0.009511999999999965,
+          0.013041999999999998,
+          0.014040000000000052,
+          0.016104000000000118
+        ],
+        "wall_ms": {
+          "max_ms": 599.6322919381782,
+          "mean_ms": 593.089808174409,
+          "min_ms": 586.5534580079839,
+          "n": 5,
+          "p50_ms": 591.4723329478875,
+          "p95_ms": 599.6322919381782,
+          "p99_ms": 599.6322919381782
+        },
+        "wall_s_per_rep": [
+          0.5914723329478875,
+          0.5865534580079839,
+          0.5906107079936191,
+          0.5971802499843761,
+          0.5996322919381782
+        ]
+      }
+    }
+  }
+}
