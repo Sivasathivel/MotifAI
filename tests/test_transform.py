@@ -186,7 +186,7 @@ def test_unmodelled_calls_are_not_rewritten():
     def f(a):
         a.send_async("p", "q")
         x = a.stream("p", "q")
-        for i in range(2):
+        if x:
             y = a.send("p", "q")
         print(a.send("p", "q"))
         return x

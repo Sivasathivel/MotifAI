@@ -469,3 +469,22 @@ def loop(items: Any, body: Any, sites: Any = ()) -> None:
     may, else in order (``runtime/looprt.py``)."""
     from motif_ai.runtime import looprt
     looprt.run(items, body, sites)
+
+
+def reduce_iadd(target: Any, value: Any) -> None:
+    """``target += value`` for a loop reduction: in place, as ``+=`` is for a list.  A target that
+    cannot be updated in place cannot be committed later, so it is an error, not a guess."""
+    method = getattr(type(target), "__iadd__", None)
+    if method is None or method(target, value) is not target:
+        raise TypeError(f"a loop reduction `+=` needs a target that is updated in place "
+                        f"(a list), got {type(target).__name__}")
+
+
+def reduce_concat(container: Any, key: Any, value: Any) -> None:
+    """``container[key] = container[key] + value``, at commit time."""
+    container[key] = container[key] + value
+
+
+def reduce_setitem(container: Any, key: Any, value: Any) -> None:
+    """``container[key] = value``, at commit time."""
+    container[key] = value

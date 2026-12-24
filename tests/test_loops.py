@@ -349,3 +349,55 @@ def test_to_dict_is_json_ready():
             results.append(self.send("A", item).content)
         """)
     json.dumps(lp.to_dict())
+
+
+# -- what the rewrite needs (3c) --------------------------------------------------------------------
+def test_a_reduction_used_as_a_value_is_refused():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            if results.append(r):
+                pass
+        """, "used as a value")
+
+
+@pytest.mark.parametrize("text", ["super().go()", "x = __class__"])
+def test_names_that_do_not_work_in_a_nested_function_are_refused(text):
+    lp = loops(f"""
+        for item in items:
+            self.send("A", item)
+            {text}
+        """)
+    assert not lp.eligible and ("super()" in lp.reason or "__class__" in lp.reason)
+
+
+def test_a_chained_assignment_to_shared_values_is_refused():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            results[0] = results[1] = r
+        """, "chained assignment")
+
+
+def test_concatenation_into_a_different_key_is_not_a_concat_reduction():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            self.state[item] = self.state[item + 1] + [r]
+        """, "read at line")
+
+
+def test_an_annotated_assignment_to_a_shared_value_is_refused():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            self.state["a"]: list = [r]
+        """, "annotation")
+
+
+def test_sites_are_numbered_in_the_order_they_run():
+    lp = loops("""
+        for item in items:
+            results.append(self.send("A", self.send("B", item).content).content)
+        """)
+    assert [(s.position, s.target) for s in lp.sites] == [(1, "B"), (2, "A")]

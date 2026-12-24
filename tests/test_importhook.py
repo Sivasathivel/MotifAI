@@ -82,7 +82,8 @@ def test_transformed_code_is_cached_by_source(tmp_path):
 def test_unchanged_code_is_compiled_as_written(tmp_path):
     compiler = Compiler(str(tmp_path / "cache"))
     code = compiler.code_for(str(tmp_path / "m.py"), b"x = 1\n")
-    assert compiler.counts == {"transformed": 0, "unchanged": 1, "failed": 0, "cached": 0}
+    assert compiler.counts == {"transformed": 0, "unchanged": 1, "failed": 0, "cached": 0,
+                               "loop_modules": 0}
     ns = {}
     exec(code, ns)
     assert ns["x"] == 1 and "__motif_rt__" not in ns
@@ -323,3 +324,15 @@ def test_the_hook_is_gone_after_a_run(tmp_path):
     assert int(inside) == int(outside) + 1                          # ours is there during the run
     from motif_ai.runtime import launcher
     assert launcher._hook is None
+
+
+def test_a_module_with_a_loop_that_may_overlap_is_counted_and_cached(tmp_path):
+    source = (b"def run(wf, items, results):\n    for item in items:\n"
+              b"        results.append(wf.send('A', item).content)\n")
+    compiler = Compiler(str(tmp_path / "cache"))
+    path = str(tmp_path / "app.py")
+    compiler.code_for(path, source)
+    assert compiler.counts["loop_modules"] == 1 and compiler.counts["transformed"] == 1
+    again = Compiler(str(tmp_path / "cache"))
+    again.code_for(path, source)
+    assert again.counts["cached"] == 1 and again.counts["loop_modules"] == 1

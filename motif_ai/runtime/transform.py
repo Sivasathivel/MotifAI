@@ -20,6 +20,7 @@ to start early are left as they are.
 from __future__ import annotations
 
 import ast
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -39,11 +40,13 @@ class TransformResult:
     report: ModuleReport = field(default_factory=lambda: ModuleReport(path=""))
     functions: int = 0                    # functions rewritten
     issued: int = 0                       # calls now started early
+    loops: int = 0                        # loops whose iterations may now overlap
+    loop_errors: List[str] = field(default_factory=list)   # loops left as written, and why
     error: str = ""
 
     @property
     def changed(self) -> bool:
-        return self.functions > 0
+        return self.functions > 0 or self.loops > 0
 
     def text(self) -> str:
         """The rewritten source (for tests and debugging; line numbers are not preserved here)."""
@@ -107,8 +110,9 @@ def _issue(stmt: ast.Assign, method: str, attribute: Optional[str],
     stmt.value = _loc(new, value)
 
 
-def _rewrite(function: FunctionReport) -> None:
+def _rewrite(function: FunctionReport, result: Optional["TransformResult"] = None) -> None:
     node, plan = function.node, function.plan
+    loops = {lp.index: lp for lp in function.loops if lp.eligible and lp.index >= 0}
     body: List[ast.stmt] = []
     for index, stmt in enumerate(node.body):
         for name in plan.waits.get(index, []):
@@ -118,13 +122,155 @@ def _rewrite(function: FunctionReport) -> None:
         site = plan.issues.get(index)
         if site is not None:
             _issue(stmt, site.method, site.attribute, plan.deps.get(index))
+        loop = loops.get(index)
+        if loop is not None:
+            try:
+                body.extend(_loop(loop, node))
+                if result is not None:
+                    result.loops += 1
+                continue
+            except Exception as exc:                        # noqa: BLE001
+                if result is not None:                      # this loop runs as written
+                    result.loop_errors.append(f"line {loop.line}: {type(exc).__name__}: {exc}")
         body.append(stmt)
     last = node.body[-1]
     for name in plan.end_waits:
         waiting = _wait(name, last)
         waiting.lineno = waiting.end_lineno = node.end_lineno or last.lineno
         body.append(waiting)
-    node.body = _bracket(node, body)
+    node.body = _bracket(node, body) if plan else body
+
+
+# -- Tier S2: a loop whose iterations may overlap -------------------------------------------------
+LOOP_FUNCTION = "__motif_loop_{}"
+ITEM, CTX = "__motif_item__", "__motif_ctx__"
+_TEMPLATE = "def f(a, b):\n    pass\n"
+
+
+def _load(node: ast.AST, like: ast.AST) -> ast.AST:
+    """A copy of an assignment target, as an expression."""
+    new = copy.deepcopy(node)
+    if hasattr(new, "ctx"):
+        new.ctx = ast.Load()
+    return new
+
+
+def _ctx_call(method: str, args: List[ast.expr], like: ast.AST) -> ast.Call:
+    return _loc(ast.Call(
+        func=_loc(ast.Attribute(value=_loc(ast.Name(id=CTX, ctx=ast.Load()), like), attr=method,
+                                ctx=ast.Load()), like),
+        args=args, keywords=[]), like)
+
+
+class _LoopBody(ast.NodeTransformer):
+    """The body of the loop as the body of the generated function: managed calls go through the
+    gate, reductions are handed over to be committed in order, ``continue`` is ``return``."""
+
+    def __init__(self, loop, function: ast.AST) -> None:
+        self.sites = {id(s.node): s for s in loop.sites}
+        self.reductions = {id(r.stmt): r for r in loop.reductions}
+        self.depth = 0
+        self.used: set = set()
+
+    def visit_Call(self, node: ast.Call):
+        self.generic_visit(node)                       # the arguments first (they run first)
+        site = self.sites.get(id(node))
+        if site is None:
+            return node
+        self.used.add(id(node))
+        func = node.func                                # X.send / X.call / X.execute
+        elements = [_loc(ast.Constant(site.position), node), func.value,
+                    _loc(ast.Constant(func.attr), node), _loc(ast.Constant(None), node),
+                    _loc(ast.Tuple(elts=list(node.args), ctx=ast.Load()), node),
+                    _loc(ast.Dict(keys=[k.arg and _loc(ast.Constant(k.arg), node) for k in node.keywords],
+                                  values=[k.value for k in node.keywords]), node)]
+        return _ctx_call("issue", elements, node)
+
+    def _loop(self, node):
+        self.depth += 1
+        try:
+            return self.generic_visit(node)
+        finally:
+            self.depth -= 1
+    visit_For = visit_While = visit_AsyncFor = _loop
+
+    def visit_Continue(self, node: ast.Continue):
+        return _loc(ast.Return(value=None), node) if self.depth == 0 else node
+
+    def _reduction(self, node, build):
+        reduction = self.reductions.get(id(node))
+        if reduction is None:
+            return self.generic_visit(node)
+        self.generic_visit(node)                        # calls inside the expressions
+        self.used.add(id(node))
+        return _loc(ast.Expr(value=build(reduction)), node)
+
+    def visit_Expr(self, node: ast.Expr):                # L.append(e)
+        def build(_):
+            call = node.value
+            return _ctx_call("reduce", [call.func] + list(call.args), node)
+        return self._reduction(node, build)
+
+    def visit_AugAssign(self, node: ast.AugAssign):      # L += [e]
+        return self._reduction(node, lambda _: _ctx_call(
+            "reduce", [_rt("reduce_iadd", node), _load(node.target, node), node.value], node))
+
+    def visit_Assign(self, node: ast.Assign):            # X[k] = X[k] + [e]   and   D[k] = e
+        def build(reduction):
+            target = node.targets[0]
+            if reduction.kind == "concat":
+                value = node.value.right
+                return _ctx_call("reduce", [_rt("reduce_concat", node), target.value, target.slice,
+                                            value], node)
+            return _ctx_call("reduce", [_rt("reduce_setitem", node), target.value, target.slice,
+                                        node.value], node)
+        return self._reduction(node, build)
+
+
+def _place(node: ast.AST, like: ast.AST) -> None:
+    for n in ast.walk(node):
+        if hasattr(n, "lineno"):
+            n.lineno = n.end_lineno = like.lineno
+            n.col_offset = n.end_col_offset = 0
+
+
+def _constant_tuple(values, like: ast.AST) -> ast.Tuple:
+    return _loc(ast.Tuple(elts=[_loc(ast.Constant(v), like) for v in values], ctx=ast.Load()), like)
+
+
+def _loop(loop, function: ast.AST) -> List[ast.stmt]:
+    """The statements that replace the ``for`` of ``loop``: the generated function holding the body
+    and the call that runs it.  If anything is unexpected the original body is put back and the
+    error is raised (the caller then leaves the loop as written)."""
+    stmt: ast.For = loop.node
+    backup = copy.deepcopy(stmt.body)
+    try:
+        walker = _LoopBody(loop, function)
+        body = []
+        for s in stmt.body:
+            new = walker.visit(s)
+            body.extend(new if isinstance(new, list) else [new])
+        expected = len(loop.sites) + len(loop.reductions)
+        if len(walker.used) != expected:
+            raise ValueError(f"rewrote {len(walker.used)} of {expected} calls and reductions")
+        fn = ast.parse(_TEMPLATE).body[0]
+        _place(fn, stmt)
+        fn.name = LOOP_FUNCTION.format(loop.line)
+        fn.args.args[0].arg, fn.args.args[1].arg = ITEM, CTX
+        unpack = _loc(ast.Assign(targets=[stmt.target],
+                                 value=_loc(ast.Name(id=ITEM, ctx=ast.Load()), stmt), lineno=0), stmt)
+        fn.body = [unpack] + body
+        sites = _loc(ast.Tuple(elts=[
+            _constant_tuple([s.position, s.kind, s.target, s.method, s.repeats, s.reads], stmt)
+            for s in loop.sites], ctx=ast.Load()), stmt)
+        run = _loc(ast.Expr(value=_loc(ast.Call(
+            func=_rt("loop", stmt),
+            args=[stmt.iter, _loc(ast.Name(id=fn.name, ctx=ast.Load()), stmt), sites],
+            keywords=[]), stmt)), stmt)
+        return [fn, run]
+    except BaseException:
+        stmt.body = backup
+        raise
 
 
 MARK = "__motif_mark__"
@@ -186,10 +332,13 @@ def transform_source(source: str, path: str = "<string>", rt_module: str = RT_MO
     report = analyse_tree(tree, path)
     result.tree, result.report = tree, report
     for function in report.functions:
-        if function.status == "analysed" and function.plan:
-            _rewrite(function)
-            result.functions += 1
-            result.issued += len(function.plan.issues)
+        if function.status != "analysed":
+            continue
+        if function.plan or any(lp.eligible and lp.index >= 0 for lp in function.loops):
+            _rewrite(function, result)
+            if function.plan:
+                result.functions += 1
+                result.issued += len(function.plan.issues)
     if result.changed:
         position = _import_position(tree)
         anchor = tree.body[position] if position < len(tree.body) else tree.body[-1]

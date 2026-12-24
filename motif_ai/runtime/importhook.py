@@ -39,7 +39,7 @@ from motif_ai.runtime.transform import RT_MODULE, transform_source
 
 log = logging.getLogger("motif_ai.runtime")
 
-TRANSFORM_VERSION = "1"                      # change when the rewrite changes: invalidates the cache
+TRANSFORM_VERSION = "2"                      # change when the rewrite changes: invalidates the cache
 
 
 # -- which files are application code ---------------------------------------------------------
@@ -110,7 +110,7 @@ class Compiler:
     def __init__(self, cache_dir: Optional[str], rt_module: str = RT_MODULE) -> None:
         self.cache_dir = cache_dir
         self.rt_module = rt_module
-        self.counts = {"transformed": 0, "unchanged": 0, "failed": 0, "cached": 0}
+        self.counts = {"transformed": 0, "unchanged": 0, "failed": 0, "cached": 0, "loop_modules": 0}
         self.failed: List[Dict[str, str]] = []
         self.modules: List[str] = []
         self._salt = "|".join((TRANSFORM_VERSION, rt_module, sys.version, str(sys.hexversion),
@@ -154,22 +154,29 @@ class Compiler:
         if hit is not None:
             tag, code = hit
             self.counts["cached"] += 1
-            self.counts["transformed" if tag == b"T" else "unchanged"] += 1
+            self._count(tag)
             return code
         try:
             source = importlib.util.decode_source(data)
             result = transform_source(source, path, self.rt_module)
             if result.error:                            # does not parse: Python says why
                 raise SyntaxError(result.error)
+            for problem in result.loop_errors:           # a loop left as written, with the reason
+                log.warning("%s: loop not overlapped, runs as written (%s)", path, problem)
             if result.changed:
-                code, tag = result.compile(), b"T"
+                code, tag = result.compile(), (b"L" if result.loops else b"T")
             else:
                 code, tag = compile(data, path, "exec", dont_inherit=True), b"U"
         except Exception as exc:                        # noqa: BLE001
             return self._original(path, data, exc)
-        self.counts["transformed" if tag == b"T" else "unchanged"] += 1
+        self._count(tag)
         self._write_cache(key, tag, code)
         return code
+
+    def _count(self, tag: bytes) -> None:
+        self.counts["transformed" if tag in (b"T", b"L") else "unchanged"] += 1
+        if tag == b"L":
+            self.counts["loop_modules"] += 1               # modules with a loop whose iterations may overlap
 
     def _original(self, path: str, data: bytes, exc: BaseException):
         self.counts["failed"] += 1

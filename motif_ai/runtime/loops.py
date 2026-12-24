@@ -76,9 +76,10 @@ class LoopSite:
     conditional: bool = False       # inside an ``if``/``try``/``with``/``match`` of the body
     repeats: bool = False           # inside an inner loop
     reads: bool = False             # passes ``refs=``: may read other agents' notes
+    node: Optional[ast.AST] = field(default=None, repr=False, compare=False)   # the call
 
     def to_dict(self) -> Dict[str, object]:
-        return {k: v for k, v in self.__dict__.items() if v not in (None, "", False)}
+        return {k: v for k, v in self.__dict__.items() if k != "node" and v not in (None, "", False)}
 
 
 @dataclass
@@ -86,9 +87,10 @@ class Reduction:
     line: int
     kind: str                       # "append", "concat" (``L += [e]`` or ``X[k] = X[k] + [e]``), "item"
     path: str
+    stmt: Optional[ast.AST] = field(default=None, repr=False, compare=False)   # the statement
 
     def to_dict(self) -> Dict[str, object]:
-        return dict(self.__dict__)
+        return {k: v for k, v in self.__dict__.items() if k != "stmt"}
 
 
 @dataclass
@@ -251,10 +253,10 @@ def _related(a: Tuple[str, ...], b: Tuple[str, ...]) -> bool:
     return True
 
 
-def _is_concat(value: ast.AST, path: Tuple[str, ...]) -> bool:
-    """``X + [e]`` where ``X`` is the same path."""
+def _is_concat(value: Optional[ast.AST], target: ast.AST) -> bool:
+    """``X + [e]`` where ``X`` is the very expression assigned to (same text, so the same key)."""
     return (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)
-            and isinstance(value.right, ast.List) and _path(value.left) == path)
+            and isinstance(value.right, ast.List) and ast.unparse(value.left) == ast.unparse(target))
 
 
 # -- one loop -----------------------------------------------------------------------------------
@@ -320,6 +322,8 @@ class _Loop:
                 raise _Refuse("the body has a match statement")
             if isinstance(node, ast.GeneratorExp) and not call_arg:
                 raise _Refuse("the body builds a lazy generator that could outlive the iteration")
+            if isinstance(node, ast.Name) and node.id == "__class__":
+                raise _Refuse("__class__ does not work in the generated function")
             if isinstance(node, ast.Call):
                 self.call_rules(node)
             inner = in_inner or isinstance(node, _LOOPS)
@@ -333,6 +337,8 @@ class _Loop:
         if isinstance(func, ast.Name):
             if func.id in UNMODELLED_CALLS:
                 raise _Refuse(f"{func.id}() can see or change any name")
+            if func.id == "super" and not node.args:
+                raise _Refuse("super() without arguments does not work in the generated function")
             if func.id in EFFECT_BUILTINS:
                 raise _Refuse(f"{func.id}() has an effect whose order would change")
         elif isinstance(func, ast.Attribute):
@@ -398,20 +404,27 @@ class _Loop:
         def shared(path: Optional[Tuple[str, ...]]) -> bool:
             return path is not None and path[0] not in local
 
-        def reduce(path: Tuple[str, ...], kind: str, line: int, nodes: List[ast.AST]) -> None:
+        def reduce(path: Tuple[str, ...], kind: str, line: int, nodes: List[ast.AST],
+                   stmt: ast.AST) -> None:
             known = reductions.get(path)
             if known and known[0] != kind:
                 raise _Refuse(f"{_text(path)} is changed in two ways ({known[0]} and {kind})")
             reductions[path] = (kind, line)
-            self.report.reductions.append(Reduction(line, kind, _text(path)))
+            self.report.reductions.append(Reduction(line, kind, _text(path), stmt))
             for n in nodes:
                 own.update(id(m) for m in ast.walk(n))
 
+        statements = {id(n.value): n for stmt in self.stmt.body for n in ast.walk(stmt)
+                      if isinstance(n, ast.Expr)}          # call -> the statement it is
         for stmt in self.stmt.body:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Assign) or isinstance(n, ast.AnnAssign):
                     targets = n.targets if isinstance(n, ast.Assign) else [n.target]
                     value = n.value
+                    if len(targets) > 1 and any(isinstance(t, (ast.Subscript, ast.Attribute))
+                                                and shared(_path(t)) for t in targets):
+                        raise _Refuse("the body assigns to a value that exists before the loop in "
+                                      "a chained assignment")
                     for target in targets:
                         for t in ([target] if not isinstance(target, (ast.Tuple, ast.List))
                                   else list(ast.walk(target))):
@@ -430,16 +443,18 @@ class _Loop:
                                     raise _Refuse("the body assigns into a value it cannot name")
                                 if isinstance(target, (ast.Tuple, ast.List)):
                                     raise _Refuse(f"the body assigns {_text(p)} in a tuple assignment")
-                                if _is_concat(value, p):
-                                    reduce(p, "concat", n.lineno, [t, value.left])
+                                if isinstance(n, ast.AnnAssign):
+                                    raise _Refuse(f"the body assigns {_text(p)} with an annotation")
+                                if _is_concat(value, t):
+                                    reduce(p, "concat", n.lineno, [t, value.left], n)
                                 else:
-                                    reduce(container, "item", n.lineno, [t])
+                                    reduce(container, "item", n.lineno, [t], n)
                 elif isinstance(n, ast.AugAssign):
                     p = _path(n.target)
                     if shared(p):
                         if isinstance(n.op, ast.Add) and isinstance(n.value, ast.List) \
                                 and isinstance(n.target, (ast.Name, ast.Attribute, ast.Subscript)):
-                            reduce(p, "concat", n.lineno, [n.target])
+                            reduce(p, "concat", n.lineno, [n.target], n)
                         else:
                             raise _Refuse(f"the body changes {_text(p)} with an augmented assignment "
                                           "that is not `+= [e]`")
@@ -456,7 +471,10 @@ class _Loop:
                             continue
                         if shared(p):
                             if func.attr == "append" and len(n.args) == 1 and not n.keywords:
-                                reduce(p, "append", n.lineno, [func])
+                                statement = statements.get(id(n))
+                                if statement is None:
+                                    raise _Refuse(f"{_text(p)}.append() is used as a value")
+                                reduce(p, "append", n.lineno, [func], statement)
                             else:
                                 raise _Refuse(f"{_text(p)}.{func.attr}() changes something that "
                                               "exists before the loop (only .append is a reduction)")
@@ -551,19 +569,18 @@ class _Loop:
         found: List[LoopSite] = []
 
         def visit(node: ast.AST, conditional: bool, repeats: bool) -> None:
-            managed = _managed_call(node)
-            if managed:
-                kind, target = _site_of(*managed)
-                found.append(LoopSite(node.lineno, node.col_offset, managed[1], kind, target, 0,
-                                      conditional, repeats,
-                                      any(k.arg == "refs" for k in node.keywords)))
             cond = conditional or isinstance(node, (ast.If, ast.Try, ast.With, ast.IfExp, ast.BoolOp))
             rep = repeats or isinstance(node, (ast.For, ast.While) + _COMPREHENSIONS)
             for child in ast.iter_child_nodes(node):
                 visit(child, cond, rep)
+            managed = _managed_call(node)             # after its arguments: the order they run in
+            if managed:
+                kind, target = _site_of(*managed)
+                found.append(LoopSite(node.lineno, node.col_offset, managed[1], kind, target, 0,
+                                      conditional, repeats,
+                                      any(k.arg == "refs" for k in node.keywords), node))
         for stmt in self.stmt.body:
             visit(stmt, False, False)
-        found.sort(key=lambda s: (s.line, s.col))
         for position, site in enumerate(found, start=1):
             site.position = position
         self.report.sites = found
