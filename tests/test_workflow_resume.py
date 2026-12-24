@@ -128,15 +128,20 @@ def test_a_workflow_with_another_name_starts_empty():
     wf.close_sync()
 
 
-def test_the_same_name_cannot_be_open_twice():
+def test_the_same_name_can_be_open_twice_with_conversations_apart():
     wf, _ = build()
     wf.send("A", "hello")
-    other, _ = build()
-    with pytest.raises(MemoryStoreError, match="already open"):
-        other.send("A", "hello")
+    other, _ = build()                           # MEMCHG-2: a second instance of the name
+    assert other.workflow_id == f"{wf.workflow_id}/1"
+    assert other.get_history("A") == []          # its own conversation
+    other.send("A", "hi there")
+    assert [m.content for m in wf.get_history("A") if m.role == "user"] == ["hello"]
+    assert other.memory_store is wf.memory_store            # one store
     wf.close_sync()
-    again, _ = build()                           # free once the first is closed
-    again.send("A", "hello")
+    other.send("A", "still open")                # the store stays open for the other one
+    other.close_sync()
+    again, _ = build()                           # free once all are closed; instance 0 again
+    assert again.workflow_id == again.name
     again.close_sync()
 
 

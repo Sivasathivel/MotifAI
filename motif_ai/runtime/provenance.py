@@ -30,7 +30,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from motif_ai.core.provenance_sink import configure_sink
+from motif_ai.core.provenance_sink import configure_sink, workflow_label
 from motif_ai.runtime.redact import SafeRedactor
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 
@@ -128,7 +128,7 @@ class ProvenanceRecorder:
 
     def begin_op(self, workflow, kind: str, agent: str, call_id: str, parent_id: str = "",
                  after_id: str = "", issue=None, data=()):
-        name = getattr(workflow, "name", "") or ""
+        name = workflow_label(workflow)
         now = time.time()
         if issue is None:
             op = _Op(call_id, next(self._seq), kind, name, agent, now,

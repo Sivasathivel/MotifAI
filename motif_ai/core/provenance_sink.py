@@ -166,13 +166,18 @@ _issue: "contextvars.ContextVar[Optional[IssueTicket]]" = contextvars.ContextVar
     "motif_issue_ticket", default=None)
 
 
+def workflow_label(workflow: Any) -> str:
+    """What ops are recorded under: the workflow's ``workflow_id`` (its name for instance 0)."""
+    return getattr(workflow, "workflow_id", None) or getattr(workflow, "name", "") or ""
+
+
 def new_issue(kind: str, workflow: Any, agent: str) -> Optional[IssueTicket]:
     """A ticket for a call about to be issued, or ``None`` when nothing is recorded."""
     sink = _sink
     if sink is None:
         return None
     try:
-        return IssueTicket(sink.next_seq(), kind, getattr(workflow, "name", "") or "", agent)
+        return IssueTicket(sink.next_seq(), kind, workflow_label(workflow), agent)
     except Exception:                           # noqa: BLE001
         _failed("issue")
         return None

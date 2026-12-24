@@ -46,8 +46,11 @@ def episode_journal_path(episode_name: str) -> str:
     return os.path.join(folder, _file_name(episode_name, ".journal"))
 
 
-def workflow_db_path(workflow_name: str) -> str:
+def workflow_db_path(workflow_name: str, instance=None) -> str:
     """The database file of a workflow, creating its folder (owner only) if needed.
+
+    ``instance`` (a workflow that does not share the file of its name, ``reuse=False``) makes it
+    ``<name>~<instance>``: a file of its own, apart from the shared one and from other instances.
 
     The name is part of the file name, with a short hash so that two names that differ only in
     characters a file name cannot hold stay apart.
@@ -57,6 +60,8 @@ def workflow_db_path(workflow_name: str) -> str:
         os.makedirs(folder, mode=0o700, exist_ok=True)
     except OSError as exc:
         raise MemoryStoreError(f"Could not create the memory folder {folder!r}: {exc}") from exc
+    if instance is not None:
+        workflow_name = f"{workflow_name}~{instance}"
     readable = re.sub(r"[^A-Za-z0-9._-]+", "_", workflow_name).strip("._")[:60] or "workflow"
     digest = hashlib.sha256(workflow_name.encode("utf-8")).hexdigest()[:10]
     return os.path.join(folder, f"{readable}-{digest}.db")

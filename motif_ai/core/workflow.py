@@ -64,6 +64,7 @@ from motif_ai.core.agent_memory import (
     WorkflowGraph,
 )
 from motif_ai.core.context import next_episode_tag
+from motif_ai.core import instances as _instances
 from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
@@ -298,8 +299,19 @@ class Workflow:
         enable_profiling: bool = False,
         observability: Optional[ObservabilityHook] = None,
         memory: Optional[MemoryConfig] = DEFAULT_MEMORY,
+        instance: Any = None,
+        reuse: bool = True,
     ) -> None:
         self.name = name
+        # MEMCHG-2: workflows of one name may coexist.  They share the store of the name and keep
+        # their conversations apart under ``workflow_id``; ``reuse=False`` gives this one a file
+        # of its own.
+        self._lease = _instances.claim(
+            name, instance, track=memory is not None and (memory.durable or memory.store is not None))
+        self.instance = self._lease.instance
+        self.workflow_id: str = self._lease.workflow_id
+        self._reuse = bool(reuse)
+        weakref.finalize(self, self._lease.release_from_collector, _close_abandoned)
         self.memory_config: Optional[MemoryConfig] = memory
         self._shared_graph = WorkflowGraph(name, "workflow")
         self._agent_graphs: Dict[str, WorkflowGraph] = {}
@@ -387,7 +399,7 @@ class Workflow:
             config = self.memory_config
             if agent.ledger_statement_chars is not None:
                 config = replace(config, ledger_statement_chars=agent.ledger_statement_chars)
-            state.memory = AgentMemory(self.name, agent.name, self._get_memory_store,
+            state.memory = AgentMemory(self.workflow_id, agent.name, self._get_memory_store,
                                        config, graph)
         self.agent_states[agent.name] = state
 
@@ -400,7 +412,8 @@ class Workflow:
 
         Created late so that building a workflow stays fast and a store that cannot
         start (for example a missing embedding model) is reported where memory is first
-        needed.  Shared by all agents of the workflow.
+        needed.  Shared by all agents of the workflow, and by the other workflows of the same
+        name (MEMCHG-2) unless this one was made with ``reuse=False``.
         """
         with self._memory_store_lock:
             if self._memory_store is None:
@@ -409,30 +422,40 @@ class Workflow:
                     self._memory_store = config.store
                     config.store.attach_daemon(MaintenanceDaemon.instance())
                 else:
-                    try:
-                        store = MemoryStore(
-                            workflow_db_path(self.name) if config.durable else ":memory:",
-                            require_vectors=config.require_vectors,
-                            vector_timeout=config.vector_timeout,
-                            retry=config.retry,
-                            journal="auto" if config.durable else False,
-                            fsync=config.fsync,
-                            embedding_queue_size=config.embedding_queue_size,
-                            embedding_retries=config.embedding_retries,
-                        )
-                    except MemoryInUseError as exc:
-                        raise MemoryStoreError(
-                            f"The memory of workflow {self.name!r} is already open (in this "
-                            "process or another). Close that workflow first, give this one "
-                            "another name, or use MemoryConfig(durable=False) for memory that "
-                            "ends with the process.") from exc
+                    store = self._open_store(config)
                     self._memory_store = store
                     self._owns_memory_store = True
                     store.attach_daemon(MaintenanceDaemon.instance())
-                    # Released when the workflow is garbage-collected; the store also
-                    # registers itself to be flushed at exit.
-                    weakref.finalize(self, _close_abandoned, store)
             return self._memory_store
+
+    def _open_store(self, config: MemoryConfig) -> MemoryStore:
+        shared = config.durable and self._reuse
+        signature = (config.durable, config.require_vectors, config.vector_timeout, config.retry,
+                     config.fsync, config.embedding_queue_size, config.embedding_retries)
+
+        def make() -> MemoryStore:
+            try:
+                if config.durable:
+                    path = workflow_db_path(self.name, None if self._reuse else self.instance)
+                else:
+                    path = ":memory:"
+                return MemoryStore(
+                    path,
+                    require_vectors=config.require_vectors,
+                    vector_timeout=config.vector_timeout,
+                    retry=config.retry,
+                    journal="auto" if config.durable else False,
+                    fsync=config.fsync,
+                    embedding_queue_size=config.embedding_queue_size,
+                    embedding_retries=config.embedding_retries,
+                )
+            except MemoryInUseError as exc:
+                raise MemoryStoreError(
+                    f"The memory of workflow {self.name!r} is already open (in another "
+                    "process).  Close that workflow first, give this one another name, or use "
+                    "MemoryConfig(durable=False) for memory that ends with the process.") from exc
+
+        return _instances.store_for(self._lease, signature, shared, make)
 
     @property
     def memory_store(self) -> MemoryStore:
@@ -538,7 +561,7 @@ class Workflow:
         state = self._get_agent_state(agent_name)
         if state.memory is None:
             raise WorkflowError(f"Workflow '{self.name}' was created with memory=None.")
-        return self._get_memory_store().current_state(self.name, agent_name)
+        return self._get_memory_store().current_state(self.workflow_id, agent_name)
 
     # ------------------------------------------------------------------
     # Messaging
@@ -1258,8 +1281,7 @@ class Workflow:
             if agent_state.memory is not None:
                 await offload(agent_state.memory.stop_maintenance)
                 await offload(agent_state.memory.wait_pending)
-        if self._owns_memory_store and self._memory_store is not None:
-            _close_quietly(self._memory_store)
+        self._lease.release(_close_quietly)     # closes the store when this was its last user
         if self._tracing is not None:
             self._tracing.release()         # stops tracing only if this was the last user
 
