@@ -71,12 +71,14 @@ class Vector(_message.Message):
     def __init__(self, values: _Optional[_Iterable[float]] = ...) -> None: ...
 
 class Capabilities(_message.Message):
-    __slots__ = ("api_version", "vectors")
+    __slots__ = ("api_version", "vectors", "forks")
     API_VERSION_FIELD_NUMBER: _ClassVar[int]
     VECTORS_FIELD_NUMBER: _ClassVar[int]
+    FORKS_FIELD_NUMBER: _ClassVar[int]
     api_version: str
     vectors: bool
-    def __init__(self, api_version: _Optional[str] = ..., vectors: bool = ...) -> None: ...
+    forks: bool
+    def __init__(self, api_version: _Optional[str] = ..., vectors: bool = ..., forks: bool = ...) -> None: ...
 
 class DescribeRequest(_message.Message):
     __slots__ = ()
@@ -261,3 +263,29 @@ class VectorSearchRequest(_message.Message):
     vector: Vector
     limit: int
     def __init__(self, workflow_id: _Optional[str] = ..., agent_id: _Optional[str] = ..., vector: _Optional[_Union[Vector, _Mapping]] = ..., limit: _Optional[int] = ...) -> None: ...
+
+class ForkRequest(_message.Message):
+    __slots__ = ("up_to_seq", "branch_id", "workflow_ids")
+    UP_TO_SEQ_FIELD_NUMBER: _ClassVar[int]
+    BRANCH_ID_FIELD_NUMBER: _ClassVar[int]
+    WORKFLOW_IDS_FIELD_NUMBER: _ClassVar[int]
+    up_to_seq: int
+    branch_id: str
+    workflow_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, up_to_seq: _Optional[int] = ..., branch_id: _Optional[str] = ..., workflow_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ForkResponse(_message.Message):
+    __slots__ = ("url",)
+    URL_FIELD_NUMBER: _ClassVar[int]
+    url: str
+    def __init__(self, url: _Optional[str] = ...) -> None: ...
+
+class DropForkRequest(_message.Message):
+    __slots__ = ("branch_id",)
+    BRANCH_ID_FIELD_NUMBER: _ClassVar[int]
+    branch_id: str
+    def __init__(self, branch_id: _Optional[str] = ...) -> None: ...
+
+class DropForkResponse(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...

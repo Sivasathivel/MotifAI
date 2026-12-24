@@ -1838,6 +1838,27 @@ class MemoryStore:
             return info(workflow_id, agent_id, raw_turns)
         return info(workflow_id, agent_id, raw_turns, conversation_id)
 
+    def drop_fork(self, branch_id: str) -> None:
+        """Delete a fork of this store made by :meth:`fork` (one that is gone is not an error).
+        Close the fork first.  A state service deletes its own."""
+        from motif_ai.core.datadir import check_branch_id, fork_db_path
+
+        check_branch_id(branch_id)
+        if isinstance(self.backend, SQLiteBackend):
+            if self.backend.db_path == ":memory:":
+                return                              # a fork in memory is gone when it is closed
+            base = fork_db_path(self.backend.db_path, branch_id)
+            for path in (base, base + "-wal", base + "-shm", base + ".motif-journal"):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            return
+        drop = getattr(self.backend, "drop_fork", None)
+        if drop is None:
+            raise ForkUnavailableError(f"{type(self.backend).__name__} has no forks to drop.")
+        drop(branch_id)
+
     @property
     def current_seq(self) -> int:
         """The sequence number of the newest write accepted so far (what a fork cut is)."""
@@ -1864,10 +1885,11 @@ class MemoryStore:
         check_branch_id(branch_id)
         if not isinstance(up_to_seq, int) or isinstance(up_to_seq, bool) or up_to_seq < 0:
             raise ValueError("up_to_seq must be an integer of 0 or more")
-        if not isinstance(self.backend, SQLiteBackend):
+        remote = getattr(self.backend, "fork", None)
+        if not isinstance(self.backend, SQLiteBackend) and remote is None:
             raise ForkUnavailableError(
                 f"{type(self.backend).__name__} cannot fork: only the SQLite backend can, and a "
-                "state service when it offers ForkConversation.")
+                "state service when it offers forks.")
         if self._closed:
             raise MemoryStoreError("The memory store is closed.")
         self.flush()
@@ -1875,6 +1897,8 @@ class MemoryStore:
             raise ValueError(f"up_to_seq {up_to_seq} is beyond the newest write ({self._seq})")
         kept = dict(embedder=self._embedder, vectors=self._embedder is not None,
                     require_vectors=False, vector_timeout=self.vector_timeout)
+        if not isinstance(self.backend, SQLiteBackend):
+            return MemoryStore(backend=remote(up_to_seq, branch_id, workflow_ids), **kept)
         source = self.backend
         if source.db_path == ":memory:":
             fork_backend = SQLiteBackend(":memory:")

@@ -53,6 +53,7 @@ message Vector { repeated float values = 1; }
 message Capabilities {
   string api_version = 1;          // "v1"
   bool vectors = 2;                // true if EnableVectors / VectorSearch are supported
+  bool forks = 3;                  // true if Fork / DropFork are supported
 }
 
 message DescribeRequest {}
@@ -148,6 +149,20 @@ message VectorSearchRequest {
   int64 limit = 4;
 }
 
+// Optional: only if Capabilities.forks is true.
+// A fork is a copy of the state of the given workflows as of up_to_seq, served as a separate
+// state service endpoint (url); the source is never changed by it or by anything done to the
+// fork. A turn still open at the cut (an input stored, no reply, failure marker or node) is
+// left out. The same branch_id twice is an error (ALREADY_EXISTS).
+message ForkRequest {
+  int64 up_to_seq = 1;
+  string branch_id = 2;              // 1-64 characters of [A-Za-z0-9._-], starting with [A-Za-z0-9]
+  repeated string workflow_ids = 3;  // empty: every workflow
+}
+message ForkResponse { string url = 1; }   // the fork's own state endpoint
+message DropForkRequest { string branch_id = 1; }
+message DropForkResponse {}
+
 service MemoryService {
   rpc Describe(DescribeRequest) returns (Capabilities);
   rpc Write(WriteRequest) returns (WriteResponse);
@@ -167,4 +182,8 @@ service MemoryService {
   rpc UnembeddedMessages(UnembeddedMessagesRequest) returns (MessagesResponse);
   rpc AddEmbeddings(AddEmbeddingsRequest) returns (AddEmbeddingsResponse);
   rpc VectorSearch(VectorSearchRequest) returns (MessagesResponse);
+
+  // Optional: only if Capabilities.forks is true.
+  rpc Fork(ForkRequest) returns (ForkResponse);
+  rpc DropFork(DropForkRequest) returns (DropForkResponse);
 }

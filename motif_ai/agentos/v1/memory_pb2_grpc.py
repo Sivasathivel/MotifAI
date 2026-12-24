@@ -114,6 +114,16 @@ class MemoryServiceStub(object):
                 request_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.VectorSearchRequest.SerializeToString,
                 response_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.MessagesResponse.FromString,
                 _registered_method=True)
+        self.Fork = channel.unary_unary(
+                '/motif_ai.agentos.v1.MemoryService/Fork',
+                request_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkRequest.SerializeToString,
+                response_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkResponse.FromString,
+                _registered_method=True)
+        self.DropFork = channel.unary_unary(
+                '/motif_ai.agentos.v1.MemoryService/DropFork',
+                request_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkRequest.SerializeToString,
+                response_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkResponse.FromString,
+                _registered_method=True)
 
 
 class MemoryServiceServicer(object):
@@ -216,6 +226,19 @@ class MemoryServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Fork(self, request, context):
+        """Optional: only if Capabilities.forks is true.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DropFork(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_MemoryServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -298,6 +321,16 @@ def add_MemoryServiceServicer_to_server(servicer, server):
                     servicer.VectorSearch,
                     request_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.VectorSearchRequest.FromString,
                     response_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.MessagesResponse.SerializeToString,
+            ),
+            'Fork': grpc.unary_unary_rpc_method_handler(
+                    servicer.Fork,
+                    request_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkRequest.FromString,
+                    response_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkResponse.SerializeToString,
+            ),
+            'DropFork': grpc.unary_unary_rpc_method_handler(
+                    servicer.DropFork,
+                    request_deserializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkRequest.FromString,
+                    response_serializer=motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -732,6 +765,60 @@ class MemoryService(object):
             '/motif_ai.agentos.v1.MemoryService/VectorSearch',
             motif__ai_dot_agentos_dot_v1_dot_memory__pb2.VectorSearchRequest.SerializeToString,
             motif__ai_dot_agentos_dot_v1_dot_memory__pb2.MessagesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Fork(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/motif_ai.agentos.v1.MemoryService/Fork',
+            motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkRequest.SerializeToString,
+            motif__ai_dot_agentos_dot_v1_dot_memory__pb2.ForkResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DropFork(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/motif_ai.agentos.v1.MemoryService/DropFork',
+            motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkRequest.SerializeToString,
+            motif__ai_dot_agentos_dot_v1_dot_memory__pb2.DropForkResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -16,7 +16,7 @@ from motif_ai.agentos.connection import (
 )
 from motif_ai.agentos.v1 import memory_pb2 as pb
 from motif_ai.agentos.v1 import memory_pb2_grpc
-from motif_ai.core.exceptions import MemoryStoreError
+from motif_ai.core.exceptions import ForkUnavailableError, MemoryStoreError
 from motif_ai.core.memory import MessageRecord, RetryPolicy, StateNode, _NodeKey
 
 API_VERSION = "v1"
@@ -102,6 +102,7 @@ class GrpcMemoryBackend:
         settings: Optional[AgentOSSettings] = None,
         retry: Optional[RetryPolicy] = None,
     ) -> None:
+        self._url = url
         self._settings = settings if settings is not None else AgentOSSettings.from_env()
         self._timeout = self._settings.timeout
         self._retry = retry
@@ -120,6 +121,7 @@ class GrpcMemoryBackend:
             self._channel.close()
             raise
         self.supports_vectors = bool(capabilities.vectors)
+        self.supports_forks = bool(capabilities.forks)
 
     def _call(self, method: str, request: Any, wait_for_ready: bool = False) -> Any:
         return call_with_retry(
@@ -225,6 +227,32 @@ class GrpcMemoryBackend:
         self._channel.close()
 
     # -- VectorBackend -----------------------------------------------------
+
+    # -- forks (MEMCHG-5; optional, see Capabilities.forks) ------------------------------------
+    def fork(self, up_to_seq: int, branch_id: str,
+             workflow_ids: Optional[Sequence[str]] = None) -> "GrpcMemoryBackend":
+        """Ask the state service for a fork as of ``up_to_seq`` and connect to it.  The source
+        is not changed.  Raises :class:`ForkUnavailableError` if the service offers no forks or
+        refuses this one (an existing branch id, a cut it does not hold)."""
+        if not self.supports_forks:
+            raise ForkUnavailableError(
+                "The AgentOS state service does not offer forks (Capabilities.forks is false), "
+                "so a replay cannot write to a copy of this memory.")
+        try:
+            reply = self._call("Fork", pb.ForkRequest(
+                up_to_seq=int(up_to_seq), branch_id=branch_id,
+                workflow_ids=list(workflow_ids or [])))
+        except MemoryStoreError as exc:
+            raise ForkUnavailableError(f"AgentOS could not fork the state: {exc}") from exc
+        if not reply.url:
+            raise ForkUnavailableError("AgentOS answered Fork without the url of the fork.")
+        return GrpcMemoryBackend(reply.url, self._settings, self._retry)
+
+    def drop_fork(self, branch_id: str) -> None:
+        """Delete a fork made by :meth:`fork` (a fork that is gone is not an error)."""
+        if not self.supports_forks:
+            raise ForkUnavailableError("The AgentOS state service does not offer forks.")
+        self._call("DropFork", pb.DropForkRequest(branch_id=branch_id))
 
     def enable_vectors(self, model_id: str, model_version: str, dimension: int) -> None:
         if not self.supports_vectors:
