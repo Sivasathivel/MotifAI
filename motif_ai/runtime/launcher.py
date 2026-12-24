@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import faulthandler
 import hashlib
+import json
 import logging
 import os
 import re
@@ -152,6 +153,22 @@ def _reset_limits() -> None:
         pass
 
 
+def _note_code(store: RunStore, run_id: str, root: str, script: str) -> None:
+    """What a replay needs to know the code is the code of the run: the MotifAI version and a hash
+    of each application file that was loaded (the script itself included)."""
+    try:
+        from motif_ai import __version__
+        from motif_ai.runtime.replay import app_file_hashes
+        files = app_file_hashes(root, sys.modules)
+        real, base = os.path.realpath(script), os.path.realpath(root)
+        if real.startswith(base + os.sep):
+            with open(real, "rb") as handle:
+                files[os.path.relpath(real, base)] = hashlib.sha256(handle.read()).hexdigest()
+        store.set_run_note(run_id, "replay_code", {"motif_ai": __version__, "files": files})
+    except Exception as exc:                                # noqa: BLE001 - never fail a run
+        log.warning("code hashes for replay not recorded: %s", exc)
+
+
 def current_run() -> Optional[RunContext]:
     """The active run, or None outside ``motif-ai run``."""
     return _current
@@ -279,6 +296,26 @@ class _Signals:
         raise _SignalExit(signum)
 
 
+def _report_crash(exc: BaseException, script: str) -> dict:
+    """Print an uncaught exception of the application and return its record."""
+    trimmed = _trim(exc.__traceback__, script)
+    traceback.print_exception(type(exc), exc, trimmed)
+    return {"type": type(exc).__qualname__, "message": str(exc),
+            "traceback": "".join(traceback.format_exception(type(exc), exc, trimmed))}
+
+
+def _outcome(exc: BaseException):
+    """``(code, status)`` for an exit the launcher treats alike in a run and a replay, or None."""
+    if isinstance(exc, SystemExit):
+        code = _exit_code(exc.code)
+        return code, "completed" if code == 0 else "failed"
+    if isinstance(exc, _SignalExit):
+        return 128 + exc.signum, "interrupted"
+    if isinstance(exc, KeyboardInterrupt):
+        return 130, "interrupted"
+    return None
+
+
 def run_application(script: str, args: Sequence[str] = (), *,
                     config_file: Optional[str] = None,
                     overrides: Optional[Mapping[str, Any]] = None,
@@ -368,19 +405,12 @@ def _run_application(script, args, config_file, overrides, env) -> int:
             hook.run_script(script)
         else:
             runpy.run_path(script, run_name="__main__")
-    except SystemExit as exc:
-        code = _exit_code(exc.code)
-        status = "completed" if code == 0 else "failed"
-    except _SignalExit as exc:
-        code, status = 128 + exc.signum, "interrupted"
-    except KeyboardInterrupt:
-        code, status = 130, "interrupted"
     except BaseException as exc:
-        trimmed = _trim(exc.__traceback__, script)
-        traceback.print_exception(type(exc), exc, trimmed)
-        code, status = 1, "failed"
-        error = {"type": type(exc).__qualname__, "message": str(exc),
-                 "traceback": "".join(traceback.format_exception(type(exc), exc, trimmed))}
+        outcome = _outcome(exc)
+        if outcome is not None:
+            code, status = outcome
+        else:
+            code, status, error = 1, "failed", _report_crash(exc, script)
     finally:
         _stop_parallelism(hook, store, identity.run_id)
         signals.restore()
@@ -388,6 +418,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         _reset_limits()
         if recorder is not None:
             recorder.close()
+            _note_code(store, identity.run_id, root, script)
         _disable_faulthandler(fault_file, store.fault_path(identity.run_id))
         sys.argv, sys.path[:] = saved_argv, saved_path
         _current = None
@@ -397,3 +428,193 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         store.close()
         log.info("run %s: %s (exit %d)", identity.run_id, status, code)
     return code
+
+
+# -- recorded replay (FR-REP-02) -------------------------------------------------------------------
+def replay_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
+                       config_file: Optional[str] = None, force: bool = False,
+                       allow_network: bool = False, keep_fork: bool = False,
+                       env: Optional[Mapping[str, str]] = None,
+                       print_level: str = DEFAULT_PRINT) -> "ReplayResult":
+    """Run a recorded run's application again with every op answered from its record.
+
+    Raises ``LaunchError`` with status 2 for a usage problem and 4 when the run cannot be replayed
+    (nothing was run).  A replay that diverges returns ``ReplayResult(code=4, report=...)``."""
+    if print_level not in PRINT_LEVELS:
+        raise LaunchError(f"--print must be one of {', '.join(PRINT_LEVELS)}")
+    with _Printing(print_level):
+        return _replay_application(run_prefix, args, config_file, force, allow_network,
+                                    keep_fork, env)
+
+
+@dataclass
+class ReplayResult:
+    code: int                                   # 0 faithful (the application's own status), 4 diverged
+    run_id: str
+    source_run_id: str
+    status: str                                 # replayed | diverged
+    app_exit: Optional[int] = None
+    report: Optional[dict] = None
+    branch_id: Optional[str] = None
+    answered: int = 0
+    fork_paths: Optional[List[str]] = None
+    blocked: Optional[List[str]] = None
+
+
+def _same_divergence(a: dict, b: dict) -> bool:
+    keys = ("reason", "workflow_id", "node", "position")
+    if any(a.get(k) != b.get(k) for k in keys):
+        return False
+    return ((a.get("actual") or {}).get("input_hash") == (b.get("actual") or {}).get("input_hash")
+            and (a.get("actual") or {}).get("kind") == (b.get("actual") or {}).get("kind"))
+
+
+def _known_branch(store: RunStore, source_id: str, report: dict) -> Optional[str]:
+    """The branch id of an earlier replay of this run that diverged in the same place."""
+    for row in store._query("SELECT branch_id, config_json FROM runs WHERE parent_run_id=? "
+                            "AND branch_id IS NOT NULL ORDER BY started", (source_id,)):
+        try:
+            earlier = (json.loads(row["config_json"] or "{}").get("replay") or {}).get("report")
+        except ValueError:
+            continue
+        if isinstance(earlier, dict) and _same_divergence(earlier, report):
+            return row["branch_id"]
+    return None
+
+
+def _replay_application(run_prefix, args, config_file, force, allow_network, keep_fork, env
+                        ) -> ReplayResult:
+    from motif_ai import __version__
+    from motif_ai.core.replay_hook import configure_replayer
+    from motif_ai.runtime import replay as rp
+    from motif_ai.runtime.identity import uuid7
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        store, source = find_run(run_prefix)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise LaunchError(str(exc)) from None
+    try:
+        return _replay_in(store, source, args, config_file, force, allow_network, keep_fork,
+                          env, __version__, rp, configure_replayer, uuid7)
+    finally:
+        store.close()
+
+
+def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, version,
+               rp, configure_replayer, uuid7) -> ReplayResult:
+    global _current
+    try:
+        recorded_argv = json.loads(source["argv_redacted"] or "[]")
+    except ValueError:
+        recorded_argv = []
+    if not recorded_argv:
+        raise LaunchError(f"run {source['run_id']} did not record its command line", 4)
+    script = recorded_argv[0]
+    if args is None:
+        if any("[REDACTED" in str(a) for a in recorded_argv[1:]):
+            raise LaunchError("the run's arguments were redacted in the record; give them after "
+                              "-- (they must be the ones the run was started with)", 2)
+        args = recorded_argv[1:]
+    if not os.path.isfile(script):
+        raise LaunchError(f"the run's script no longer exists: {script}", 4)
+    with open(script, "rb") as handle:
+        code_hash = hashlib.sha256(handle.read()).hexdigest()
+    try:
+        config, root = load_config(os.path.dirname(script), config_file=config_file, env=env,
+                                   overrides={"runtime.parallelism": "off"})
+        redactor = build_redactor(config.redact_patterns, env)
+    except ConfigError as exc:
+        raise LaunchError(str(exc)) from None
+    identity = make_identity(config.name, script, root, env)
+    if identity.application_id != source["application_id"]:
+        raise LaunchError(
+            f"run {source['run_id']} belongs to application {source['application_id']}; this "
+            f"script is application {identity.application_id}", 4)
+    problems = []
+    if source.get("code_hash") and source["code_hash"] != code_hash:
+        problems.append(f"{os.path.basename(script)}: changed since the run")
+    problems += rp.compatibility(source, root, script, config.redact_patterns, version)
+    if problems and not force:
+        raise LaunchError("the application is not the one that was recorded (use --force to "
+                          "replay anyway; expect a divergence):\n  " + "\n  ".join(problems), 4)
+    try:
+        replayer = rp.Replayer(store, source, redactor)
+    except rp.ReplayUnavailable as exc:
+        raise LaunchError(str(exc), 4) from None
+    replayer.keep_fork = keep_fork
+
+    resources = discover()
+    ctx = RunContext(identity, config, resources, store, script, root)
+    branches = store._query("SELECT COUNT(*) AS n FROM runs WHERE parent_run_id=? AND "
+                            "branch_id IS NOT NULL", (source["run_id"],))[0]["n"]
+    store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
+                    argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
+                    config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
+                    parent_run_id=source["run_id"], trace_id=identity.trace_id)
+    log.info("replaying run %s as %s (%d recorded op(s), %d known branch(es))",
+             source["run_id"], identity.run_id, replayer.total, branches)
+
+    saved_argv, saved_path = sys.argv, list(sys.path)
+    signals = _Signals(ctx)
+    status, code, error = "completed", 0, None
+    guard = None if allow_network else rp.NetworkGuard(replayer.blocked)
+    _current = ctx
+    try:
+        signals.install()
+        set_run_trace(identity.trace_id)
+        _apply_limits(config, resources)
+        configure_replayer(replayer)
+        if guard is not None:
+            guard.__enter__()
+        sys.argv = [script, *args]
+        sys.path.insert(0, os.path.dirname(script))
+        store.set_status(identity.run_id, "inprogress")
+        runpy.run_path(script, run_name="__main__")
+    except BaseException as exc:
+        outcome = _outcome(exc)
+        if outcome is not None:
+            code, status = outcome
+        elif isinstance(exc, rp.ReplayStop):
+            code, status = 1, "diverged"                    # the report is in the replayer
+        else:
+            code, status = 1, "failed"
+            if replayer.stop is None:                       # a stop the application turned into
+                error = _report_crash(exc, script)          # another error is still a divergence
+    finally:
+        configure_replayer(None)
+        if guard is not None:
+            guard.__exit__(None, None, None)
+        signals.restore()
+        set_run_trace(None)
+        _reset_limits()
+        sys.argv, sys.path[:] = saved_argv, saved_path
+        _current = None
+        sys.stdout.flush()
+        sys.stderr.flush()
+        replayer.cleanup()
+    app_exit = code
+    report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
+    if status == "interrupted":
+        final, result_code = "interrupted", code
+    elif report is not None:
+        final, result_code = "diverged", 4
+    else:
+        final, result_code = "replayed", code
+    branch_id = None
+    if final == "diverged":
+        known = _known_branch(store, source["run_id"], report)
+        if known:
+            report["matches_branch"] = known
+        branch_id = uuid7()
+        store.set_branch(identity.run_id, branch_id)
+    if replayer.blocked:
+        report = dict(report or {}, blocked_network=list(replayer.blocked))
+    store.set_run_note(identity.run_id, "replay", {
+        "of": source["run_id"], "mode": "recorded", "answered": replayer.answered,
+        "recorded_ops": replayer.total, "report": report if final == "diverged" else None,
+        "blocked_network": list(replayer.blocked), "app_exit": app_exit,
+        "fork_kept": keep_fork, "forks": replayer.fork_paths if keep_fork else []})
+    store.finish_run(identity.run_id, final, None if final == "diverged" else result_code, error)
+    log.info("replay %s: %s (exit %d)", identity.run_id, final, result_code)
+    return ReplayResult(result_code, identity.run_id, source["run_id"], final, app_exit, report,
+                        branch_id, replayer.answered, list(replayer.fork_paths), list(replayer.blocked))

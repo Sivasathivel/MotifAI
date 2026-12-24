@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
+from motif_ai.runtime import codec
 from motif_ai.runtime.redact import SafeRedactor
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 
@@ -84,6 +85,7 @@ class ProvenanceRecorder:
         self._last: Dict[Tuple[str, str], str] = {}
         self._seen: Dict[str, str] = {}                  # writer thread only: raw digest -> stored id
         self._warned = False
+        self._cuts: Dict[str, int] = {}                  # workflow name -> store seq at first open
 
     # -- install ---------------------------------------------------------------------------
     def install(self) -> None:
@@ -97,6 +99,8 @@ class ProvenanceRecorder:
         self.uninstall()
         self.store.flush(timeout)
         self.store.set_run_note(self.run_id, "provenance", self.summary())
+        self.store.set_run_note(self.run_id, "replay_record", {
+            "codec": codec.CODEC, "memory_cuts": dict(self._cuts)})
 
     def summary(self) -> Dict[str, Any]:
         return {"capture": self.capture, "redactor": self.redactor.source,
@@ -181,6 +185,15 @@ class ProvenanceRecorder:
             "store_seq": getattr(prepared, "store_seq", 0),
         }
 
+    def op_input(self, op: _Op, user_input: str) -> None:
+        """A turn without memory: its input is all there is to take (no prompt, no notes)."""
+        if op.first is None:
+            op.first = {"user_input": user_input}
+
+    def store_opened(self, workflow, store) -> None:
+        """Where the workflow's store stood when the run first opened it (first call wins)."""
+        self._cuts.setdefault(getattr(workflow, "name", ""), int(getattr(store, "current_seq", 0)))
+
     def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
         ended = time.time()
         pressure = self.store.under_pressure()
@@ -202,7 +215,8 @@ class ProvenanceRecorder:
         events = tuple(op.events)
         reply = getattr(response, "content", None)       # the visible reply, without the block
         written = self._take_written(prepared)
-        failure = None if error is None else (type(error).__name__, str(error))
+        failure = None if error is None else (type(error).__name__, str(error),
+                                              codec.error_record(error) if text else None)
         run_id, started = self.run_id, op.started
         if op.service:
             first = op.first
@@ -389,6 +403,17 @@ class ProvenanceRecorder:
                         beliefs=node.beliefs, state_variables=node.state_variables)
         return view
 
+    def _error_json(self, failure) -> str:
+        """The error of an op: its type, the redacted message, and (full capture) where its
+        class lives and its redacted arguments, so a replay can raise it again."""
+        name, message, record = failure
+        if self.capture == "refs":
+            return json.dumps({"type": name})
+        body = {"type": name, "message": self.redactor.redact_text(message)}
+        if record is not None:
+            body.update(self.redactor.redact(record))
+        return json.dumps(body, default=self._lossy_safe)
+
     def _service_rows(self, run_id, op, started, ended, full, inputs, result, failure,
                       cpu) -> List[tuple]:
         """The end of a service-node call: the op, and what went in and came out (FR-APP-05).
@@ -396,9 +421,7 @@ class ProvenanceRecorder:
         rows: List[tuple] = []
         error_json = None
         if failure is not None:
-            name, message = failure
-            error_json = json.dumps({"type": name} if self.capture == "refs"
-                                    else {"type": name, "message": self.redactor.redact_text(message)})
+            error_json = self._error_json(failure)
         rows.append(("ops", {
             "run_id": run_id, "op_id": op.call_id, "seq": op.seq, "kind": "service",
             "workflow_id": op.workflow, "agent_id": None, "node_id": op.agent,
@@ -408,8 +431,10 @@ class ProvenanceRecorder:
             "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
         args, kwargs = ((), {}) if inputs is None else (inputs["args"], inputs["kwargs"])
         if full:
-            inputs_json = self._dump(rows, {"args": list(args), "kwargs": dict(kwargs)})
-            outputs_json = None if failure is not None else self._dump(rows, result)
+            inputs_json = self._dump(rows, codec.encode({"args": list(args),
+                                                         "kwargs": dict(kwargs)}))
+            # a completed op with no output stored returned None
+            outputs_json = None if failure is not None else self._dump(rows, codec.encode(result))
         else:
             inputs_json = json.dumps({"args": [type(a).__name__ for a in args],
                                       "kwargs": {k: type(v).__name__ for k, v in kwargs.items()}})
@@ -417,7 +442,7 @@ class ProvenanceRecorder:
         rows.append(("service_io", {
             "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
             "node_id": op.agent, "inputs": inputs_json, "outputs": outputs_json,
-            "codec": "json"}))
+            "codec": codec.CODEC}))
         return rows
 
     def _end_rows(self, run_id, op, started, ended, text, state_text, usage, first, final,
@@ -425,9 +450,7 @@ class ProvenanceRecorder:
         rows: List[tuple] = []
         error_json = None
         if failure is not None:
-            name, message = failure
-            error_json = json.dumps({"type": name} if self.capture == "refs"
-                                    else {"type": name, "message": self.redactor.redact_text(message)})
+            error_json = self._error_json(failure)
         state_json = None
         if state_text is not None:
             try:

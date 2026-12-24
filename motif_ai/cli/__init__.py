@@ -26,6 +26,24 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="runtime diagnostics on stderr: error, warn (default), info, or all "
                           "(adds debug detail)")
 
+    rep = sub.add_parser("replay", help="run a recorded run again, every op answered from its record",
+                         usage=f"{PROG} replay RUN [--force] [--allow-network] [--keep-fork] "
+                               "[--json] [--config F] [-p LEVEL] [-- ARGS]",
+                         description="No model or tool is called.  Exit status: the application's "
+                                     "own when the replay is faithful; 4 when the run cannot be "
+                                     "replayed or the replay diverged from the record.")
+    rep.add_argument("run", metavar="RUN")
+    rep.add_argument("--config", metavar="FILE")
+    rep.add_argument("--force", action="store_true",
+                     help="replay although the code or configuration differs from the run")
+    rep.add_argument("--allow-network", action="store_true",
+                     help="do not refuse outbound connections to other machines")
+    rep.add_argument("--keep-fork", action="store_true",
+                     help="keep the copy of memory the replay used")
+    rep.add_argument("--json", action="store_true")
+    rep.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
+                     default="warn", metavar="{info,all,warn,error}")
+
     res = sub.add_parser("resources", help="show CPU and memory budgets")
     res.add_argument("--json", action="store_true")
     res.add_argument("--config", metavar="FILE")
@@ -118,8 +136,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ns = parser.parse_args(argv)
     except SystemExit as exc:                          # argparse exits 2 on usage errors
         return exc.code if isinstance(exc.code, int) else 2
-    if app_args and ns.command != "run":
-        print(f"{PROG}: arguments after -- are only valid for 'run'", file=sys.stderr)
+    if app_args and ns.command not in ("run", "replay"):
+        print(f"{PROG}: arguments after -- are only valid for 'run' and 'replay'", file=sys.stderr)
         return 2
     if not ns.command:
         parser.print_help(sys.stderr)

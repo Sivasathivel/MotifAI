@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.executor import offload
 from motif_ai.core import tool_runtime
+from motif_ai.core.replay_hook import current_replayer
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
@@ -572,6 +573,9 @@ class ServiceNode(BaseNode):
         Under the runtime the call is an op of the run: its inputs, output or error and CPU
         time are recorded (FR-APP-05).  Otherwise this is just the call.
         """
+        replayer = current_replayer()
+        if replayer is not None:                # a recorded replay: answered from the record
+            return replayer.service(workflow, "service", self, args, kwargs)
         return self._execute(workflow, args, kwargs, None)
 
     def _execute(self, workflow: "Workflow", args: tuple, kwargs: dict, box: Optional[list]) -> Any:
@@ -598,6 +602,11 @@ class ServiceNode(BaseNode):
     async def execute_async(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
         """Async variant of :meth:`execute`: a coroutine function is awaited on the event loop,
         any other callable runs in the SDK's worker pool so that it does not block the loop."""
+        replayer = current_replayer()
+        if replayer is not None:                # a recorded replay: answered from the record
+            # recorded as an async call only when the function is a coroutine function
+            kind = "service_async" if inspect.iscoroutinefunction(self.service_fn) else "service"
+            return replayer.service(workflow, kind, self, args, kwargs)
         if current_sink() is None:
             if inspect.iscoroutinefunction(self.service_fn):
                 return await self.service_fn(*args, **kwargs)

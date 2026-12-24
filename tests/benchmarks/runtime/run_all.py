@@ -1,4 +1,4 @@
-"""Run BM-01, BM-02, BM-03, BM-04, BM-05, BM-06, BM-07, BM-08 and BM-10 in order and write one file per benchmark plus an
+"""Run BM-01, BM-02, BM-03, BM-04, BM-05, BM-06, BM-07, BM-08, BM-10 and BM-12 in order and write one file per benchmark plus an
 index file that lists them.
 
     python3 -m tests.benchmarks.runtime.run_all [--reps 5] [--quick] [--out DIR] [--only BM-01 BM-03]
@@ -13,10 +13,10 @@ import sys
 import time
 
 from tests.benchmarks.runtime import (bm01_dispatch, bm02_turn, bm03_io_concurrency,
-                                bm04_cpu_saturation, bm05_inference, bm06_provenance, bm07_transform, bm08_episode_rounds, bm10_memory_contention, harness as h)
+                                bm04_cpu_saturation, bm05_inference, bm06_provenance, bm07_transform, bm08_episode_rounds, bm10_memory_contention, bm12_replay, harness as h)
 
 SUITE = {"BM-01": bm01_dispatch, "BM-02": bm02_turn, "BM-03": bm03_io_concurrency,
-         "BM-04": bm04_cpu_saturation, "BM-05": bm05_inference, "BM-06": bm06_provenance, "BM-07": bm07_transform, "BM-08": bm08_episode_rounds, "BM-10": bm10_memory_contention}
+         "BM-04": bm04_cpu_saturation, "BM-05": bm05_inference, "BM-06": bm06_provenance, "BM-07": bm07_transform, "BM-08": bm08_episode_rounds, "BM-10": bm10_memory_contention, "BM-12": bm12_replay}
 
 
 def main() -> int:

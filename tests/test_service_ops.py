@@ -109,7 +109,9 @@ def test_an_error_is_recorded_typed_and_still_raised(rec):
         wf.call("boom", 7)
     op, = rows(store, "ops")
     assert op["state"] == "failed"
-    assert json.loads(op["error_json"]) == {"type": "ValueError", "message": "bad 7"}
+    assert json.loads(op["error_json"]) == {"type": "ValueError", "message": "bad 7",
+                                            "module": "builtins", "qualname": "ValueError",
+                                            "args": ["bad 7"]}      # enough to raise it again (replay)
     io, = rows(store, "service_io")
     assert json.loads(io["inputs"]) == {"args": [7], "kwargs": {}}
     assert io["outputs"] is None

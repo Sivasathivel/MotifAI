@@ -20,6 +20,8 @@ class CliError(Exception):
 def dispatch(ns, app_args: List[str]) -> int:
     if ns.command == "run":
         return _run(ns, app_args)
+    if ns.command == "replay":
+        return _replay(ns, app_args)
     if ns.command == "resources":
         return _resources(ns)
     if ns.command == "explain":
@@ -54,6 +56,35 @@ def _run(ns, app_args: List[str]) -> int:
                                print_level=ns.print_level)
     except LaunchError as exc:
         raise CliError(str(exc), exc.code) from None
+
+
+# -- replay ------------------------------------------------------------------------------------
+def _replay(ns, app_args: List[str]) -> int:
+    from motif_ai.runtime.launcher import LaunchError, replay_application
+    from motif_ai.runtime.replay import report_text
+    try:
+        result = replay_application(ns.run, app_args or None, config_file=ns.config,
+                                    force=ns.force, allow_network=ns.allow_network,
+                                    keep_fork=ns.keep_fork, print_level=ns.print_level)
+    except LaunchError as exc:
+        if ns.json:
+            _emit({"replayed": False, "error": str(exc)})
+        raise CliError(str(exc), exc.code) from None
+    if ns.json:
+        _emit({"replayed": result.status == "replayed", "run_id": result.run_id,
+               "source_run_id": result.source_run_id, "status": result.status,
+               "exit_code": result.code, "application_exit": result.app_exit,
+               "ops_answered": result.answered, "branch_id": result.branch_id,
+               "report": result.report, "blocked_network": result.blocked,
+               "forks": result.fork_paths})
+    elif result.status == "diverged" and result.report:
+        print(report_text(result.report), file=sys.stderr)
+        print(f"kept as branch {result.branch_id} (run {result.run_id}) of run "
+              f"{result.source_run_id}", file=sys.stderr)
+    else:
+        print(f"replayed run {result.source_run_id} as {result.run_id}: {result.answered} op(s) "
+              "answered from the record, none called", file=sys.stderr)
+    return result.code
 
 
 # -- resources ---------------------------------------------------------------------------------

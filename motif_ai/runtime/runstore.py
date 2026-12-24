@@ -231,6 +231,11 @@ class RunStore:
         self._guard("set_status", lambda: self._conn.execute(
             "UPDATE runs SET status=? WHERE run_id=?", (status, run_id)))
 
+    def set_branch(self, run_id: str, branch_id: str) -> None:
+        """Mark a run as a branch of the run it was started from (``parent_run_id``)."""
+        self._guard("set_branch", lambda: self._conn.execute(
+            "UPDATE runs SET branch_id=? WHERE run_id=?", (branch_id, run_id)))
+
     def finish_run(self, run_id: str, status: str, exit_code: Optional[int],
                    error: Optional[Dict[str, Any]] = None) -> None:
         """``error`` is ``{"type", "message", "traceback"}`` of an uncaught exception."""

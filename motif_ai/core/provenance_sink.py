@@ -293,6 +293,28 @@ def op_prepared(token: Optional[OpToken], prepared: Any) -> None:
         _failed("prepared")
 
 
+def op_input(token: Optional[OpToken], user_input: str) -> None:
+    """The input of a turn that has no memory (a turn with memory reports it in ``op_prepared``)."""
+    if token is None:
+        return
+    try:
+        token.sink.op_input(token.inner, user_input)
+    except Exception:                           # noqa: BLE001
+        _failed("input")
+
+
+def store_opened(workflow: Any, store: Any) -> None:
+    """A workflow opened (or was given) its memory store: where the store stood, so that a
+    replay can fork it as the run first saw it."""
+    sink = _sink
+    if sink is None:
+        return
+    try:
+        sink.store_opened(workflow, store)
+    except Exception:                           # noqa: BLE001
+        _failed("store")
+
+
 def op_end(token: Optional[OpToken], workflow: Any, response: Any = None, prepared: Any = None,
            call: Any = None, error: Optional[BaseException] = None) -> None:
     if token is None:

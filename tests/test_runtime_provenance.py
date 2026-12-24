@@ -195,7 +195,10 @@ def test_without_memory_there_is_an_op_but_no_prompt(rec):
     AgentNode(wf, "A", role="r", llm=CustomLLM(lambda p, context=None, **k: "hi"))
     wf.send("A", "x")
     settle(store)
-    assert len(rows(store, "ops")) == 1 and rows(store, "turn_provenance") == []
+    assert len(rows(store, "ops")) == 1
+    turn, = rows(store, "turn_provenance")             # the input and the reply (replay needs them)...
+    assert json.loads(turn["phases_json"])["input"] == "x" and turn["reply_text"] == "hi"
+    assert not turn["system_prompt"]                   # ...but no prompt was built
     wf.close_sync()
 
 
