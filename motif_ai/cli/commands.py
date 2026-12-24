@@ -93,11 +93,12 @@ def _explain(ns) -> int:
              "module_sites": [s.to_dict() for s in r.module_sites],
              "functions": [{"name": f.qualname, "line": f.line, "status": f.status,
                             "reason": f.reason or None, "sites": [s.to_dict() for s in f.sites],
-                            "barriers": [asdict(b) for b in f.barriers]} for f in r.functions]}
+                            "barriers": [asdict(b) for b in f.barriers],
+                            "loops": [l.to_dict() for l in f.loops]} for f in r.functions]}
             for r in reports]})
         return 0
     for r in reports:
-        shown = [f for f in r.functions if f.sites]
+        shown = [f for f in r.functions if f.sites or f.loops]
         if r.error:
             print(f"{r.path}\n  cannot be analysed: {r.error}")
         elif shown or r.module_sites:
@@ -121,6 +122,16 @@ def _explain(ns) -> int:
                 if b.waits_for:
                     print(f"    line {b.line:<5} barrier ({b.kind}): waits for "
                           f"{', '.join(b.waits_for)}; {b.reason}")
+            for lp in f.loops:
+                if lp.eligible:
+                    print(f"    line {lp.line:<5} loop over {lp.iterable}: iterations can overlap; "
+                          f"{len(lp.sites)} managed call(s), {len(lp.reductions)} reduction(s) "
+                          "committed in order")
+                    for note in lp.assumptions:
+                        print(f"      assumed: {note}")
+                else:
+                    print(f"    line {lp.line:<5} loop over {lp.iterable}: runs one iteration at a "
+                          f"time: {lp.reason}")
     print(f"\n{totals['files']} file(s), {totals['functions']} function(s) "
           f"({totals['refused']} refused, {totals['opted_out']} opted out), "
           f"{totals['sites']} managed call(s): {totals['deferred']} could start early, "

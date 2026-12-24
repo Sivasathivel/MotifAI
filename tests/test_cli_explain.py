@@ -76,3 +76,26 @@ def test_a_file_with_no_managed_calls_says_so_briefly(tmp_path):
     (tmp_path / "plain.py").write_text("def f():\n    return 1\n")
     out = _explain(str(tmp_path / "plain.py"))
     assert out.returncode == 0 and "0 managed call(s)" in out.stdout
+
+
+LOOPS = textwrap.dedent('''
+    def fine(wf, items, results):
+        for item in items:
+            results.append(wf.send("A", item).content)
+
+    def carried(wf, items):
+        prev = ""
+        for item in items:
+            prev = wf.send("A", prev + item).content
+''')
+
+
+def test_loops_are_reported_with_the_reason_they_stay_sequential(tmp_path):
+    path = tmp_path / "loops.py"
+    path.write_text(LOOPS)
+    text = _explain(str(path)).stdout
+    assert "loop over items: iterations can overlap; 1 managed call(s), 1 reduction(s)" in text
+    assert "runs one iteration at a time: prev is read at line 9 before it is set" in text
+    data = json.loads(_explain(str(path), "--json").stdout)
+    loops = {f["name"]: f["loops"] for f in data["files"][0]["functions"]}
+    assert loops["fine"][0]["eligible"] is True and loops["carried"][0]["eligible"] is False

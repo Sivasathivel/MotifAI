@@ -98,6 +98,7 @@ class FunctionReport:
     sites: List[Site] = field(default_factory=list)
     barriers: List[Barrier] = field(default_factory=list)
     plan: Plan = field(default_factory=Plan, repr=False, compare=False)
+    loops: List[Any] = field(default_factory=list)       # loops.LoopReport, for Tier S2
     node: Optional[ast.AST] = field(default=None, repr=False, compare=False)
 
     @property
@@ -146,7 +147,7 @@ def _walk(node: ast.AST, into_scopes: bool = True) -> Iterator[ast.AST]:
 class _Facts:
     """Everything the analysis asks of one statement, found in a single walk."""
     __slots__ = ("names", "bound", "stores", "calls", "barrier", "yields", "scope_names",
-                 "declared")
+                 "declared", "loops")
 
     def __init__(self) -> None:
         self.names: Set[str] = set()          # every Name, nested scopes included
@@ -157,6 +158,7 @@ class _Facts:
         self.yields = False
         self.scope_names: Set[str] = set()    # Names inside nested functions, lambdas, classes
         self.declared: Set[str] = set()       # global / nonlocal names
+        self.loops = False                    # holds a for/while loop outside nested scopes
 
 
 _BARRIER_NODES = (ast.Return, ast.Raise, ast.Assert, ast.Try, ast.With, ast.AsyncWith, ast.Delete,
@@ -167,12 +169,13 @@ if hasattr(ast, "Match"):
     _BARRIER_NODES += (ast.Match,)
 
 # What _scan does at each kind of node (nodes of any other kind only have their children visited).
-_NAME, _DEF, _LAMBDA, _IMPORT, _HANDLER, _DECLARE, _CALL, _YIELD, _BARRIER = range(1, 10)
+_NAME, _DEF, _LAMBDA, _IMPORT, _HANDLER, _DECLARE, _CALL, _YIELD, _BARRIER, _LOOP = range(1, 11)
 _CODES: Dict[type, int] = {ast.Name: _NAME, ast.FunctionDef: _DEF, ast.AsyncFunctionDef: _DEF,
                            ast.ClassDef: _DEF, ast.Lambda: _LAMBDA, ast.Import: _IMPORT,
                            ast.ImportFrom: _IMPORT, ast.ExceptHandler: _HANDLER,
                            ast.Global: _DECLARE, ast.Nonlocal: _DECLARE, ast.Call: _CALL,
-                           ast.Yield: _YIELD, ast.YieldFrom: _YIELD}
+                           ast.Yield: _YIELD, ast.YieldFrom: _YIELD, ast.For: _LOOP,
+                           ast.While: _LOOP}
 _CODES.update({kind: _BARRIER for kind in _BARRIER_NODES})
 _FIELDS: Dict[type, Tuple[str, ...]] = {}
 _AST = ast.AST
@@ -217,6 +220,9 @@ def _scan(stmt: ast.stmt) -> _Facts:
                 facts.declared.update(node.names)
                 if top:
                     facts.barrier = True
+            elif code == _LOOP:
+                if top:
+                    facts.loops = True
             elif top and node is not stmt:
                 if code == _CALL:
                     func = node.func
@@ -424,7 +430,8 @@ class _Pending:
         self.site, self.args = site, args
 
 
-def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
+def _analyse_function(node: ast.AST, qualname: str,
+                      methods: Optional[Dict[str, ast.AST]] = None) -> FunctionReport:
     report = FunctionReport(qualname=qualname, line=node.lineno, status="analysed")
     if _is_opted_out(node):
         report.status, report.reason = "opted-out", "decorated with @sequential"
@@ -531,6 +538,8 @@ def _analyse_function(node: ast.AST, qualname: str) -> FunctionReport:
     index = len(node.body)
     plan.end_waits = settle_all(end, "end of function")
     plan.waits.pop(index, None)
+    from motif_ai.runtime.loops import analyse_loops
+    report.loops = analyse_loops(node, methods)
     return report
 
 
@@ -551,18 +560,19 @@ def analyse_tree(tree: ast.Module, path: str = "<string>") -> ModuleReport:
     the transformer rewrites exactly what the report describes."""
     report = ModuleReport(path=path)
 
-    def visit(body: List[ast.stmt], prefix: str) -> None:
+    def visit(body: List[ast.stmt], prefix: str, methods: Optional[Dict[str, ast.AST]] = None) -> None:
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = f"{prefix}{stmt.name}"
-                report.functions.append(_analyse_function(stmt, name))
-                visit(stmt.body, f"{name}.<locals>.")
+                report.functions.append(_analyse_function(stmt, name, methods))
+                visit(stmt.body, f"{name}.<locals>.", methods)
             elif isinstance(stmt, ast.ClassDef):
-                visit(stmt.body, f"{prefix}{stmt.name}.")
+                visit(stmt.body, f"{prefix}{stmt.name}.",
+                      {s.name: s for s in stmt.body if isinstance(s, ast.FunctionDef)})
             else:
                 for child in ast.iter_child_nodes(stmt):      # defs inside if/try/with blocks
                     if isinstance(child, ast.stmt):
-                        visit([child], prefix)
+                        visit([child], prefix, methods)
 
     def module_level_sites(body: List[ast.stmt]) -> None:
         for stmt in body:
