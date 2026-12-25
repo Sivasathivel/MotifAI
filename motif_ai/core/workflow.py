@@ -65,7 +65,7 @@ from motif_ai.core.agent_memory import (
 )
 from motif_ai.core.context import next_episode_tag
 from motif_ai.core import instances as _instances
-from motif_ai.core.replay_hook import current_replayer
+from motif_ai.core.replay_hook import Live, current_replayer
 from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
@@ -427,10 +427,10 @@ class Workflow:
                 config = self.memory_config
                 replayer = current_replayer()
                 if config.store is not None:
-                    store_opened(self, config.store)
                     # A replay writes to a copy of the memory it was given, never to it.
                     store = config.store if replayer is None \
                         else replayer.fork_store(self, config.store, close_source=False)
+                    store_opened(self, store)
                     self._memory_store = store
                     store.attach_daemon(MaintenanceDaemon.instance())
                 else:
@@ -463,8 +463,11 @@ class Workflow:
                     embedding_retries=config.embedding_retries,
                 )
                 replayer = current_replayer()
-                if replayer is None or not config.durable:
-                    return source               # a replay's memory that lives in memory is its own
+                if replayer is None:
+                    return source
+                if not config.durable:
+                    replayer.check_ephemeral(self)     # memory that lives in memory is its own
+                    return source
                 return replayer.fork_store(self, source, close_source=True)
             except MemoryInUseError as exc:
                 raise MemoryStoreError(
@@ -609,9 +612,12 @@ class Workflow:
             memory budget.  Only within one workflow.
         """
         replayer = current_replayer()
-        if replayer is not None:                     # a recorded replay: answered from the record
+        if replayer is not None:                     # a replay: answered from the record, or live
             self._get_agent_state(agent_name)
-            return replayer.send(self, "send", agent_name, user_input)
+            answer = replayer.answer(self, "send", agent_name, user_input)
+            if not isinstance(answer, Live):
+                return answer
+            user_input = answer.user_input
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
         response = contextvars.copy_context().run(
@@ -779,9 +785,12 @@ class Workflow:
         :meth:`send`.
         """
         replayer = current_replayer()
-        if replayer is not None:                     # a recorded replay: answered from the record
+        if replayer is not None:                     # a replay: answered from the record, or live
             self._get_agent_state(agent_name)
-            return replayer.send(self, "send_async", agent_name, user_input)
+            answer = replayer.answer(self, "send_async", agent_name, user_input)
+            if not isinstance(answer, Live):
+                return answer
+            user_input = answer.user_input
         # A task copies the context: what is bound for this call does not leak into the caller's.
         turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
         if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
@@ -1003,10 +1012,15 @@ class Workflow:
         """
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
-        if replayer is not None:                     # a recorded replay: answered from the record
+        if replayer is not None:                     # a replay: answered from the record, or live
             # an agent that cannot stream (or is buffered) answers a stream with a send
             kind = "stream" if _streams(state) else "send"
-            return (yield from replayer.stream(self, kind, agent_name, user_input))
+            answer = replayer.answer(self, kind, agent_name, user_input)
+            if not isinstance(answer, Live):
+                if answer.content:
+                    yield answer.content
+                return answer
+            user_input = answer.user_input
         if not _streams(state):
             return (yield from self._stream(agent_name, user_input, _parent_span_id, refs))
         # With the runtime, the agent's turn is held while the caller reads, and given back when
@@ -1108,11 +1122,14 @@ class Workflow:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
-        if replayer is not None:                     # a recorded replay: answered from the record
+        if replayer is not None:                     # a replay: answered from the record, or live
             kind = "stream_async" if _streams(state) else "send_async"
-            for piece in replayer.stream(self, kind, agent_name, user_input):
-                yield piece
-            return
+            answer = replayer.answer(self, kind, agent_name, user_input)
+            if not isinstance(answer, Live):
+                if answer.content:
+                    yield answer.content
+                return
+            user_input = answer.user_input
         if not _streams(state):
             async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs):
                 yield piece

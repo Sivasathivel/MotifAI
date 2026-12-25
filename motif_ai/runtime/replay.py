@@ -31,9 +31,10 @@ import socket
 import sys
 import threading
 import uuid
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from motif_ai.core.llm import Message
+from motif_ai.core.replay_hook import LIVE, Live
 from motif_ai.runtime import codec
 from motif_ai.runtime.inspection import _json, _text
 from motif_ai.runtime.runstore import RunStore
@@ -77,74 +78,223 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+class LivePlan:
+    """What a live replay is asked to do (all ``None``/empty for a recorded replay)."""
+
+    def __init__(self, selector: Optional[str] = None, on_divergence: bool = False,
+                 sets: Optional[Dict[str, Any]] = None, branch: Optional[str] = None,
+                 reuse: Sequence[str] = (), rerun: Sequence[str] = (),
+                 allow_effects: Sequence[str] = ()) -> None:
+        self.selector = selector                 # --from: where the live part starts
+        self.on_divergence = on_divergence       # --live: from the first divergence
+        self.sets = dict(sets or {})             # --set: input, system_prompt, model, param.X
+        self.branch = branch                     # --branch: a branch of the run, or "trunk"
+        self.reuse, self.rerun, self.allow_effects = list(reuse), list(rerun), list(allow_effects)
+        for name, sels in (("--reuse", self.reuse), ("--rerun", self.rerun),
+                           ("--allow-effects", self.allow_effects)):
+            for sel in sels:
+                if not sel or sel.count(":") > 2:
+                    raise ReplayUnavailable(f"{name} {sel!r}: use TOOL, AGENT:TOOL, WF:AGENT:TOOL, "
+                                            "effects or all")
+        both = set(self.reuse) & set(self.rerun)
+        if both:
+            raise ReplayUnavailable(f"{', '.join(sorted(both))} is in both --reuse and --rerun")
+
+    @property
+    def wanted(self) -> bool:
+        return self.selector is not None or self.on_divergence
+
+
+def parse_sets(items: Sequence[str]) -> Dict[str, Any]:
+    """``--set KEY=VALUE`` items: ``input``, ``system_prompt`` (``@file`` reads a file),
+    ``model``, ``tool_result`` (the answer of the first tool call of the op), ``param.NAME`` (a JSON
+    value, else text)."""
+    out: Dict[str, Any] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise ReplayUnavailable(f"--set is KEY=VALUE, got {item!r}")
+        if value.startswith("@"):
+            try:
+                with open(value[1:], encoding="utf-8") as handle:
+                    value = handle.read()
+            except OSError as exc:
+                raise ReplayUnavailable(f"--set {key}: cannot read {value[1:]}: {exc}") from None
+        if key in ("input", "system_prompt", "model", "tool_result"):
+            out[key] = value
+        elif key.startswith("param.") and len(key) > 6:
+            try:
+                out.setdefault("params", {})[key[6:]] = json.loads(value)
+            except ValueError:
+                out.setdefault("params", {})[key[6:]] = value
+        else:
+            raise ReplayUnavailable(
+                f"--set {key}: not an override (use input, system_prompt, model, tool_result, param.NAME)")
+    return out
+
+
 class Replayer:
     """Answers the ops of one recorded run.  Thread-safe; installed with
-    :func:`motif_ai.core.replay_hook.configure_replayer`."""
+    :func:`motif_ai.core.replay_hook.configure_replayer`.
 
-    def __init__(self, store: RunStore, run: Dict[str, Any], redactor: Any) -> None:
+    With a :class:`LivePlan` the ops before the start of the live part are answered and, from
+    there on, calls run for real (``answer`` returns ``Live``)."""
+
+    def __init__(self, store: RunStore, run: Dict[str, Any], redactor: Any,
+                 plan: Optional[LivePlan] = None) -> None:
         self.store, self.run, self.redactor = store, run, redactor
+        self.plan = plan or LivePlan()
         self.run_id = run["run_id"]
         self._lock = threading.RLock()
         self.stop: Optional[ReplayStop] = None
         self.answered = 0
         self.blocked: List[str] = []
         self._forks: List[Tuple[Any, str, Any, bool]] = []   # fork, branch id, source, we opened it
+        self._fork_workflows: Dict[str, int] = {}            # workflow id -> forks opened
         self.keep_fork = False
         self.fork_paths: List[str] = []
+        self.live = False
+        self.live_info: Optional[Dict[str, Any]] = None      # where the live part started
+        self.followed: Optional[str] = None                  # branch run id being followed
+        self._answered_in: Dict[str, int] = {}               # workflow id -> ops answered
+        self.on_live = None                                  # called once when the live part starts
+        self._tool_pool: Optional[List[Dict[str, Any]]] = None     # recorded tool calls, unused
+        self._tool_override_used = False
+        self.tool_log: List[Dict[str, Any]] = []             # what each tool call of the live part did
         note = self._notes()
         self.cuts: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_cuts") or {})
+        self.ends: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_ends") or {})
         self._check_record(note)
         self._index()
+        self._find_branches()
+        if self.plan.selector is not None:
+            self._resolve_from()
+        elif self.plan.sets:
+            raise ReplayUnavailable("--set needs --from: it changes the op the live part starts at")
 
     # -- the record -------------------------------------------------------------------------
-    def _notes(self) -> Dict[str, Any]:
+    def _notes(self, run: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         try:
-            return json.loads(self.run.get("config_json") or "{}")
+            return json.loads((run or self.run).get("config_json") or "{}")
         except ValueError:
             return {}
 
-    def _check_record(self, note: Dict[str, Any]) -> None:
+    def _check_record(self, note: Dict[str, Any], run: Optional[Dict[str, Any]] = None) -> None:
+        run = run or self.run
+        rid = run["run_id"]
         marker = note.get("replay_record")
         if not isinstance(marker, dict) or marker.get("codec") != codec.CODEC:
             raise ReplayUnavailable(
-                f"run {self.run_id} was recorded without replay support (its values are not "
+                f"run {rid} was recorded without replay support (its values are not "
                 "written in a form that can be restored exactly); record it again with "
                 "'motif-ai run'")
         capture = (note.get("observability") or {}).get("capture", "full")
         if capture != "full":
             raise ReplayUnavailable(
-                f"run {self.run_id} was recorded with capture={capture}: its inputs and outputs "
+                f"run {rid} was recorded with capture={capture}: its inputs and outputs "
                 "were not kept, so it cannot be replayed (nothing is guessed)")
         provenance = note.get("provenance") or {}
         if not provenance.get("complete", False):
             raise ReplayUnavailable(
-                f"run {self.run_id} has an incomplete record (dropped "
+                f"run {rid} has an incomplete record (dropped "
                 f"{provenance.get('dropped')}, degraded {provenance.get('degraded')}, failed "
                 f"{provenance.get('failed_records')}, recorder errors "
                 f"{provenance.get('recorder_errors')}), so it cannot be replayed")
-        if self.run.get("dropped"):
-            raise ReplayUnavailable(f"run {self.run_id} dropped {self.run['dropped']} records")
-        if self.run["status"] in ("starting", "inprogress", "running", "draining"):
-            raise ReplayUnavailable(f"run {self.run_id} is still active")
+        if run.get("dropped"):
+            raise ReplayUnavailable(f"run {rid} dropped {run['dropped']} records")
+        if run["status"] in ("starting", "inprogress", "running", "draining"):
+            raise ReplayUnavailable(f"run {rid} is still active")
 
-    def _index(self) -> None:
-        """The ops to answer, per ``(workflow_id, node)`` in issue order.  An op with a ``call``
-        parent was made inside another op, which is answered whole: it is not issued again."""
+    def _run_ops(self, run: Dict[str, Any]) -> Dict[Tuple[str, str], List[Tuple]]:
+        """The ops of one run to answer, per ``(workflow_id, node)`` in issue order, as
+        ``(op_id, seq, kind, state, run_id)``.  An op with a ``call`` parent was made inside another
+        op, which is answered whole: it is not issued again.  A branch is its parent's ops up to
+        where it went live, then its own."""
+        rid = run["run_id"]
+        info = (self._notes(run).get("replay") or {})
+        out: Dict[Tuple[str, str], List[Tuple]] = {}
+        if info.get("mode") == "live" and run.get("parent_run_id"):
+            parent = self.store._query("SELECT * FROM runs WHERE run_id=?",
+                                       (run["parent_run_id"],))
+            if not parent:
+                raise ReplayUnavailable(f"run {rid} is a branch of run {run['parent_run_id']}, "
+                                        "which is no longer in the run store")
+            self._check_record(self._notes(parent[0]), parent[0])
+            before = {(w, n): int(c) for w, n, c in (info.get("from") or {}).get("prefix", [])}
+            for key, ops in self._run_ops(parent[0]).items():
+                if before.get(key):
+                    out[key] = ops[:before[key]]
         covered = {r["op_id"] for r in self.store.iter_query(
-            "SELECT DISTINCT op_id FROM op_parents WHERE run_id=? AND kind='call'",
-            (self.run_id,))}
-        self.expected: Dict[Tuple[str, str], List[Tuple[str, int, str, str]]] = {}
-        self.total = 0
+            "SELECT DISTINCT op_id FROM op_parents WHERE run_id=? AND kind='call'", (rid,))}
         for op in self.store.iter_query(
                 "SELECT op_id, seq, kind, workflow_id, agent_id, node_id, state FROM ops "
-                "WHERE run_id=? ORDER BY seq, op_id", (self.run_id,)):
+                "WHERE run_id=? ORDER BY seq, op_id", (rid,)):
             if op["op_id"] in covered or op["state"] == "cancelled":
                 continue
             who = op["agent_id"] if op["kind"] in AGENT_KINDS else op["node_id"]
-            self.expected.setdefault((op["workflow_id"] or "", who or ""), []).append(
-                (op["op_id"], op["seq"], op["kind"], op["state"]))
-            self.total += 1
+            out.setdefault((op["workflow_id"] or "", who or ""), []).append(
+                (op["op_id"], op["seq"], op["kind"], op["state"], rid))
+        return out
+
+    def _index(self) -> None:
+        self.expected = self._run_ops(self.run)
+        self.total = sum(len(v) for v in self.expected.values())
         self._next: Dict[Tuple[str, str], int] = {key: 0 for key in self.expected}
+
+    def _find_branches(self) -> None:
+        """Branches of this run that continue it live, by the call where each went live."""
+        self.branch_points: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
+        for child in self.store._query(
+                "SELECT * FROM runs WHERE parent_run_id=? AND branch_id IS NOT NULL ORDER BY started",
+                (self.run_id,)):
+            info = self._notes(child).get("replay") or {}
+            start = info.get("from") or {}
+            if info.get("mode") != "live" or not start:
+                continue
+            self.branch_points.setdefault(
+                (start["workflow_id"], start["node"], int(start["position"])), []).append(child)
+        known = {c["run_id"] for kids in self.branch_points.values() for c in kids}
+        if self.plan.branch not in (None, "trunk") and \
+                self.plan.branch not in known and not any(
+                    k.startswith(self.plan.branch) for k in known):
+            raise ReplayUnavailable(
+                f"{self.plan.branch!r} is not a branch of run {self.run_id}"
+                + (f" (its branches: {', '.join(sorted(known))})" if known else " (it has none)"))
+
+    def _resolve_from(self) -> None:
+        """``--from``: the one op of the run where the live part starts."""
+        from motif_ai.runtime import inspection
+        sel = self.plan.selector
+        try:
+            hits = (inspection.find_by_turn(self.store, self.run_id, sel)
+                    if ":" in sel and not sel.startswith("op:")
+                    else inspection.find_by_op(self.store, self.run_id, sel))
+        except inspection.InspectError as exc:
+            raise ReplayUnavailable(f"--from: {exc}") from None
+        if not hits:
+            raise ReplayUnavailable(f"--from {sel}: no such op or turn in run {self.run_id}")
+        if len(hits) > 1:
+            raise ReplayUnavailable(
+                f"--from {sel} fits {len(hits)} ops ({', '.join(h['op_id'] for h in hits[:5])}); "
+                "name one with op:ID")
+        op = hits[0]
+        for key, ops in self.expected.items():
+            for pos, item in enumerate(ops):
+                if item[0] == op["op_id"]:
+                    self.from_key, self.from_pos, self.from_op = key, pos, item
+                    self._check_overrides(op)
+                    return
+        raise ReplayUnavailable(f"--from {sel}: that op was made inside another op, which is "
+                                "answered whole; start from the op that contains it")
+
+    def _check_overrides(self, op: Dict[str, Any]) -> None:
+        sets = self.plan.sets
+        agent_only = [k for k in ("input", "system_prompt", "model", "params", "tool_result")
+                      if k in sets]
+        if agent_only and op["kind"] not in AGENT_KINDS:
+            raise ReplayUnavailable(f"--set {', '.join(agent_only)} needs an agent turn; "
+                                    f"{op['op_id']} is a {op['kind']} call")
 
     # -- stopping ---------------------------------------------------------------------------
     def _diverge(self, reason: str, workflow_id: str, who: str, **detail: Any) -> ReplayDivergence:
@@ -163,13 +313,23 @@ class Replayer:
             self.stop = ReplayDivergence(report)
             raise self.stop
 
+    def _refuse(self, reason: str, **detail: Any) -> ReplayStop:
+        """Stop the replay for a reason that is not a divergence (the live part cannot be placed,
+        a tool is not allowed)."""
+        with self._lock:
+            if self.stop is None:
+                self.stop = ReplayStop({"reason": reason, "ops_answered": self.answered, **detail})
+            raise self.stop
+
     def finish(self, status: str, exit_code: int) -> Optional[Dict[str, Any]]:
         """After the application ended: the report of a divergence, or ``None`` for a faithful
         replay.  Recorded ops the application never issued, and a different exit status, are
-        divergences too."""
+        divergences too.  In a live replay the recorded part has no more to say once it ended."""
         with self._lock:
             if self.stop is not None:
                 return self.stop.report
+            if self.live:
+                return None
             unissued = [(key, ops[self._next[key]:]) for key, ops in self.expected.items()
                         if self._next[key] < len(ops)]
             if unissued:
@@ -190,53 +350,184 @@ class Replayer:
                 return self.stop.report
             return None
 
+    # -- the live part ----------------------------------------------------------------------
+    def _enter_live(self, workflow, who: str, kind: str, why: str, user_input: str,
+                    detail: Optional[Dict[str, Any]] = None) -> Live:
+        """The call being made is the first one to run for real."""
+        key = (workflow.workflow_id, who)
+        if self.followed is not None:
+            raise self._refuse(
+                "the live part cannot start inside a branch: its memory is not kept (replay the "
+                "run it came from, or start live before the branch point)", workflow_id=key[0],
+                node=who)
+        if self._forks:
+            raise self._refuse(
+                "the application opened memory before the live part, so memory cannot be put "
+                "as it was at the live part (open it from the first live call on)",
+                workflow_id=key[0], node=who)
+        self.live = True
+        position = self._next.get(key, 0)
+        self.live_info = {
+            "workflow_id": key[0], "node": who, "kind": kind, "position": position, "why": why,
+            "op_id": self.from_op[0] if why == "from" else None,
+            "prefix": [[w, n, c] for (w, n), c in sorted(self._next.items()) if c],
+            **(detail or {})}
+        if why == "from" and kind in AGENT_KINDS:
+            user_input = self._apply_sets(workflow, who, user_input)
+        if self.on_live is not None:
+            self.on_live(self.live_info)
+        return Live(user_input)
+
+    def _apply_sets(self, workflow, who: str, user_input: str) -> str:
+        sets = self.plan.sets
+        agent = workflow._get_agent_state(who).agent
+        if "system_prompt" in sets:
+            agent.system_prompt = sets["system_prompt"]
+        llm = agent.llm
+        if "model" in sets:
+            if not hasattr(llm, "model"):
+                raise self._refuse(f"--set model: the LLM of agent {who!r} "
+                                   f"({type(llm).__name__}) has no model setting")
+            llm.model = sets["model"]
+        for name, value in (sets.get("params") or {}).items():
+            if name.startswith("_") or not hasattr(llm, name) or callable(getattr(llm, name)):
+                options = sorted(n for n in vars(llm) if not n.startswith("_")
+                                 and not callable(getattr(llm, n))) if llm is not None else []
+                raise self._refuse(f"--set param.{name}: the LLM of agent {who!r} has no such "
+                                   f"setting (it has: {', '.join(options) or 'none'})")
+            setattr(llm, name, value)
+        return sets.get("input", user_input)
+
+    def check_ephemeral(self, workflow) -> None:
+        """A workflow whose memory lives in memory is opened: after recorded turns of it were
+        answered the live part could not see what they wrote, so the replay stops."""
+        with self._lock:
+            if self.live and self._answered_in.get(workflow.workflow_id):
+                raise self._refuse(
+                    "the memory of this workflow lives only in memory, so what its recorded turns "
+                    "wrote cannot be put back for the live part", workflow_id=workflow.workflow_id)
+
     # -- answering --------------------------------------------------------------------------
-    def _take(self, kind: str, workflow, who: str, actual: Dict[str, Any]
-              ) -> Tuple[str, str, Dict[str, Any]]:
+    def _mismatch(self, reason: str, workflow, who: str, kind: str, user_input: str, **detail):
+        """The application did something the record does not hold.  Normally a divergence; with
+        ``--live`` the live part starts here."""
+        if self.plan.on_divergence and self.plan.selector is None and not self.live \
+                and self.stop is None:
+            return None, self._enter_live(workflow, who, kind, "divergence", user_input,
+                                          {"divergence": {"reason": reason, **{
+                                              k: v for k, v in detail.items()
+                                              if k in ("expected", "actual")}}})
+        raise self._diverge(reason, workflow.workflow_id, who, **detail)
+
+    def _take(self, kind: str, workflow, who: str, actual: Dict[str, Any], user_input: str):
         """The next recorded op of this node, checked against what is being issued.  Returns
-        ``(op_id, state, row)``.  Raises a divergence when it does not fit."""
+        ``((op_id, state, row), None)``, or ``(None, Live)`` when the live part starts here.
+        Raises a divergence when it does not fit."""
         workflow_id = workflow.workflow_id
         key = (workflow_id, who)
         with self._lock:
             if self.stop is not None:
                 raise self.stop
-            ops = self.expected.get(key, [])
+            if self.live:
+                return None, Live(user_input)
             at = self._next.get(key, 0)
+            ops = self.expected.get(key, [])
+            if self.plan.selector is not None and key == self.from_key and at == self.from_pos:
+                return None, self._enter_live(workflow, who, kind, "from", user_input)
+            if (workflow_id, who, at) in self.branch_points:
+                self._choose_branch(workflow, who, kind, user_input, actual)
+                ops = self.expected.get(key, [])
             if at >= len(ops):
-                raise self._diverge(
-                    "the application issued a call the run never made", workflow_id, who,
-                    actual={"kind": kind, **actual})
-            op_id, seq, recorded_kind, state = ops[at]
+                return self._mismatch(
+                    "the application issued a call the run never made", workflow, who, kind,
+                    user_input, actual={"kind": kind, **actual})
+            op_id, seq, recorded_kind, state, run_id = ops[at]
             if recorded_kind != kind:
-                raise self._diverge(
+                return self._mismatch(
                     f"the run made a {recorded_kind!r} call here; the application made {kind!r}",
-                    workflow_id, who, expected={"op_id": op_id, "kind": recorded_kind},
+                    workflow, who, kind, user_input,
+                    expected={"op_id": op_id, "kind": recorded_kind},
                     actual={"kind": kind, **actual})
-            row = self._row(op_id, recorded_kind)
+            row = self._row(op_id, recorded_kind, run_id)
             expected_input = row["input"]
             if expected_input is None:
                 raise self._diverge(
                     "the run kept no text for this call (the run store was under pressure), so "
                     "it cannot be replayed", workflow_id, who, expected={"op_id": op_id})
             if row["input_norm"] != actual["input_norm"]:
-                raise self._diverge(
-                    "the application's input differs from the recorded input", workflow_id, who,
+                return self._mismatch(
+                    "the application's input differs from the recorded input", workflow, who,
+                    kind, user_input,
                     expected={"op_id": op_id, "kind": recorded_kind,
                               "input": _excerpt(row["input_show"]),
                               "input_hash": _digest(row["input_norm"])},
                     actual={"kind": kind, "input": _excerpt(actual["input_show"]),
                             "input_hash": _digest(actual["input_norm"])})
             if state not in ("completed", "failed"):
-                raise self._diverge(
+                return self._mismatch(
                     f"the run stopped while this call was {state}; it has no result to give",
-                    workflow_id, who, expected={"op_id": op_id, "kind": recorded_kind})
+                    workflow, who, kind, user_input,
+                    expected={"op_id": op_id, "kind": recorded_kind})
             self._next[key] = at + 1
             self.answered += 1
-            return op_id, state, row
+            self._answered_in[workflow_id] = self._answered_in.get(workflow_id, 0) + 1
+            return (op_id, state, row), None
 
-    def _row(self, op_id: str, kind: str) -> Dict[str, Any]:
+    def _choose_branch(self, workflow, who: str, kind: str, user_input: str,
+                       actual: Dict[str, Any]) -> None:
+        """The run has branches that went live at this call.  Follow the one the application's
+        call belongs to: the one whose first call is this input, or the run itself when its own
+        call is.  When that is not clear the replay stops and lists them (``--branch`` chooses)."""
+        key = (workflow.workflow_id, who)
+        at = self._next.get(key, 0)
+        candidates = self.branch_points[(key[0], key[1], at)]
+        choice = self.plan.branch
+        if choice == "trunk":
+            return
+        if choice is not None:
+            picked = [c for c in candidates if c["run_id"].startswith(choice)]
+            if not picked:
+                return                                   # a branch of another point: go on
+            self._follow(picked[0], key, at)
+            return
+        trunk = self.expected.get(key, [])
+        matches = []
+        if at < len(trunk) and trunk[at][2] == kind:
+            row = self._row(trunk[at][0], kind, trunk[at][4])
+            if row["input_norm"] == actual["input_norm"]:
+                matches.append(None)                     # the run itself
+        for child in candidates:
+            theirs = self._run_ops(child).get(key, [])      # the run's calls before, then its own
+            if len(theirs) > at and theirs[at][2] == kind:
+                row = self._row(theirs[at][0], kind, child["run_id"])
+                if row["input_norm"] == actual["input_norm"]:
+                    matches.append(child)
+        if len(matches) == 1:
+            if matches[0] is not None:
+                self._follow(matches[0], key, at)
+            return
+        options = ["trunk"] + [c["run_id"] for c in candidates]
+        if not matches:
+            return                                        # nothing it knows: a divergence follows
+        raise self._refuse(
+            f"the run has {len(candidates)} branch(es) at this call and the application's call "
+            "fits more than one; choose with --branch (" + ", ".join(options) + ")",
+            workflow_id=key[0], node=who, branches=options)
+
+    def _follow(self, child: Dict[str, Any], key, at: int) -> None:
+        """From this call the ops are the branch's: rebuild the lists as parent-so-far plus the
+        branch (whose own list starts with the parent's calls before it went live)."""
+        self.followed = child["run_id"]
+        ops = self._run_ops(child)
+        done = dict(self._next)
+        for other in set(self.expected) | set(ops):
+            self.expected[other] = ops.get(other, self.expected.get(other, [])[:done.get(other, 0)])
+            self._next.setdefault(other, 0)
+        self.total = sum(len(v) for v in self.expected.values())
+
+    def _row(self, op_id: str, kind: str, run_id: Optional[str] = None) -> Dict[str, Any]:
         """What the record holds of one op, read when it is answered."""
-        store, run_id = self.store, self.run_id
+        store, run_id = self.store, run_id or self.run_id
         op = store._query("SELECT error_json FROM ops WHERE run_id=? AND op_id=?",
                           (run_id, op_id))[0]
         row: Dict[str, Any] = {"error": _json(store, op["error_json"])}
@@ -255,6 +546,7 @@ class Replayer:
         phases = _json(store, turn.get("phases_json")) or {}
         row["input"] = row["input_norm"] = row["input_show"] = phases.get("input")
         row["reply"] = _text(store, turn.get("reply_text"))
+        row["store_seq"] = phases.get("store_seq")
         return row
 
     def _raise_recorded(self, row: Dict[str, Any], workflow_id: str, who: str, op_id: str) -> None:
@@ -269,20 +561,22 @@ class Replayer:
                                 workflow_id, who, expected={"op_id": op_id}) from None
         raise exc
 
-    def send(self, workflow, kind: str, agent_name: str, user_input: str) -> Message:
+    def answer(self, workflow, kind: str, agent_name: str, user_input: str):
+        """The reply to a call to an agent: a ``Message``, a raised error, or ``Live``."""
         redacted = self.redactor.redact_text(user_input)
-        op_id, state, row = self._take(
-            kind, workflow, agent_name,
-            {"input_norm": redacted, "input_show": redacted})
+        taken, live = self._take(kind, workflow, agent_name,
+                                 {"input_norm": redacted, "input_show": redacted}, user_input)
+        if live is not None:
+            return live
+        op_id, state, row = taken
         if state == "failed":
             self._raise_recorded(row, workflow.workflow_id, agent_name, op_id)
-        return Message(role="assistant", content=row.get("reply"), call_id=op_id)
-
-    def stream(self, workflow, kind: str, agent_name: str, user_input: str
-               ) -> Generator[str, None, Message]:
-        message = self.send(workflow, kind, agent_name, user_input)
-        if message.content:
-            yield message.content
+        message = Message(role="assistant", content=row.get("reply"), call_id=op_id)
+        if self.plan.wanted:                  # the agent's own history, for the live part to read
+            agent = workflow._get_agent_state(agent_name)
+            if agent.memory is None:
+                agent.history.append(Message(role="user", content=user_input))
+                agent.record_response(message, 0.0, 0.0)
         return message
 
     def service(self, workflow, kind: str, node, args: tuple, kwargs: dict) -> Any:
@@ -290,8 +584,11 @@ class Replayer:
         shown = json.dumps(encoded, default=str)
         norm = json.dumps(codec.normalise(encoded), sort_keys=True)
         kind = "service"                         # the record does not tell sync from async calls
-        op_id, state, row = self._take(kind, workflow, node.name,
-                                       {"input_norm": norm, "input_show": shown})
+        taken, live = self._take(kind, workflow, node.name,
+                                 {"input_norm": norm, "input_show": shown}, "")
+        if live is not None:
+            return LIVE
+        op_id, state, row = taken
         if state == "failed":
             self._raise_recorded(row, workflow.workflow_id, node.name, op_id)
         outputs = row.get("outputs")
@@ -306,13 +603,139 @@ class Replayer:
                                 workflow.workflow_id, node.name,
                                 expected={"op_id": op_id}) from None
 
-    # -- memory -----------------------------------------------------------------------------
-    def fork_store(self, workflow, source, close_source: bool):
-        """The store a workflow of the replay uses: a fork of ``source`` as the run first saw it.
-        ``source`` is only read; it is closed afterwards when ``close_source`` (a store the
-        replay opened itself), and never when the application passed it in."""
+    # -- tools of the live part -------------------------------------------------------------
+    @staticmethod
+    def _selected(selectors: Sequence[str], workflow_id: str, agent: str, tool: str,
+                  effectful: bool) -> bool:
+        for sel in selectors:
+            if sel == "all" or (sel == "effects" and effectful) or sel == tool:
+                return True
+            parts = sel.split(":")
+            if len(parts) == 2 and parts == [agent, tool]:
+                return True
+            if len(parts) == 3 and parts == [workflow_id, agent, tool]:
+                return True
+        return False
+
+    def _pool(self) -> List[Dict[str, Any]]:
+        """The tool calls the run recorded (whole), in issue order, each used at most once."""
+        if self._tool_pool is None:
+            pool: List[Dict[str, Any]] = []
+            runs = [self.run_id] + ([self.followed] if self.followed else [])
+            for rid in runs:
+                for turn in self.store.iter_query(
+                        "SELECT t.workflow_id, t.agent_id, t.phases_json, o.seq FROM "
+                        "turn_provenance t JOIN ops o ON o.run_id=t.run_id AND o.op_id=t.op_id "
+                        "WHERE t.run_id=? ORDER BY o.seq", (rid,)):
+                    phases = _json(self.store, turn["phases_json"]) or {}
+                    for call in phases.get("tools") or []:
+                        pool.append({"workflow_id": turn["workflow_id"],
+                                     "agent": turn["agent_id"], "name": call.get("name"),
+                                     "arguments": call.get("arguments_full"),
+                                     "result": call.get("result_full"),
+                                     "failed": call.get("failed", call.get("is_error")),
+                                     "whole": "arguments_full" in call})
+            self._tool_pool = pool
+        return self._tool_pool
+
+    def tool(self, agent, tool_name: str, arguments: Any) -> Any:
+        """A tool call made by a live turn.  Answered from the record (``--reuse``), run
+        (``--rerun``; by default a tool without effects), or refused (a tool with effects that
+        ``--allow-effects`` does not name): nothing is run that was not asked for."""
         with self._lock:
-            cut = self.cuts.get(workflow.name)
+            if not self.live:
+                return LIVE
+            sets = self.plan.sets
+            if "tool_result" in sets and not self._tool_override_used:
+                self._tool_override_used = True
+                self._log_tool(agent, tool_name, "set", None)
+                return sets["tool_result"]
+            workflow = getattr(agent, "workflow", None)
+            wid = getattr(workflow, "workflow_id", "")
+            effectful = bool(agent.tool_has_effects(tool_name))
+            args = (wid, agent.name, tool_name, effectful)
+            plan = self.plan
+            if self._selected(plan.reuse, *args):
+                mode = "reuse"
+            elif self._selected(plan.rerun, *args):
+                mode = "rerun"
+            else:
+                mode = "deny" if effectful else "rerun"
+            if mode == "deny":
+                raise self._refuse(
+                    f"tool {tool_name!r} of agent {agent.name!r} has effects and the live part "
+                    f"may not run it: name it in --allow-effects with --rerun to run it, or in "
+                    f"--reuse to answer it from the record", workflow_id=wid, node=agent.name,
+                    tool=tool_name)
+            if mode == "rerun":
+                if effectful and not self._selected(plan.allow_effects, *args):
+                    raise self._refuse(
+                        f"tool {tool_name!r} of agent {agent.name!r} has effects: --rerun needs "
+                        f"--allow-effects {tool_name} as well", workflow_id=wid,
+                        node=agent.name, tool=tool_name)
+                self._log_tool(agent, tool_name, "rerun", None)
+                return LIVE
+            wanted = json.dumps(arguments, sort_keys=True, default=str)
+            for entry in self._pool():
+                if entry["name"] != tool_name or entry["agent"] != agent.name \
+                        or entry["workflow_id"] != wid:
+                    continue
+                if not entry["whole"]:
+                    raise self._refuse(
+                        f"the run kept only a preview of its call of tool {tool_name!r} (it was "
+                        "recorded by an older version), so it cannot be answered from the record",
+                        workflow_id=wid, node=agent.name, tool=tool_name)
+                if json.dumps(entry["arguments"], sort_keys=True, default=str) != wanted:
+                    continue
+                if entry["failed"]:
+                    raise self._refuse(
+                        f"the recorded call of tool {tool_name!r} with these arguments failed; "
+                        "its error cannot be raised again from the record (use --rerun)",
+                        workflow_id=wid, node=agent.name, tool=tool_name)
+                self._tool_pool.remove(entry)
+                self._log_tool(agent, tool_name, "reuse", None)
+                return entry["result"]
+            raise self._refuse(
+                f"--reuse {tool_name}: the run has no unused call of {tool_name!r} with "
+                f"these arguments ({_excerpt(arguments)}); use --rerun {tool_name} to run it",
+                workflow_id=wid, node=agent.name, tool=tool_name)
+
+    def _log_tool(self, agent, tool_name: str, how: str, note: Optional[str]) -> None:
+        self.tool_log.append({"agent": agent.name, "tool": tool_name, "how": how})
+
+    # -- memory -----------------------------------------------------------------------------
+    def _live_cut(self, workflow) -> int:
+        """Where this workflow's memory stood when the live part started: the sequence number the
+        next recorded turn of it began at (it saw everything before), else where its memory ended
+        in the run."""
+        wid = workflow.workflow_id
+        waiting = sorted((ops[self._next[key]][1], ops[self._next[key]][0], ops[self._next[key]][4])
+                         for key, ops in self.expected.items()
+                         if key[0] == wid and self._next[key] < len(ops))
+        for _, op_id, run_id in waiting:
+            if run_id != self.run_id:
+                break
+            seq = self._row(op_id, "send", run_id).get("store_seq")
+            if seq is not None:
+                return int(seq)
+        end = self.ends.get(workflow.name)
+        if end is None:
+            raise self._refuse(
+                "the run does not say where this workflow's memory ended, so the live part "
+                "cannot be placed (record the run again with this version)",
+                workflow_id=wid)
+        return int(end)
+
+    def fork_store(self, workflow, source, close_source: bool):
+        """The store a workflow of the replay uses: a fork of ``source`` as the run first saw it
+        (as it stood when the live part starts, in a live replay).  ``source`` is only read; it is
+        closed afterwards when ``close_source`` (a store the replay opened itself), and never when
+        the application passed it in."""
+        with self._lock:
+            if self.live:
+                cut = self._live_cut(workflow)
+            else:
+                cut = self.cuts.get(workflow.name)
             if cut is None:
                 raise self._diverge(
                     "the application opened memory the run did not", workflow.workflow_id,
@@ -325,6 +748,7 @@ class Replayer:
             fork = source.fork(cut, branch)
             path = getattr(fork.backend, "db_path", None)
             self._forks.append((fork, branch, source, close_source))
+            self._fork_workflows[workflow.workflow_id] = len(self._forks)
             if path and path != ":memory:":
                 self.fork_paths.append(path)
             return fork

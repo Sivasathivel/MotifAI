@@ -434,6 +434,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
 def replay_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
                        config_file: Optional[str] = None, force: bool = False,
                        allow_network: bool = False, keep_fork: bool = False,
+                       plan: Optional[Any] = None,
                        env: Optional[Mapping[str, str]] = None,
                        print_level: str = DEFAULT_PRINT) -> "ReplayResult":
     """Run a recorded run's application again with every op answered from its record.
@@ -444,7 +445,7 @@ def replay_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
         raise LaunchError(f"--print must be one of {', '.join(PRINT_LEVELS)}")
     with _Printing(print_level):
         return _replay_application(run_prefix, args, config_file, force, allow_network,
-                                    keep_fork, env)
+                                    keep_fork, env, plan)
 
 
 @dataclass
@@ -452,13 +453,14 @@ class ReplayResult:
     code: int                                   # 0 faithful (the application's own status), 4 diverged
     run_id: str
     source_run_id: str
-    status: str                                 # replayed | diverged
+    status: str                                 # replayed | diverged | live (a branch)
     app_exit: Optional[int] = None
     report: Optional[dict] = None
     branch_id: Optional[str] = None
     answered: int = 0
     fork_paths: Optional[List[str]] = None
     blocked: Optional[List[str]] = None
+    live_info: Optional[dict] = None
 
 
 def _same_divergence(a: dict, b: dict) -> bool:
@@ -482,8 +484,8 @@ def _known_branch(store: RunStore, source_id: str, report: dict) -> Optional[str
     return None
 
 
-def _replay_application(run_prefix, args, config_file, force, allow_network, keep_fork, env
-                        ) -> ReplayResult:
+def _replay_application(run_prefix, args, config_file, force, allow_network, keep_fork, env,
+                        plan) -> ReplayResult:
     from motif_ai import __version__
     from motif_ai.core.replay_hook import configure_replayer
     from motif_ai.runtime import replay as rp
@@ -495,13 +497,13 @@ def _replay_application(run_prefix, args, config_file, force, allow_network, kee
         raise LaunchError(str(exc)) from None
     try:
         return _replay_in(store, source, args, config_file, force, allow_network, keep_fork,
-                          env, __version__, rp, configure_replayer, uuid7)
+                          env, plan, __version__, rp, configure_replayer, uuid7)
     finally:
         store.close()
 
 
-def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, version,
-               rp, configure_replayer, uuid7) -> ReplayResult:
+def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,
+               version, rp, configure_replayer, uuid7) -> ReplayResult:
     global _current
     try:
         recorded_argv = json.loads(source["argv_redacted"] or "[]")
@@ -538,7 +540,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         raise LaunchError("the application is not the one that was recorded (use --force to "
                           "replay anyway; expect a divergence):\n  " + "\n  ".join(problems), 4)
     try:
-        replayer = rp.Replayer(store, source, redactor)
+        replayer = rp.Replayer(store, source, redactor, plan)
     except rp.ReplayUnavailable as exc:
         raise LaunchError(str(exc), 4) from None
     replayer.keep_fork = keep_fork
@@ -558,12 +560,25 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     guard = None if allow_network else rp.NetworkGuard(replayer.blocked)
+    recorder = None
+    if replayer.plan.wanted and store.available:       # the live part is a run: record it
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture)
+
+    def went_live(info) -> None:
+        if guard is not None:                          # models and tools are called from here on
+            guard.__exit__(None, None, None)
+        sys.stderr.write(f"motif-ai: live from {info['workflow_id']}:{info['node']} (call "
+                         f"{info['position']}, {info['why']}): models and tools run for real\n")
+        sys.stderr.flush()
+    replayer.on_live = went_live
     _current = ctx
     try:
         signals.install()
         set_run_trace(identity.trace_id)
         _apply_limits(config, resources)
         configure_replayer(replayer)
+        if recorder is not None:
+            recorder.install()
         if guard is not None:
             guard.__enter__()
         sys.argv = [script, *args]
@@ -587,6 +602,9 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         signals.restore()
         set_run_trace(None)
         _reset_limits()
+        if recorder is not None:
+            recorder.close()
+            _note_code(store, identity.run_id, root, script)
         sys.argv, sys.path[:] = saved_argv, saved_path
         _current = None
         sys.stdout.flush()
@@ -594,7 +612,14 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         replayer.cleanup()
     app_exit = code
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
-    if status == "interrupted":
+    live = replayer.live
+    if live:                                              # a branch: a run that went on for real
+        stopped = replayer.stop is not None
+        final = "interrupted" if status == "interrupted" else ("failed" if stopped or status == "failed" else "completed")
+        result_code = 4 if stopped else code
+        if stopped and error is None:
+            error = {"type": "ReplayStop", "message": replayer.stop.report.get("reason", "")}
+    elif status == "interrupted":
         final, result_code = "interrupted", code
     elif report is not None:
         final, result_code = "diverged", 4
@@ -605,16 +630,34 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         known = _known_branch(store, source["run_id"], report)
         if known:
             report["matches_branch"] = known
+    if final == "diverged" or live:
         branch_id = uuid7()
         store.set_branch(identity.run_id, branch_id)
     if replayer.blocked:
         report = dict(report or {}, blocked_network=list(replayer.blocked))
     store.set_run_note(identity.run_id, "replay", {
-        "of": source["run_id"], "mode": "recorded", "answered": replayer.answered,
-        "recorded_ops": replayer.total, "report": report if final == "diverged" else None,
+        "of": source["run_id"], "mode": "live" if live else "recorded",
+        "answered": replayer.answered, "recorded_ops": replayer.total,
+        "report": report if (final == "diverged" or (live and report)) else None,
+        "from": replayer.live_info,
+        "followed_branch": replayer.followed, "tools": replayer.tool_log,
+        "sets": _shown_sets(replayer, redactor) if live else None,
         "blocked_network": list(replayer.blocked), "app_exit": app_exit,
         "fork_kept": keep_fork, "forks": replayer.fork_paths if keep_fork else []})
     store.finish_run(identity.run_id, final, None if final == "diverged" else result_code, error)
     log.info("replay %s: %s (exit %d)", identity.run_id, final, result_code)
-    return ReplayResult(result_code, identity.run_id, source["run_id"], final, app_exit, report,
-                        branch_id, replayer.answered, list(replayer.fork_paths), list(replayer.blocked))
+    return ReplayResult(result_code, identity.run_id, source["run_id"],
+                        "live" if live and final != "interrupted" else final, app_exit, report,
+                        branch_id, replayer.answered, list(replayer.fork_paths),
+                        list(replayer.blocked), live_info=replayer.live_info)
+
+
+def _shown_sets(replayer, redactor) -> dict:
+    """What ``--set`` changed, as recorded: text values redacted."""
+    def shown(value):
+        if isinstance(value, str):
+            return redactor.redact_text(value)
+        if isinstance(value, dict):
+            return {k: shown(v) for k, v in value.items()}
+        return value
+    return shown(replayer.plan.sets)

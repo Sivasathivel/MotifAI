@@ -27,13 +27,39 @@ def _build_parser() -> argparse.ArgumentParser:
                           "(adds debug detail)")
 
     rep = sub.add_parser("replay", help="run a recorded run again, every op answered from its record",
-                         usage=f"{PROG} replay RUN [--force] [--allow-network] [--keep-fork] "
-                               "[--json] [--config F] [-p LEVEL] [-- ARGS]",
-                         description="No model or tool is called.  Exit status: the application's "
-                                     "own when the replay is faithful; 4 when the run cannot be "
-                                     "replayed or the replay diverged from the record.")
+                         usage=f"{PROG} replay RUN [--from OP] [--live] [--set K=V ...] [--branch ID] "
+                               "[--reuse T,...] [--rerun T,...] [--allow-effects T,...] "
+                               "[--force] [--allow-network] [--keep-fork] [--json] [--config F] "
+                               "[-p LEVEL] [-- ARGS]",
+                         description="Without --from or --live no model or tool is called: every "
+                                     "op is answered from the record.  With them the ops before "
+                                     "the start of the live part are answered from the record and "
+                                     "the rest run for real, against a copy of memory as it was "
+                                     "there; the live part is recorded as a branch of RUN.  Exit "
+                                     "status: the application's own when the replay is faithful "
+                                     "or live; 4 when the run cannot be replayed or the replay "
+                                     "diverged from the record.")
     rep.add_argument("run", metavar="RUN")
     rep.add_argument("--config", metavar="FILE")
+    rep.add_argument("--from", dest="from_op", metavar="OP",
+                     help="start the live part at this op (op:ID) or turn (WF:AGENT[:CONV]:TURN)")
+    rep.add_argument("--live", action="store_true",
+                     help="run for real from the first call the record does not answer "
+                          "(with --from: from that op)")
+    rep.add_argument("--set", dest="sets", action="append", default=[], metavar="K=V",
+                     help="change the op --from starts at: input=TEXT, system_prompt=TEXT, "
+                          "model=ID, param.NAME=VALUE (@FILE reads a value from a file)")
+    for flag, text in (("--reuse", "answer these tools' calls in the live part from the record"),
+                       ("--rerun", "run these tools again in the live part (the default for a "
+                                   "tool without effects)"),
+                       ("--allow-effects", "let --rerun run these tools that have effects (a tool "
+                                           "with effects is otherwise refused in the live part)")):
+        rep.add_argument(flag, action="append", default=[], metavar="TOOLS",
+                         help=text + "; TOOL, AGENT:TOOL, WF:AGENT:TOOL, effects or all, "
+                                     "comma separated")
+    rep.add_argument("--branch", metavar="ID",
+                     help="follow this branch of RUN where it has several (or trunk); chosen "
+                          "from the application's input when that is clear")
     rep.add_argument("--force", action="store_true",
                      help="replay although the code or configuration differs from the run")
     rep.add_argument("--allow-network", action="store_true",

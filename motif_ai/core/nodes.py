@@ -23,12 +23,12 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.executor import offload
 from motif_ai.core import tool_runtime
-from motif_ai.core.replay_hook import current_replayer
+from motif_ai.core.replay_hook import LIVE, current_replayer
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope,
-    mark_returned)
+    mark_returned, tool_io)
 from motif_ai.core.observability import (
     ToolCallEnd, ToolCallStart, _safe_emit, current_call, new_span_id)
 from motif_ai.core.tool_clients import BaseToolClient, create_tool_client, is_connection_lost
@@ -271,6 +271,11 @@ class AgentNode(BaseNode):
         called once more on a new connection; a tool with effects raises
         ``ToolOutcomeUnknownError``, since it may have run.
         """
+        replayer = current_replayer()
+        if replayer is not None:                # a replay: from the record, as asked, or refused
+            answer = replayer.tool(self, tool_name, arguments)
+            if answer is not LIVE:
+                return answer
         return await tool_runtime.on_tool_loop(self._invoke_tool(tool_name, arguments))
 
     async def _invoke_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
@@ -311,15 +316,16 @@ class AgentNode(BaseNode):
             trace_id=call.trace_id, span_id=span_id, parent_span_id=call.span_id,
             tool_name=original, arguments_preview=json.dumps(arguments, default=str)[:200]))
         started = time.time()
-        failed, shown = True, ""
+        failed, shown, raised = True, "", True
         try:
             result = await self.invoke_tool(tool_name, arguments)
-            failed, shown = result.startswith("Tool error:"), result
+            failed, shown, raised = result.startswith("Tool error:"), result, False
             return result
         except Exception as exc:
             shown = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            tool_io(call.span_id, span_id, arguments, shown, raised)
             _safe_emit(call.hook, ToolCallEnd(
                 trace_id=call.trace_id, span_id=span_id, parent_span_id=call.span_id,
                 tool_name=original, latency_s=time.time() - started, is_error=failed,
@@ -574,8 +580,10 @@ class ServiceNode(BaseNode):
         time are recorded (FR-APP-05).  Otherwise this is just the call.
         """
         replayer = current_replayer()
-        if replayer is not None:                # a recorded replay: answered from the record
-            return replayer.service(workflow, "service", self, args, kwargs)
+        if replayer is not None:                # a replay: answered from the record, or live
+            answer = replayer.service(workflow, "service", self, args, kwargs)
+            if answer is not LIVE:
+                return answer
         return self._execute(workflow, args, kwargs, None)
 
     def _execute(self, workflow: "Workflow", args: tuple, kwargs: dict, box: Optional[list]) -> Any:
@@ -603,10 +611,12 @@ class ServiceNode(BaseNode):
         """Async variant of :meth:`execute`: a coroutine function is awaited on the event loop,
         any other callable runs in the SDK's worker pool so that it does not block the loop."""
         replayer = current_replayer()
-        if replayer is not None:                # a recorded replay: answered from the record
+        if replayer is not None:                # a replay: answered from the record, or live
             # recorded as an async call only when the function is a coroutine function
             kind = "service_async" if inspect.iscoroutinefunction(self.service_fn) else "service"
-            return replayer.service(workflow, kind, self, args, kwargs)
+            answer = replayer.service(workflow, kind, self, args, kwargs)
+            if answer is not LIVE:
+                return answer
         if current_sink() is None:
             if inspect.iscoroutinefunction(self.service_fn):
                 return await self.service_fn(*args, **kwargs)

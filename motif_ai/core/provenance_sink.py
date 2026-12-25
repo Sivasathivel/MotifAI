@@ -303,6 +303,18 @@ def op_input(token: Optional[OpToken], user_input: str) -> None:
         _failed("input")
 
 
+def tool_io(call_id: str, tool_span: str, arguments: Any, result: str, failed: bool) -> None:
+    """What a tool was called with and gave back, whole (the events carry only a preview), for a
+    replay that answers the call from the record.  ``call_id`` is the agent call that asked."""
+    sink = _sink
+    if sink is None:
+        return
+    try:
+        sink.tool_io(call_id, tool_span, arguments, result, failed)
+    except Exception:                           # noqa: BLE001
+        _failed("tool_io")
+
+
 def store_opened(workflow: Any, store: Any) -> None:
     """A workflow opened (or was given) its memory store: where the store stood, so that a
     replay can fork it as the run first saw it."""

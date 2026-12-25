@@ -86,6 +86,7 @@ class ProvenanceRecorder:
         self._seen: Dict[str, str] = {}                  # writer thread only: raw digest -> stored id
         self._warned = False
         self._cuts: Dict[str, int] = {}                  # workflow name -> store seq at first open
+        self._stores: Dict[str, Any] = {}                # workflow name -> its store (for the end)
 
     # -- install ---------------------------------------------------------------------------
     def install(self) -> None:
@@ -100,7 +101,8 @@ class ProvenanceRecorder:
         self.store.flush(timeout)
         self.store.set_run_note(self.run_id, "provenance", self.summary())
         self.store.set_run_note(self.run_id, "replay_record", {
-            "codec": codec.CODEC, "memory_cuts": dict(self._cuts)})
+            "codec": codec.CODEC, "memory_cuts": dict(self._cuts),
+            "memory_ends": self._memory_ends()})
 
     def summary(self) -> Dict[str, Any]:
         return {"capture": self.capture, "redactor": self.redactor.source,
@@ -190,9 +192,29 @@ class ProvenanceRecorder:
         if op.first is None:
             op.first = {"user_input": user_input}
 
+    def _memory_ends(self) -> Dict[str, int]:
+        """Where each store stood at the end of the run (a live replay that starts after the last
+        recorded turn begins its memory from there)."""
+        ends: Dict[str, int] = {}
+        for name, store in self._stores.items():
+            try:
+                ends[name] = int(store.current_seq)
+            except Exception:                               # noqa: BLE001
+                continue
+        self._stores.clear()
+        return ends
+
+    def tool_io(self, call_id: str, tool_span: str, arguments, result: str, failed: bool) -> None:
+        """A tool call's arguments and result whole (kept only with ``capture=full``)."""
+        op = self._open.get(call_id)
+        if op is not None and self.capture == "full":
+            op.events.append(("tool_io", tool_span, arguments, result, failed))
+
     def store_opened(self, workflow, store) -> None:
         """Where the workflow's store stood when the run first opened it (first call wins)."""
-        self._cuts.setdefault(getattr(workflow, "name", ""), int(getattr(store, "current_seq", 0)))
+        name = getattr(workflow, "name", "")
+        self._cuts.setdefault(name, int(getattr(store, "current_seq", 0)))
+        self._stores[name] = store
 
     def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
         ended = time.time()
@@ -526,6 +548,8 @@ class ProvenanceRecorder:
                 tools[e[2]].update(latency_s=e[3], is_error=e[4])
                 if full:
                     tools[e[2]]["result"] = e[5]
+            elif e[0] == "tool_io" and e[1] in tools and full:
+                tools[e[1]].update(arguments_full=e[2], result_full=e[3], failed=e[4])
         return list(tools.values())
 
     @staticmethod
