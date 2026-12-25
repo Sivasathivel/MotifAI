@@ -210,7 +210,14 @@ def _resources(ns) -> int:
         config, _ = load_config(os.getcwd(), config_file=ns.config)
     except ConfigError as exc:
         raise CliError(str(exc)) from None
-    data = discover().to_dict(config.cpu_reserve)
+    from motif_ai.runtime import resources as res
+    try:
+        contract = res.parse_contract(os.environ.get(res.CONTRACT_ENV))
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+    data = res.apply_contract(discover(), contract).to_dict(config.cpu_reserve)
+    if contract:
+        data["contract"] = contract
     if ns.json:
         _emit(data)
         return 0
@@ -221,8 +228,12 @@ def _resources(ns) -> int:
         if key == "memory_bytes" and value is not None:
             value = f"{value} ({value / 2**30:.1f} GiB)"
         reason = data["unknown"].get(key)
+        cap = data.get("capped", {}).get(key if key != "cpu_eff" else "cpu")
         print(f"{key:15} {value if value is not None else 'unknown'}"
-              + (f"   ({reason})" if value is None and reason else ""))
+              + (f"   ({reason})" if value is None and reason else "")
+              + (f"   (capped by the Agent OS contract, was {cap['from']})" if cap else ""))
+    if data.get("contract"):
+        print(f"{'contract':15} {json.dumps(data['contract'])}")
     return 0
 
 

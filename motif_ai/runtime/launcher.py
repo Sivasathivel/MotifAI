@@ -28,6 +28,7 @@ from motif_ai.core.episode import configure_episode_concurrency
 from motif_ai.core.cpu_permits import configure_cpu_permits
 from motif_ai.core.embedding import set_embedder_threads
 from motif_ai.core.executor import configure_executor
+from motif_ai.core.exceptions import PolicyViolationError
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.memory import configure_vector_search
 from motif_ai.core.observability import set_run_trace
@@ -40,6 +41,7 @@ from motif_ai.runtime.runjournal import RunJournal, rebuild_rows, unanswered
 from motif_ai.runtime.ordering import build_rule
 from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
+from motif_ai.runtime import resources as _resources_module
 from motif_ai.runtime.resources import Resources, discover
 from motif_ai.runtime.runstore import RunStore, db_path_for
 from motif_ai.runtime.tuning import cpu_permit_count, plan
@@ -180,6 +182,54 @@ def _with_points(config: Config, hitl: Hitl) -> Config:
         hitl_pause_on=union(config.hitl_pause_on, hitl.pause_on))
 
 
+def _contracted(config: Config, resources: Resources, env):
+    """``(resources, config)`` under the Agent OS Resource Contract (``MOTIF_AGENTOS_RESOURCES``):
+    it only caps CPUs, memory, ``max_inflight`` and the provider limits (FR-AOS)."""
+    res = _resources_module
+    try:
+        spec = res.parse_contract((os.environ if env is None else env).get(res.CONTRACT_ENV))
+    except ValueError as exc:
+        raise LaunchError(str(exc), 2) from None
+    if not spec:
+        return resources, config
+    resources = res.apply_contract(resources, spec)
+    changes: dict = {}
+    cap = spec.get("max_inflight")
+    if cap is not None and cap < config.max_inflight:
+        resources.capped["max_inflight"] = {"from": config.max_inflight, "to": cap}
+        changes["max_inflight"] = cap
+    providers = dict(config.providers)
+    for endpoint, limit in spec.get("providers", {}).items():
+        have = providers.get(endpoint)
+        if have is None or limit < have:
+            providers[endpoint] = limit
+            resources.capped.setdefault("providers", {})[endpoint] = {"from": have, "to": limit}
+    if providers != dict(config.providers):
+        changes["providers"] = providers
+    return resources, (dataclasses.replace(config, **changes) if changes else config)
+
+
+def _load_policy(config: Config, env):
+    """The policy of the run: Agent OS's (``MOTIF_AGENTOS_POLICY``) and ``[policy]``, the
+    stricter value of each key; ``None`` when neither is set."""
+    from motif_ai.core import policy
+    raw = (os.environ if env is None else env).get("MOTIF_AGENTOS_POLICY")
+    merged = None
+    try:
+        if raw and raw.strip():
+            try:
+                spec = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"MOTIF_AGENTOS_POLICY is not JSON: {exc}") from None
+            merged = policy.parse(spec, "MOTIF_AGENTOS_POLICY")
+        local = config.policy_spec()
+        if local:
+            merged = policy.merge(merged, policy.parse(local, "[policy]"))
+    except ValueError as exc:
+        raise LaunchError(str(exc), 2) from None
+    return merged
+
+
 def _check_hitl(config: Config, hitl: Hitl, env) -> None:
     """Refuse what cannot work before anything is recorded (exit status 2)."""
     from motif_ai.core import pauses
@@ -194,13 +244,19 @@ def _check_hitl(config: Config, hitl: Hitl, env) -> None:
         raise LaunchError(str(exc), 2) from None
     finally:
         pauses.configure()
+    policy = _load_policy(config, env)
+    if "budget" in config.hitl_pause_on and (policy is None or not policy.limited()):
+        raise LaunchError("--pause-on budget needs a limit to pause at: set max_turns or "
+                          "max_tokens in [policy] or in MOTIF_AGENTOS_POLICY", 2)
 
 
-def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=()):
+def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=(), usage=(0, 0)):
     """Install the application-wide guardrails and what answers interrupts for one run."""
-    from motif_ai.core import guardrails, interrupts, pauses
+    from motif_ai.core import guardrails, interrupts, pauses, policy
     from motif_ai.runtime import hitl as hitl_module
     mode = hitl.mode or config.hitl_mode
+    policy.configure(_load_policy(config, env), usage[0], usage[1],
+                     pause_on_budget="budget" in config.hitl_pause_on)
     pauses.configure(config.hitl_approve, config.hitl_pause_before, config.hitl_pause_after,
                      config.hitl_pause_on)
     guards, prompts = _compile_guardrails(config, env)
@@ -215,9 +271,10 @@ def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=()):
 
 
 def _stop_hitl() -> None:
-    from motif_ai.core import guardrails, interrupts, pauses
+    from motif_ai.core import guardrails, interrupts, pauses, policy
     guardrails.configure()
     pauses.configure()
+    policy.configure()
     interrupts.configure_controller(None)
 
 
@@ -266,6 +323,37 @@ def _stop_events(handle, status: str, code: int) -> None:
         sub.close()
     if target not in (None, -1):
         target.close()
+
+
+def _note_policy_start(store, run_id: str, usage) -> None:
+    """What the policy had counted when this run began (a resume carries its source's), so that a
+    later resume can add up the whole run."""
+    from motif_ai.core import policy
+    if policy.active():
+        store.set_run_note(run_id, "policy_start", {"turns": usage[0], "tokens": usage[1]})
+
+
+def _resume_usage(store, source: dict):
+    """``(turns, tokens)`` a run being resumed has already used: what it started with, plus the
+    turns it finished and the tokens its recorded turns used (read from the store, so a crashed
+    run counts too)."""
+    try:
+        notes = json.loads(source.get("config_json") or "{}")
+    except ValueError:
+        notes = {}
+    start = notes.get("policy_start") if isinstance(notes.get("policy_start"), dict) else {}
+    turns = int(start.get("turns", 0))
+    tokens = int(start.get("tokens", 0))
+    run_id = source["run_id"]
+    turns += store._query("SELECT COUNT(*) AS n FROM ops WHERE run_id=? AND kind!='service' "
+                          "AND state IN ('completed','failed')", (run_id,))[0]["n"]
+    for row in store.iter_query("SELECT usage_json FROM turn_provenance WHERE run_id=?", (run_id,)):
+        try:
+            usage = json.loads(row["usage_json"] or "{}")
+            tokens += int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        except (ValueError, TypeError):
+            continue
+    return turns, tokens
 
 
 def _unmatched_points(status: str, code: int, error):
@@ -601,7 +689,7 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
 
-    resources = discover()
+    resources, config = _contracted(config, discover(), env)
     identity = make_identity(config.name, script, root, env)
     store = RunStore(db_path_for(identity.application_id), best_effort=True)
     ctx = RunContext(identity, config, resources, store, script, root)
@@ -653,6 +741,7 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
             nd_state = _start_nondet(config, recorder.journal)
         controller = _start_hitl(config, hitl, recorder.journal if recorder is not None else None,
                                  redactor, env)
+        _note_policy_start(store, identity.run_id, (0, 0))
         event_handle = _start_events(config, identity.run_id, recorder, redactor, events_target,
                                      identity)
         hook = _start_transform(config, root, script, ordering_rule, nondet=nd_state is not None)
@@ -668,7 +757,8 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         if outcome is not None:
             code, status = outcome
         else:
-            code, status, error = 1, "failed", _report_crash(exc, script)
+            code, status, error = (6 if isinstance(exc, PolicyViolationError) else 1, "failed",
+                                   _report_crash(exc, script))
     finally:
         _stop_parallelism(hook, store, identity.run_id)
         signals.restore()
@@ -861,7 +951,7 @@ def _nondet_problems(flags: dict, secrets: int = 0) -> List[str]:
 
 def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], recorder,
                   guard, rule=None, nd: Optional[dict] = None, hitl: Optional[Hitl] = None,
-                  redactor=None, env=None, journal=None, reject=()):
+                  redactor=None, env=None, journal=None, reject=(), usage=(0, 0)):
     """Run the application with ``replayer`` installed (a replay or a resume) and return
     ``(status, code, error)``.  A ``ReplayStop`` is status ``diverged``, code 1: the report is in
     the replayer.  ``nd`` (``answers``, ``gates``, ``journal``) answers the clock, random and uuid
@@ -892,7 +982,8 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         if nd is not None:
             state = _start_nondet(config, nd["journal"], answers=nd["answers"], gates=nd["gates"],
                                   replayer=replayer)
-        controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject)
+        controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject, usage)
+        _note_policy_start(store, identity.run_id, usage)
         event_handle = _start_events(config, identity.run_id, recorder, redactor, None, identity)
         hook = _start_transform(config, ctx.project_root, script, rule, nondet=state is not None)
         _link_gaps(hook, state)
@@ -908,7 +999,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         elif isinstance(exc, rp.ReplayStop):
             code, status = 1, "diverged"
         else:
-            code, status = 1, "failed"
+            code, status = (6 if isinstance(exc, PolicyViolationError) else 1), "failed"
             if replayer.stop is None:                       # a stop the application turned into
                 error = _report_crash(exc, script)          # another error is still a divergence
     finally:
@@ -959,7 +1050,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         raise LaunchError(str(exc), 4) from None
     replayer.keep_fork = keep_fork
 
-    resources = discover()
+    resources, config = _contracted(config, discover(), env)
     ctx = RunContext(identity, config, resources, store, script, root)
     branches = store._query("SELECT COUNT(*) AS n FROM runs WHERE parent_run_id=? AND "
                             "branch_id IS NOT NULL", (source["run_id"],))[0]["n"]
@@ -1115,7 +1206,7 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     if config.parallelism == "on" and config.agent_fifo != "on":
         raise LaunchError("resuming with parallelism on needs agent_fifo on", 2)
 
-    resources = discover()
+    resources, config = _contracted(config, discover(), env)
     ctx = RunContext(identity, config, resources, store, script, root)
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
                     argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
@@ -1149,7 +1240,8 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     if journal.header.get("nd"):                    # a journal written before records: none to answer
         nd = {"answers": journal.nondet, "gates": journal.gates, "journal": out}
     status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, rule, nd,
-                                        hitl, redactor, env, out, missing if hitl.reject_rest else ())
+                                        hitl, redactor, env, out, missing if hitl.reject_rest else (),
+                                        _resume_usage(store, source))
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     stopped = replayer.stop is not None
     if stopped:

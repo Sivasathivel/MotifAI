@@ -145,6 +145,21 @@ class HumanRejectedError(WorkflowError):
         self.reason, self.key = reason, key
 
 
+class PolicyViolationError(WorkflowError):
+    """A policy (Agent OS's, or ``[policy]``) does not allow the call: a denied tool, a tool with
+    effects that is not allowed, or a limit on turns or tokens reached.  Fails the op; if the
+    application does not handle it the run ends ``failed`` with exit status 6.
+
+    Attributes: ``rule`` (``deny_tools``, ``allow_effect_tools``, ``max_turns``, ``max_tokens``
+    or ``budget_pause``), ``agent``, ``tool``.
+    """
+
+    def __init__(self, message: str, *, rule: str = "", agent: str = "",
+                 tool: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.rule, self.agent, self.tool = rule, agent, tool
+
+
 class InterruptRequired(WorkflowError):
     """``interrupt()`` was called and nothing can answer it (no handler, no terminal).
 

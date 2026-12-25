@@ -26,9 +26,12 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 from motif_ai.core.executor import offload
 from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import pauses as _pauses
+from motif_ai.core import policy as _policy
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
-from motif_ai.core.exceptions import GuardBlockedError, HumanRejectedError, ToolOutcomeUnknownError
+from motif_ai.core.exceptions import (
+    GuardBlockedError, HumanRejectedError, InterruptRequired, PolicyViolationError,
+    ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope,
@@ -412,10 +415,68 @@ class AgentNode(BaseNode):
     def _has_approval(self) -> bool:
         return any(entry.get("approval") for entry in self.toolset)
 
+    # -- --pause-on error: a failed model or tool call is put to a person --------------------------
+
+    def _ask_error(self, what: str, exc: BaseException, effects: bool) -> str:
+        """``retry``, ``continue`` or ``abort`` (an interrupt; runs off the event loop)."""
+        from motif_ai.core import interrupts
+        wf = getattr(self.workflow, "workflow_id", "")
+        n = _pauses.take(f"error:{wf}:{self.name}:{what}")
+        answer = interrupts.interrupt(
+            {"agent": self.name, "call": what, "error": type(exc).__name__, "message": str(exc),
+             "effects": effects},
+            key=f"error:{wf}:{self.name}:{what}:{n}", workflow=self.workflow)
+        return _pauses.error_answer(answer)
+
+    def _error_outcome(self, action: str, what: str, exc: Exception, effects: bool,
+                       is_tool: bool) -> Optional[str]:
+        """What a person's answer means: ``None`` to retry, the text the model is told (a tool
+        that is carried on past), or the error raised again."""
+        if action == "retry":
+            if effects:
+                raise HumanRejectedError(
+                    f"{what} has effects and may have run: it is not retried here (use "
+                    "'motif-ai resume --retry-effects' once you know what happened)") from exc
+            return None
+        if action == "continue" and is_tool:
+            return f"Tool error: {type(exc).__name__}: {exc}"
+        raise exc
+
+    async def _guarded(self, what: str, run, *, effects: bool = False, is_tool: bool = False):
+        """``await run()``; with ``--pause-on error`` a failure is put to a person."""
+        if not _pauses.on_error():
+            return await run()
+        while True:
+            try:
+                return await run()
+            except (PolicyViolationError, HumanRejectedError, GuardBlockedError,
+                    InterruptRequired):
+                raise
+            except Exception as exc:                     # RunSuspended and cancellation pass
+                action = await offload(self._ask_error, what, exc, effects)
+                text = self._error_outcome(action, what, exc, effects, is_tool)
+                if text is not None:
+                    return text
+
+    def _guarded_sync(self, what: str, run):
+        if not _pauses.on_error():
+            return run()
+        while True:
+            try:
+                return run()
+            except (PolicyViolationError, HumanRejectedError, GuardBlockedError,
+                    InterruptRequired):
+                raise
+            except Exception as exc:
+                action = self._ask_error(what, exc, False)
+                if self._error_outcome(action, what, exc, False, False) is None:
+                    continue
+
     def _chat_recorded(self, messages: List[Message], kwargs: Dict[str, Any]) -> Any:
         node = ServiceNode(None, f"model:{self.name}",
                            lambda payload: _encode_reply(self.llm.chat(messages, **kwargs)))
-        return _decode_reply(node.execute(self.workflow, _model_payload(0, messages, None)))
+        return _decode_reply(self._guarded_sync("model", lambda: node.execute(
+            self.workflow, _model_payload(0, messages, None))))
 
     async def _chat_recorded_async(self, messages: List[Message], tools: Any,
                                    kwargs: Dict[str, Any], step: int) -> Any:
@@ -424,8 +485,8 @@ class AgentNode(BaseNode):
                 return _encode_reply(await self.llm.chat_async(messages, tools=tools, **kwargs))
             return _encode_reply(await self.llm.chat_async(messages, **kwargs))
         node = ServiceNode(None, f"model:{self.name}", ask)
-        return _decode_reply(await node.execute_async(
-            self.workflow, _model_payload(step, messages, tools)))
+        return _decode_reply(await self._guarded("model", lambda: node.execute_async(
+            self.workflow, _model_payload(step, messages, tools))))
 
     async def _call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         """:meth:`invoke_tool`; for a turn that can be suspended, an op of the run."""
@@ -434,9 +495,11 @@ class AgentNode(BaseNode):
 
         async def run(args):
             return await self.invoke_tool(tool_name, args)
-        node = ServiceNode(None, f"tool:{self.name}:{tool_name}", run,
-                           effects=self.tool_has_effects(tool_name))
-        return await node.execute_async(self.workflow, arguments)
+        effects = self.tool_has_effects(tool_name)
+        node = ServiceNode(None, f"tool:{self.name}:{tool_name}", run, effects=effects)
+        return await self._guarded(
+            tool_name, lambda: node.execute_async(self.workflow, arguments),
+            effects=effects, is_tool=True)
 
     def _needs_approval(self, tool_name: str) -> bool:
         owner = self._tool_owner.get(tool_name)
@@ -584,6 +647,8 @@ class AgentNode(BaseNode):
             messages.append(Message(role="user", content=context))
         elif context:
             messages.extend(context)
+        if _policy.active():
+            _policy.gate_model(self.workflow, self.name)
         if self._durable():
             return self._chat_recorded(messages, kwargs)
         return self.llm.chat(messages, **kwargs)
@@ -619,6 +684,8 @@ class AgentNode(BaseNode):
             messages.append(Message(role="user", content=context))
         elif context:
             messages.extend(context)
+        if _policy.active():
+            _policy.gate_model(self.workflow, self.name)
         stream_chat = getattr(self.llm, "stream_chat", None)
         if stream_chat is None:
             yield self.llm.chat(messages, **kwargs).content or ""
@@ -667,6 +734,8 @@ class AgentNode(BaseNode):
 
         durable = self._durable()
         if not self.toolset:
+            if _policy.active():
+                await offload(_policy.gate_model, self.workflow, self.name)
             if durable:
                 return await self._chat_recorded_async(messages, None, kwargs, 0)
             return await self.llm.chat_async(messages, **kwargs)
@@ -674,6 +743,8 @@ class AgentNode(BaseNode):
         tools = await self.get_tool_schemas()
 
         for step in range(10):
+            if _policy.active():
+                await offload(_policy.gate_model, self.workflow, self.name)
             if durable:
                 response = await self._chat_recorded_async(messages, tools, kwargs, step)
             else:
@@ -692,6 +763,10 @@ class AgentNode(BaseNode):
                     (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
             for req in response.tool_calls:
                 result, arguments = None, req.arguments
+                if _policy.active():                      # the policy comes before any approval
+                    _policy.check_tool(self.name, req.tool_name,
+                                       self._tool_original.get(req.tool_name, req.tool_name),
+                                       self.tool_has_effects(req.tool_name))
                 if durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
                     arguments, result = await self._gate_tool(req.tool_name, req.arguments)
                 if result is None and tool_journal is not None and not durable \

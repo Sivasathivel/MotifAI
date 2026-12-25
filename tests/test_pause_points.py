@@ -174,8 +174,7 @@ def test_a_point_that_never_fired_is_an_error(tmp_path, app):
     (("--approve", "a:b"), "--approve"),
     (("--pause-before", "a:b:c"), "--pause-before"),
     (("--pause-after", ""), "--pause-after"),
-    (("--pause-on", "error"), "not available"),
-    (("--pause-on", "budget"), "not available"),
+    (("--pause-on", "budget"), "needs a limit"),
     (("--pause-on", "weird"), "--pause-on"),
 ])
 def test_a_bad_declaration_is_refused_before_anything_runs(tmp_path, app, flags, word):
@@ -212,5 +211,6 @@ def test_selectors_are_parsed_strictly():
     for kind, text in (("approve", "a:b"), ("before", "a:b:c"), ("after", " x"), ("before", "a::b")):
         with pytest.raises(ValueError):
             pauses.parse(kind, text)
-    with pytest.raises(ValueError, match="not available"):
-        pauses.parse_on(["budget"])
+    assert pauses.parse_on(["error", "budget", "escalation"]) == ("error", "budget", "escalation")
+    with pytest.raises(ValueError, match="pause-on"):
+        pauses.parse_on(["weird"])

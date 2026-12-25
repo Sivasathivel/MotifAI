@@ -12,8 +12,10 @@ Selectors (workflow names, not instances):
 * ``--pause-before`` / ``--pause-after``: ``*``, ``WF``, ``WF:AGENT`` or ``WF:NODE`` (a service node).
 * ``--approve``: ``all``, ``effects`` (tools marked as having effects), ``TOOL`` or
   ``WF:AGENT:TOOL``; ``*`` stands for any name in a part.
-* ``--pause-on``: ``escalation`` (a guardrail block is shown to a person, who can let it through).
-  ``error`` and ``budget`` are refused until the runtime has the events they need (M7).
+* ``--pause-on``: ``escalation`` (a guardrail block is shown to a person, who can let it through),
+  ``error`` (a failed model or tool call of any agent is put to a person: retry, continue or abort)
+  and ``budget`` (the policy's ``pause_at`` of ``max_turns``/``max_tokens`` is reached; see
+  :mod:`motif_ai.core.policy`).
 
 A point that never fired by the end of a completed run is an error (``unmatched``): a pause that
 silently does not happen is not acceptable.
@@ -28,8 +30,7 @@ from motif_ai.core import guardrails
 from motif_ai.core.guardrails import Escalate
 
 BEFORE, AFTER, APPROVE = "before", "after", "approve"
-ON_KINDS = ("escalation",)
-_DEFERRED_ON = ("error", "budget")
+ON_KINDS = ("escalation", "error", "budget")
 INTERNAL = ("guard:", "interrupt:", "model:", "tool:")      # ops of the runtime itself
 
 
@@ -61,9 +62,6 @@ def parse(kind: str, text: str) -> Point:
 def parse_on(values: Sequence[str]) -> Tuple[str, ...]:
     out = []
     for value in values:
-        if value in _DEFERRED_ON:
-            raise ValueError(f"--pause-on {value} is not available yet (it needs the event stream "
-                             "of the server milestone); use escalation")
         if value not in ON_KINDS:
             raise ValueError(f"--pause-on {value!r}: expected {', '.join(ON_KINDS)}")
         out.append(value)
@@ -92,7 +90,32 @@ def configure(approve: Sequence[str] = (), before: Sequence[str] = (), after: Se
 
 def active() -> bool:
     """Whether any point is declared (one read, for the fast path)."""
-    return bool(_points)
+    return bool(_points) or "error" in _on
+
+
+def on_error() -> bool:
+    """``--pause-on error``: a failed model or tool call is put to a person."""
+    return "error" in _on
+
+
+def on_budget() -> bool:
+    return "budget" in _on
+
+
+def error_answer(answer: Any) -> str:
+    """``retry``, ``continue`` or ``abort`` from an answer to an error pause (``true`` continues,
+    ``false`` aborts); ``HumanRejectedError`` for anything else."""
+    from motif_ai.core.exceptions import HumanRejectedError
+    if isinstance(answer, dict):
+        answer = answer.get("action")
+    if answer is True:
+        return "continue"
+    if answer is False:
+        return "abort"
+    if answer in ("retry", "continue", "abort"):
+        return answer
+    raise HumanRejectedError(f"not an answer to an error pause: {answer!r} "
+                             "(expected retry, continue or abort)")
 
 
 def review_blocks() -> bool:
@@ -162,9 +185,9 @@ def for_agent(wf: Optional[str], agent: str) -> Optional[_Set]:
 
 def agent_durable(wf: Optional[str], agent: str, has_toolset: bool) -> bool:
     """Whether a declared point can suspend a turn of this agent."""
-    if not _points or wf is None:
+    if wf is None or not (_points or "error" in _on):
         return False
-    if for_agent(wf, agent) is not None:
+    if "error" in _on or for_agent(wf, agent) is not None:
         return True
     if not has_toolset:
         return False

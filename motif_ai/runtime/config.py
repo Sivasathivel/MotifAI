@@ -21,7 +21,7 @@ else:  # pragma: no cover - exercised on 3.10 only
 
 SCHEMA = 1
 ROOT_MARKERS = ("motif-ai.toml", "pyproject.toml")
-_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails"}
+_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails", "policy"}
 
 
 class ConfigError(Exception):
@@ -68,6 +68,11 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "hitl.pause_after": ("strs", None, None),
     "hitl.pause_on": ("strs", None, None),
     "replay.live_effects": ("enum", ("deny", "allow"), None),
+    "policy.deny_tools": ("strs", None, None),
+    "policy.allow_effect_tools": ("strs", None, None),
+    "policy.max_turns": ("int", 1, None),
+    "policy.max_tokens": ("int", 1, None),
+    "policy.pause_at": ("num", 0, None),
 }
 
 
@@ -110,6 +115,11 @@ class Config:
     hitl_pause_after: Tuple[str, ...] = ()
     hitl_pause_on: Tuple[str, ...] = ()
     live_effects: str = "deny"
+    policy_deny_tools: Tuple[str, ...] = ()        # [policy]: see core.policy
+    policy_allow_effect_tools: Optional[Tuple[str, ...]] = None
+    policy_max_turns: Optional[int] = None
+    policy_max_tokens: Optional[int] = None
+    policy_pause_at: Optional[float] = None
     retention_source: str = "config"       # "config" or "agentos" (Run Retention Contract)
     sources: Tuple[str, ...] = ()          # files that contributed
 
@@ -121,6 +131,20 @@ class Config:
                            ("tool_guardrails", self.gr_tool)):
             if value:
                 spec[key] = list(value)
+        return spec
+
+    def policy_spec(self) -> Dict[str, Any]:
+        """The policy declared in the configuration, as ``core.policy.parse`` takes it."""
+        spec: Dict[str, Any] = {}
+        if self.policy_deny_tools:
+            spec["deny_tools"] = list(self.policy_deny_tools)
+        if self.policy_allow_effect_tools is not None:
+            spec["allow_effect_tools"] = list(self.policy_allow_effect_tools)
+        for key, value in (("max_turns", self.policy_max_turns),
+                           ("max_tokens", self.policy_max_tokens),
+                           ("pause_at", self.policy_pause_at)):
+            if value is not None:
+                spec[key] = value
         return spec
 
     def to_dict(self) -> Dict[str, Any]:
@@ -152,6 +176,7 @@ class Config:
                      "pause_after": list(self.hitl_pause_after),
                      "pause_on": list(self.hitl_pause_on)},
             "replay": {"live_effects": self.live_effects},
+            "policy": self.policy_spec(),
             "sources": list(self.sources),
         }
 
@@ -176,6 +201,9 @@ _FIELD_OF_KEY = {
     "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
     "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",
+    "policy.deny_tools": "policy_deny_tools", "policy.allow_effect_tools": "policy_allow_effect_tools",
+    "policy.max_turns": "policy_max_turns", "policy.max_tokens": "policy_max_tokens",
+    "policy.pause_at": "policy_pause_at",
 }
 
 

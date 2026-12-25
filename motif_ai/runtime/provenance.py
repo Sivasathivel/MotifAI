@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from motif_ai import events as _events
+from motif_ai.core import policy as _policy
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.replay_hook import take_superseded
@@ -408,6 +409,8 @@ class ProvenanceRecorder:
         if kind == "llm_request_start":
             op.events.append(("req", event.timestamp, event.endpoint, event.model, event.attempt))
         elif kind == "llm_request_end":
+            if _policy.active():
+                _policy.charge((event.prompt_tokens or 0) + (event.completion_tokens or 0))
             op.events.append(("req_end", event.timestamp, event.attempt, event.status_code,
                               event.latency_s, event.prompt_tokens, event.completion_tokens,
                               event.finish_reason, event.stream, event.ttft_s))

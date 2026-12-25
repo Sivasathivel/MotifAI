@@ -56,6 +56,7 @@ from motif_ai.core.executor import offload, offload_model
 from motif_ai.core import memory as memory_module
 from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import pauses as _pauses
+from motif_ai.core import policy as _policy
 from motif_ai import events as _events
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import IncompleteReplyError
@@ -703,6 +704,8 @@ class Workflow:
             stored = state.memory.tagged_reply(tag)
             if stored is not None:
                 return Message(role="assistant", content=stored)
+        if _policy.active():                  # a policy limit on turns (once per turn)
+            _policy.gate_turn(self, agent_name)
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
         op = op_begin(self, "send", agent_name, span_id, _parent_span_id)
@@ -886,6 +889,8 @@ class Workflow:
             stored = await offload(state.memory.tagged_reply, tag)
             if stored is not None:
                 return Message(role="assistant", content=stored)
+        if _policy.active():                  # a policy limit on turns (once per turn)
+            await offload(_policy.gate_turn, self, agent_name)
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
         op = op_begin(self, "send_async", agent_name, span_id, _parent_span_id)
@@ -1138,6 +1143,8 @@ class Workflow:
 
         refs = self._expand_refs(refs) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
+        if _policy.active():                  # a policy limit on turns (once per turn)
+            _policy.gate_turn(self, agent_name)
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()
@@ -1253,6 +1260,8 @@ class Workflow:
 
         refs = (await offload(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
+        if _policy.active():                  # a policy limit on turns (once per turn)
+            await offload(_policy.gate_turn, self, agent_name)
         span_id = new_span_id()
         self._emit_start(agent_name, span_id, _parent_span_id, user_input)
         start = time.time()

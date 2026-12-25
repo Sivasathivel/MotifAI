@@ -4,6 +4,10 @@ Linux: CPU affinity, cgroup v2/v1 CPU quota and memory limit, PSI.  macOS: ``os.
 ``sysctl hw.memsize``.  Windows: ``os.cpu_count`` and ``GlobalMemoryStatusEx`` (best effort).
 A quantity that cannot be determined is ``None`` with the reason in ``unknown``; budgets then
 fall back to conservative values (CPU 1; no memory-based admission).
+
+An Agent OS Resource Contract (``MOTIF_AGENTOS_RESOURCES``, a JSON object with ``cpu``,
+``memory_bytes``, ``max_inflight`` and ``providers``) only ever *caps* these values (the smaller
+wins); ``capped`` says which, and from what.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ class Resources:
     memory_source: Optional[str]
     pressure: Optional[Dict[str, float]]
     unknown: Dict[str, str] = field(default_factory=dict)
+    capped: Dict[str, Any] = field(default_factory=dict)      # value -> {"from", "to"} (the contract)
 
     def to_dict(self, cpu_reserve: Union[str, int] = "auto") -> Dict[str, Any]:
         reserve = cpu_reserve_for(self.cpu_eff, cpu_reserve)
@@ -43,7 +48,68 @@ class Resources:
             "memory_source": self.memory_source,
             "pressure": self.pressure,
             "unknown": dict(self.unknown),
+            **({"capped": dict(self.capped)} if self.capped else {}),
         }
+
+
+CONTRACT_ENV = "MOTIF_AGENTOS_RESOURCES"
+CONTRACT_KEYS = ("cpu", "memory_bytes", "max_inflight", "providers")
+
+
+def parse_contract(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The Resource Contract in ``raw`` (the environment variable's text); ``None`` when unset.
+    ``ValueError`` for anything unusable: nothing is ignored."""
+    import json
+    if not raw or not raw.strip():
+        return None
+    try:
+        spec = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{CONTRACT_ENV} is not JSON: {exc}") from None
+    if not isinstance(spec, dict):
+        raise ValueError(f"{CONTRACT_ENV}: expected a JSON object")
+    unknown = sorted(set(spec) - set(CONTRACT_KEYS))
+    if unknown:
+        raise ValueError(f"{CONTRACT_ENV}: unknown key(s): {', '.join(unknown)}; "
+                         f"known: {', '.join(CONTRACT_KEYS)}")
+
+    def number(key: str) -> float:
+        value = spec[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError(f"{CONTRACT_ENV}: {key} must be a number > 0")
+        return value
+    for key in ("cpu", "memory_bytes", "max_inflight"):
+        if key in spec:
+            number(key)
+    for key in ("memory_bytes", "max_inflight"):
+        if key in spec and not isinstance(spec[key], int):
+            raise ValueError(f"{CONTRACT_ENV}: {key} must be an integer")
+    providers = spec.get("providers", {})
+    if not isinstance(providers, dict) or not all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 1
+            for k, v in providers.items()):
+        raise ValueError(f"{CONTRACT_ENV}: providers must map endpoints to integers >= 1")
+    return spec
+
+
+def apply_contract(resources: "Resources", spec: Optional[Dict[str, Any]]) -> "Resources":
+    """``resources`` with the contract's ``cpu`` and ``memory_bytes`` as caps."""
+    import dataclasses
+    if not spec:
+        return resources
+    changes: Dict[str, Any] = {}
+    capped = dict(resources.capped)
+    if "cpu" in spec and math.ceil(spec["cpu"]) < resources.cpu_eff:
+        changes["cpu_eff"] = max(1, math.ceil(spec["cpu"]))
+        quota = spec["cpu"] if resources.cpu_quota is None else min(resources.cpu_quota, spec["cpu"])
+        changes["cpu_quota"] = quota
+        capped["cpu"] = {"from": resources.cpu_eff, "to": changes["cpu_eff"]}
+    if "memory_bytes" in spec and (resources.memory_bytes is None
+                                   or spec["memory_bytes"] < resources.memory_bytes):
+        capped["memory_bytes"] = {"from": resources.memory_bytes, "to": spec["memory_bytes"]}
+        changes["memory_bytes"] = spec["memory_bytes"]
+        changes["memory_source"] = CONTRACT_ENV
+    return dataclasses.replace(resources, capped=capped, **changes)
 
 
 def cpu_reserve_for(cpu_eff: int, reserve: Union[str, int] = "auto") -> int:
