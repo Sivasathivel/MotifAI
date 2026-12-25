@@ -54,6 +54,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
+    "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
+    "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
     "hitl.mode": ("enum", ("auto", "interactive", "suspend", "ui"), None),
     "hitl.approve": ("strs", None, None),
     "hitl.pause_before": ("strs", None, None),
@@ -88,6 +90,8 @@ class Config:
     capture: str = "full"
     redact_patterns: Tuple[str, ...] = ()
     runs_keep: int = 100
+    journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
+    journal_fsync: str = "never"           # never: survives the process; op: survives the machine
     hitl_mode: str = "auto"
     hitl_approve: Tuple[str, ...] = ()
     hitl_pause_before: Tuple[str, ...] = ()
@@ -121,7 +125,8 @@ class Config:
             },
             "observability": {"capture": self.capture,
                               "redact_patterns": list(self.redact_patterns)},
-            "runs": {"keep": self.runs_keep, "keep_source": self.retention_source},
+            "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
+                     "journal": self.journal, "fsync": self.journal_fsync},
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
                      "pause_before": list(self.hitl_pause_before),
                      "pause_after": list(self.hitl_pause_after),
@@ -143,7 +148,8 @@ _FIELD_OF_KEY = {
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "runs.keep": "runs_keep", "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
+    "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
+    "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
     "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",
 }

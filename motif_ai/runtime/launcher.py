@@ -34,6 +34,7 @@ from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
 from motif_ai.runtime.provenance import ProvenanceRecorder
+from motif_ai.runtime.runjournal import RunJournal, rebuild_rows
 from motif_ai.runtime.ordering import build_rule
 from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
@@ -151,6 +152,35 @@ def _reset_limits() -> None:
         set_embedder_threads(None)              # no effect once the embedder is loaded
     except RuntimeError:
         pass
+
+
+def _open_journal(store: RunStore, run_id: str, config: Config, application_id: str,
+                  parent: Optional[str] = None) -> Optional[RunJournal]:
+    """The run journal (FR-RSM-02), unless it is off or the run keeps no text (``capture=refs``:
+    a journal holds the values themselves)."""
+    if config.journal != "on":
+        return None
+    if config.capture != "full":
+        log.info("run journal off: capture=%s keeps no text, so the run cannot be resumed",
+                 config.capture)
+        return None
+    journal = RunJournal(store.journal_path(run_id), run_id, config.journal_fsync,
+                         {"app": application_id, "parent": parent})
+    return None if journal.failed else journal
+
+
+def _close_journal(journal: Optional[RunJournal], status: str, store: RunStore,
+                   run_id: str) -> None:
+    """A run that completed needs no journal; one that did not keeps it for ``resume`` (and says
+    when the journal itself could not be kept whole, so that a resume refuses it)."""
+    if journal is None:
+        return
+    if status == "completed":
+        journal.remove()
+        return
+    journal.close(status)
+    store.set_run_note(run_id, "journal", {"complete": journal.failed is None,
+                                           "why": journal.failed})
 
 
 def _note_code(store: RunStore, run_id: str, root: str, script: str) -> None:
@@ -369,6 +399,8 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     crashed = store.mark_crashed()                          # FR-FT-02
     if crashed:
         log.info("marked %d earlier run(s) as crashed: %s", len(crashed), ", ".join(crashed))
+        for dead in crashed:                                # what their journals know of their ops
+            rebuild_rows(store, dead, store.journal_path(dead))
     pruned = store.prune(config.runs_keep)
     log.debug("pruned %d old run(s) (keep %d, source %s)", pruned, config.runs_keep,
               config.retention_source)
@@ -381,7 +413,8 @@ def _run_application(script, args, config_file, overrides, env) -> int:
 
     recorder = None
     if store.available:
-        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture)
+        journal = _open_journal(store, identity.run_id, config, identity.application_id)
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, journal)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
@@ -419,6 +452,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, root, script)
+            _close_journal(recorder.journal, status, store, identity.run_id)
         _disable_faulthandler(fault_file, store.fault_path(identity.run_id))
         sys.argv, sys.path[:] = saved_argv, saved_path
         _current = None
@@ -487,7 +521,6 @@ def _known_branch(store: RunStore, source_id: str, report: dict) -> Optional[str
 def _replay_application(run_prefix, args, config_file, force, allow_network, keep_fork, env,
                         plan) -> ReplayResult:
     from motif_ai import __version__
-    from motif_ai.core.replay_hook import configure_replayer
     from motif_ai.runtime import replay as rp
     from motif_ai.runtime.identity import uuid7
     from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
@@ -497,14 +530,26 @@ def _replay_application(run_prefix, args, config_file, force, allow_network, kee
         raise LaunchError(str(exc)) from None
     try:
         return _replay_in(store, source, args, config_file, force, allow_network, keep_fork,
-                          env, plan, __version__, rp, configure_replayer, uuid7)
+                          env, plan, __version__, rp, uuid7)
     finally:
         store.close()
 
 
-def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,
-               version, rp, configure_replayer, uuid7) -> ReplayResult:
-    global _current
+@dataclass
+class _Target:
+    script: str
+    args: List[str]
+    code_hash: str
+    config: Config
+    root: str
+    redactor: Any
+    identity: Identity
+
+
+def _target(source: dict, args: Optional[Sequence[str]], config_file: Optional[str],
+            env: Optional[Mapping[str, str]], overrides: Mapping[str, Any]) -> _Target:
+    """What a replay or a resume of ``source`` runs: its script and arguments, the configuration
+    and identity of the application, which must be the run's own."""
     try:
         recorded_argv = json.loads(source["argv_redacted"] or "[]")
     except ValueError:
@@ -523,7 +568,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         code_hash = hashlib.sha256(handle.read()).hexdigest()
     try:
         config, root = load_config(os.path.dirname(script), config_file=config_file, env=env,
-                                   overrides={"runtime.parallelism": "off"})
+                                   overrides=overrides)
         redactor = build_redactor(config.redact_patterns, env)
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
@@ -532,6 +577,75 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         raise LaunchError(
             f"run {source['run_id']} belongs to application {source['application_id']}; this "
             f"script is application {identity.application_id}", 4)
+    return _Target(script, list(args), code_hash, config, root, redactor, identity)
+
+
+def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], recorder,
+                  guard, hook_start=None):
+    """Run the application with ``replayer`` installed (a replay or a resume) and return
+    ``(status, code, error)``.  A ``ReplayStop`` is status ``diverged``, code 1: the report is in
+    the replayer."""
+    global _current
+    from motif_ai.core.replay_hook import configure_replayer
+    from motif_ai.runtime import replay as rp
+    store, identity, config = ctx.store, ctx.identity, ctx.config
+    saved_argv, saved_path = sys.argv, list(sys.path)
+    signals = _Signals(ctx)
+    status, code, error = "completed", 0, None
+    hook = None
+    _current = ctx
+    try:
+        signals.install()
+        set_run_trace(identity.trace_id)
+        _apply_limits(config, ctx.resources)
+        configure_replayer(replayer)
+        if recorder is not None:
+            recorder.install()
+        if guard is not None:
+            guard.__enter__()
+        sys.argv = [script, *args]
+        sys.path.insert(0, os.path.dirname(script))
+        if hook_start is not None:
+            hook = hook_start()
+        store.set_status(identity.run_id, "inprogress")
+        if hook is not None:
+            hook.run_script(script)
+        else:
+            runpy.run_path(script, run_name="__main__")
+    except BaseException as exc:
+        outcome = _outcome(exc)
+        if outcome is not None:
+            code, status = outcome
+        elif isinstance(exc, rp.ReplayStop):
+            code, status = 1, "diverged"
+        else:
+            code, status = 1, "failed"
+            if replayer.stop is None:                       # a stop the application turned into
+                error = _report_crash(exc, script)          # another error is still a divergence
+    finally:
+        configure_replayer(None)
+        if guard is not None:
+            guard.__exit__(None, None, None)
+        _stop_parallelism(hook, store, identity.run_id)
+        signals.restore()
+        set_run_trace(None)
+        _reset_limits()
+        if recorder is not None:
+            recorder.close()
+            _note_code(store, identity.run_id, ctx.project_root, script)
+        sys.argv, sys.path[:] = saved_argv, saved_path
+        _current = None
+        sys.stdout.flush()
+        sys.stderr.flush()
+        replayer.cleanup()
+    return status, code, error
+
+
+def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,
+               version, rp, uuid7) -> ReplayResult:
+    target = _target(source, args, config_file, env, {"runtime.parallelism": "off"})
+    script, args, code_hash = target.script, target.args, target.code_hash
+    config, root, redactor, identity = target.config, target.root, target.redactor, target.identity
     problems = []
     if source.get("code_hash") and source["code_hash"] != code_hash:
         problems.append(f"{os.path.basename(script)}: changed since the run")
@@ -556,9 +670,6 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     log.info("replaying run %s as %s (%d recorded op(s), %d known branch(es))",
              source["run_id"], identity.run_id, replayer.total, branches)
 
-    saved_argv, saved_path = sys.argv, list(sys.path)
-    signals = _Signals(ctx)
-    status, code, error = "completed", 0, None
     guard = None if allow_network else rp.NetworkGuard(replayer.blocked)
     recorder = None
     if replayer.plan.wanted and store.available:       # the live part is a run: record it
@@ -571,45 +682,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
                          f"{info['position']}, {info['why']}): models and tools run for real\n")
         sys.stderr.flush()
     replayer.on_live = went_live
-    _current = ctx
-    try:
-        signals.install()
-        set_run_trace(identity.trace_id)
-        _apply_limits(config, resources)
-        configure_replayer(replayer)
-        if recorder is not None:
-            recorder.install()
-        if guard is not None:
-            guard.__enter__()
-        sys.argv = [script, *args]
-        sys.path.insert(0, os.path.dirname(script))
-        store.set_status(identity.run_id, "inprogress")
-        runpy.run_path(script, run_name="__main__")
-    except BaseException as exc:
-        outcome = _outcome(exc)
-        if outcome is not None:
-            code, status = outcome
-        elif isinstance(exc, rp.ReplayStop):
-            code, status = 1, "diverged"                    # the report is in the replayer
-        else:
-            code, status = 1, "failed"
-            if replayer.stop is None:                       # a stop the application turned into
-                error = _report_crash(exc, script)          # another error is still a divergence
-    finally:
-        configure_replayer(None)
-        if guard is not None:
-            guard.__exit__(None, None, None)
-        signals.restore()
-        set_run_trace(None)
-        _reset_limits()
-        if recorder is not None:
-            recorder.close()
-            _note_code(store, identity.run_id, root, script)
-        sys.argv, sys.path[:] = saved_argv, saved_path
-        _current = None
-        sys.stdout.flush()
-        sys.stderr.flush()
-        replayer.cleanup()
+    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, guard)
     app_exit = code
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     live = replayer.live
@@ -661,3 +734,124 @@ def _shown_sets(replayer, redactor) -> dict:
             return {k: shown(v) for k, v in value.items()}
         return value
     return shown(replayer.plan.sets)
+
+
+# -- resume (FR-RSM-01) --------------------------------------------------------------------------
+def resume_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
+                       config_file: Optional[str] = None, force: bool = False,
+                       from_divergence: bool = False, retry_effects: Sequence[str] = (),
+                       parallelism: str = "off", env: Optional[Mapping[str, str]] = None,
+                       print_level: str = DEFAULT_PRINT) -> "ReplayResult":
+    """Continue a run that did not finish: the application runs again, every call the run finished
+    is answered from its journal and the rest run for real, against the run's own memory.
+
+    Raises ``LaunchError`` with status 2 for a usage problem and 4 when the run cannot be resumed
+    (nothing was run).  A resume that stops on a divergence or a refusal returns
+    ``ReplayResult(code=4, report=...)``; the new run keeps the journal and can be resumed."""
+    if print_level not in PRINT_LEVELS:
+        raise LaunchError(f"--print must be one of {', '.join(PRINT_LEVELS)}")
+    if parallelism not in ("on", "off"):
+        raise LaunchError("--parallelism is on or off")
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        store, source = find_run(run_prefix)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise LaunchError(str(exc)) from None
+    try:
+        for dead in store.mark_crashed():                   # a run whose process is gone (FR-FT-02)
+            rebuild_rows(store, dead, store.journal_path(dead))
+        source = store.find_runs(source["run_id"])[0]
+        with _Printing(print_level):
+            return _resume_in(store, source, args, config_file, force, from_divergence,
+                              list(retry_effects), parallelism, env)
+    finally:
+        store.close()
+
+
+def _resume_in(store, source, args, config_file, force, from_divergence, retry_effects,
+               parallelism, env) -> ReplayResult:
+    from motif_ai import __version__
+    from motif_ai.runtime import replay as rp
+    from motif_ai.runtime.identity import uuid7
+    from motif_ai.runtime.runjournal import read_journal
+    old_path = store.journal_path(source["run_id"])
+    try:
+        journal = read_journal(old_path)
+    except FileNotFoundError:
+        raise LaunchError(
+            f"run {source['run_id']} has no journal to resume from: it completed, it was "
+            "recorded with capture=refs or runs.journal=off, or its journal was removed", 4
+        ) from None
+    target = _target(source, args, config_file, env, {"runtime.parallelism": parallelism})
+    script, args, code_hash = target.script, target.args, target.code_hash
+    config, root, redactor, identity = target.config, target.root, target.redactor, target.identity
+    blocking, changed = rp.compatibility(source, root, script, config.redact_patterns,
+                                         __version__, split=True)
+    if source.get("code_hash") and source["code_hash"] != code_hash:
+        changed.insert(0, f"{os.path.basename(script)}: changed since the run")
+    if blocking and not force:
+        raise LaunchError("the application is not the one that was recorded (use --force to "
+                          "resume anyway):\n  " + "\n  ".join(blocking), 4)
+    if changed:
+        log.warning("code changed since the run (a call that no longer matches stops the "
+                    "resume):\n  %s", "\n  ".join(changed))
+    plan = rp.LivePlan(on_divergence=from_divergence, retry_effects=retry_effects)
+    try:
+        replayer = rp.Resumer(store, source, redactor, journal, plan)
+    except rp.ReplayUnavailable as exc:
+        raise LaunchError(str(exc), 4) from None
+    replayer.unordered = config.parallelism == "on"
+    if config.parallelism == "on" and config.agent_fifo != "on":
+        raise LaunchError("resuming with parallelism on needs agent_fifo on", 2)
+
+    resources = discover()
+    ctx = RunContext(identity, config, resources, store, script, root)
+    store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
+                    argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
+                    config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
+                    parent_run_id=source["run_id"], trace_id=identity.trace_id)
+    # the new run continues the journal: one file always holds the whole run
+    new_path = store.journal_path(identity.run_id)
+    try:
+        os.rename(old_path, new_path)
+    except OSError as exc:
+        store.finish_run(identity.run_id, "failed", 4, {"type": "OSError", "message": str(exc)})
+        raise LaunchError(f"cannot take over the journal of run {source['run_id']}: {exc}", 4
+                          ) from None
+    store.set_run_note(source["run_id"], "resumed_by", identity.run_id)
+    out = RunJournal(new_path, identity.run_id, config.journal_fsync,
+                     {"app": identity.application_id, "parent": source["run_id"]})
+    recorder = None
+    if store.available:
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, out)
+    log.info("resuming run %s as %s: %d call(s) finished, %d to run", source["run_id"],
+             identity.run_id, sum(1 for e in journal.ops if e["outcome"]),
+             sum(1 for e in journal.ops if not e["outcome"]))
+
+    def went_live(info) -> None:
+        sys.stderr.write(f"motif-ai: resuming live from {info['workflow_id']}:{info['node']} "
+                         f"(call {info['position']}, {info['why']})\n")
+        sys.stderr.flush()
+    replayer.on_live = went_live
+    hook_start = None
+    if config.parallelism == "on":
+        rule = build_rule(env)
+        hook_start = lambda: _start_parallelism(config, root, script, rule)   # noqa: E731
+    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, hook_start)
+    report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
+    stopped = replayer.stop is not None
+    if stopped:
+        final, result_code = "failed", 4
+        error = error or {"type": "ReplayStop", "message": replayer.stop.report.get("reason", "")}
+    else:
+        final, result_code = status, code
+    _close_journal(out, final, store, identity.run_id)
+    store.set_run_note(identity.run_id, "replay", {
+        "of": source["run_id"], "mode": "resume", "answered": replayer.answered,
+        "report": report, "from": replayer.live_info, "code_changes": changed,
+        "parallelism": config.parallelism, "retry_effects": retry_effects})
+    store.finish_run(identity.run_id, final, result_code, error)
+    log.info("resume %s: %s (exit %d)", identity.run_id, final, result_code)
+    return ReplayResult(result_code, identity.run_id, source["run_id"],
+                        "diverged" if stopped else "resumed", code, report, None,
+                        replayer.answered, [], list(replayer.blocked), live_info=replayer.live_info)

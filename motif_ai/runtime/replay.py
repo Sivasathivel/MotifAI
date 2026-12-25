@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -34,9 +35,10 @@ import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from motif_ai.core.llm import Message
-from motif_ai.core.replay_hook import LIVE, Live
+from motif_ai.core.replay_hook import LIVE, Live, supersede
 from motif_ai.runtime import codec
 from motif_ai.runtime.inspection import _json, _text
+from motif_ai.runtime.runjournal import VERSION, JournalOps
 from motif_ai.runtime.runstore import RunStore
 
 log = logging.getLogger("motif_ai.runtime")
@@ -45,6 +47,7 @@ EXCERPT = 160
 AGENT_KINDS = ("send", "send_async", "stream", "stream_async")
 SERVICE_KINDS = ("service", "service_async")
 LOOPBACK = ("127.", "::1", "localhost")
+REDACTED = re.compile(r"\[REDACTED(?::[^\]\s]{1,80})?\]")
 
 
 class ReplayUnavailable(Exception):
@@ -84,12 +87,13 @@ class LivePlan:
     def __init__(self, selector: Optional[str] = None, on_divergence: bool = False,
                  sets: Optional[Dict[str, Any]] = None, branch: Optional[str] = None,
                  reuse: Sequence[str] = (), rerun: Sequence[str] = (),
-                 allow_effects: Sequence[str] = ()) -> None:
+                 allow_effects: Sequence[str] = (), retry_effects: Sequence[str] = ()) -> None:
         self.selector = selector                 # --from: where the live part starts
         self.on_divergence = on_divergence       # --live: from the first divergence
         self.sets = dict(sets or {})             # --set: input, system_prompt, model, param.X
         self.branch = branch                     # --branch: a branch of the run, or "trunk"
         self.reuse, self.rerun, self.allow_effects = list(reuse), list(rerun), list(allow_effects)
+        self.retry_effects = list(retry_effects)  # resume: service nodes with effects to run again
         for name, sels in (("--reuse", self.reuse), ("--rerun", self.rerun),
                            ("--allow-effects", self.allow_effects)):
             for sel in sels:
@@ -143,6 +147,20 @@ class Replayer:
 
     def __init__(self, store: RunStore, run: Dict[str, Any], redactor: Any,
                  plan: Optional[LivePlan] = None) -> None:
+        self._setup(store, run, redactor, plan)
+        note = self._notes()
+        self.cuts: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_cuts") or {})
+        self.ends: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_ends") or {})
+        self._check_record(note)
+        self._index()
+        self._find_branches()
+        if self.plan.selector is not None:
+            self._resolve_from()
+        elif self.plan.sets:
+            raise ReplayUnavailable("--set needs --from: it changes the op the live part starts at")
+
+    def _setup(self, store: RunStore, run: Dict[str, Any], redactor: Any,
+               plan: Optional[LivePlan]) -> None:
         self.store, self.run, self.redactor = store, run, redactor
         self.plan = plan or LivePlan()
         self.run_id = run["run_id"]
@@ -162,16 +180,19 @@ class Replayer:
         self._tool_pool: Optional[List[Dict[str, Any]]] = None     # recorded tool calls, unused
         self._tool_override_used = False
         self.tool_log: List[Dict[str, Any]] = []             # what each tool call of the live part did
-        note = self._notes()
-        self.cuts: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_cuts") or {})
-        self.ends: Dict[str, int] = dict((note.get("replay_record") or {}).get("memory_ends") or {})
-        self._check_record(note)
-        self._index()
-        self._find_branches()
-        if self.plan.selector is not None:
-            self._resolve_from()
-        elif self.plan.sets:
-            raise ReplayUnavailable("--set needs --from: it changes the op the live part starts at")
+        self.feeds_history = self.plan.wanted                # memoryless agents keep the exchanges
+        self.raw = False                                     # values are the application's own
+        self.resume = False                                  # the run is being continued
+        self.unordered = False                               # resume with parallelism on
+        self._used: Dict[Tuple[str, str], set] = {}
+        self._by_input_keys: set = set()
+
+    def _text(self, value: str) -> str:
+        """A text as the record holds it (redacted, unless the record is the raw journal)."""
+        return value if self.raw else self.redactor.redact_text(value)
+
+    def _value(self, value: Any) -> Any:
+        return value if self.raw else self.redactor.redact(value)
 
     # -- the record -------------------------------------------------------------------------
     def _notes(self, run: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -189,6 +210,10 @@ class Replayer:
                 f"run {rid} was recorded without replay support (its values are not "
                 "written in a form that can be restored exactly); record it again with "
                 "'motif-ai run'")
+        if (note.get("replay") or {}).get("mode") == "resume":
+            raise ReplayUnavailable(
+                f"run {rid} continues run {(note['replay'] or {}).get('of')}: its own record holds "
+                "only the calls made after the resume, so it cannot be replayed whole")
         capture = (note.get("observability") or {}).get("capture", "full")
         if capture != "full":
             raise ReplayUnavailable(
@@ -419,7 +444,8 @@ class Replayer:
                                               if k in ("expected", "actual")}}})
         raise self._diverge(reason, workflow.workflow_id, who, **detail)
 
-    def _take(self, kind: str, workflow, who: str, actual: Dict[str, Any], user_input: str):
+    def _take(self, kind: str, workflow, who: str, actual: Dict[str, Any], user_input: str,
+              effectful: bool = False):
         """The next recorded op of this node, checked against what is being issued.  Returns
         ``((op_id, state, row), None)``, or ``(None, Live)`` when the live part starts here.
         Raises a divergence when it does not fit."""
@@ -430,13 +456,17 @@ class Replayer:
                 raise self.stop
             if self.live:
                 return None, Live(user_input)
-            at = self._next.get(key, 0)
+            at = self._position(key, kind, actual, effectful)
             ops = self.expected.get(key, [])
             if self.plan.selector is not None and key == self.from_key and at == self.from_pos:
                 return None, self._enter_live(workflow, who, kind, "from", user_input)
             if (workflow_id, who, at) in self.branch_points:
                 self._choose_branch(workflow, who, kind, user_input, actual)
                 ops = self.expected.get(key, [])
+            if at >= len(ops) and self.resume:
+                self._consume(key, at, self._by_input(kind, effectful))
+                # a call the run never got to: it runs now
+                return None, Live(user_input)
             if at >= len(ops):
                 return self._mismatch(
                     "the application issued a call the run never made", workflow, who, kind,
@@ -463,14 +493,26 @@ class Replayer:
                               "input_hash": _digest(row["input_norm"])},
                     actual={"kind": kind, "input": _excerpt(actual["input_show"]),
                             "input_hash": _digest(actual["input_norm"])})
+            if state not in ("completed", "failed") and self.resume:
+                if effectful and not self._may_retry(who):
+                    raise self._refuse(
+                        f"service {who!r} has effects and the run died while it was running: it "
+                        "may have done its work, so it is not run again (--retry-effects "
+                        f"{who} runs it again)", workflow_id=workflow_id, node=who,
+                        op_id=op_id)
+                self._consume(key, at, self._by_input(kind, effectful))
+                # the call the run died in: it runs now
+                supersede(op_id, workflow_id, who)
+                return None, Live(user_input)
             if state not in ("completed", "failed"):
                 return self._mismatch(
                     f"the run stopped while this call was {state}; it has no result to give",
                     workflow, who, kind, user_input,
                     expected={"op_id": op_id, "kind": recorded_kind})
-            self._next[key] = at + 1
+            self._consume(key, at, self._by_input(kind, effectful))
             self.answered += 1
             self._answered_in[workflow_id] = self._answered_in.get(workflow_id, 0) + 1
+            self._answered_op(op_id)
             return (op_id, state, row), None
 
     def _choose_branch(self, workflow, who: str, kind: str, user_input: str,
@@ -549,6 +591,51 @@ class Replayer:
         row["store_seq"] = phases.get("store_seq")
         return row
 
+    def _by_input(self, kind: str, effectful: bool) -> bool:
+        """Whether calls of this kind are matched on their input, not their place: a service call
+        in a resume with parallelism on (calls to one service node may arrive out of order)."""
+        return self.resume and self.unordered and kind == "service" and not effectful
+
+    def _position(self, key, kind: str, actual: Dict[str, Any], effectful: bool = False) -> int:
+        """Which recorded call of this node the call being made is: the next one, or (see
+        :meth:`_by_input`) the first not yet used whose input is the same."""
+        if not self._by_input(kind, effectful):
+            return self._next.get(key, 0)
+        ops, used = self.expected.get(key, []), self._used.setdefault(key, set())
+        for index, op in enumerate(ops):
+            if index not in used and self._row(op[0], op[2], op[4])["input_norm"] == \
+                    actual["input_norm"]:
+                return index
+        return len(ops)
+
+    def _left(self, key, index: int) -> bool:
+        """Whether the recorded call at ``index`` of this node has not been met yet."""
+        if key in self._by_input_keys:
+            return index not in self._used.get(key, set())
+        return index >= self._next.get(key, 0)
+
+    def _consume(self, key, at: int, by_input: bool = False) -> None:
+        if by_input:
+            self._by_input_keys.add(key)
+            self._used.setdefault(key, set()).add(at)
+        else:
+            self._next[key] = max(self._next.get(key, 0), at + 1)
+
+    def _answered_op(self, op_id: str) -> None:
+        """An op was answered from the record (a resume writes it into its own journal)."""
+
+    def _unmasked(self, text: Optional[str], workflow_id: str, who: str, op_id: str) -> None:
+        """A recorded value that was redacted cannot be given back: it would be a guess at what
+        the application saw."""
+        if not self.raw and text and REDACTED.search(text):
+            raise self._diverge(
+                "the recorded value was redacted when the run was recorded, so it cannot be "
+                "given back exactly", workflow_id, who, expected={"op_id": op_id})
+
+    def _may_retry(self, node: str) -> bool:
+        allowed = getattr(self.plan, "retry_effects", ())
+        return "all" in allowed or node in allowed
+
     def _raise_recorded(self, row: Dict[str, Any], workflow_id: str, who: str, op_id: str) -> None:
         error = row["error"]
         if not isinstance(error, dict):
@@ -563,16 +650,19 @@ class Replayer:
 
     def answer(self, workflow, kind: str, agent_name: str, user_input: str):
         """The reply to a call to an agent: a ``Message``, a raised error, or ``Live``."""
-        redacted = self.redactor.redact_text(user_input)
+        redacted = self._text(user_input)
         taken, live = self._take(kind, workflow, agent_name,
                                  {"input_norm": redacted, "input_show": redacted}, user_input)
         if live is not None:
             return live
         op_id, state, row = taken
         if state == "failed":
+            self._unmasked(json.dumps(row["error"], default=str), workflow.workflow_id,
+                           agent_name, op_id)
             self._raise_recorded(row, workflow.workflow_id, agent_name, op_id)
+        self._unmasked(row.get("reply"), workflow.workflow_id, agent_name, op_id)
         message = Message(role="assistant", content=row.get("reply"), call_id=op_id)
-        if self.plan.wanted:                  # the agent's own history, for the live part to read
+        if self.feeds_history:                # the agent's own history, for the live part to read
             agent = workflow._get_agent_state(agent_name)
             if agent.memory is None:
                 agent.history.append(Message(role="user", content=user_input))
@@ -580,18 +670,22 @@ class Replayer:
         return message
 
     def service(self, workflow, kind: str, node, args: tuple, kwargs: dict) -> Any:
-        encoded = self.redactor.redact(codec.encode({"args": list(args), "kwargs": dict(kwargs)}))
+        encoded = self._value(codec.encode({"args": list(args), "kwargs": dict(kwargs)}))
         shown = json.dumps(encoded, default=str)
         norm = json.dumps(codec.normalise(encoded), sort_keys=True)
         kind = "service"                         # the record does not tell sync from async calls
         taken, live = self._take(kind, workflow, node.name,
-                                 {"input_norm": norm, "input_show": shown}, "")
+                                 {"input_norm": norm, "input_show": shown}, "",
+                                 effectful=bool(getattr(node, "effects", False)))
         if live is not None:
             return LIVE
         op_id, state, row = taken
         if state == "failed":
+            self._unmasked(json.dumps(row["error"], default=str), workflow.workflow_id,
+                           node.name, op_id)
             self._raise_recorded(row, workflow.workflow_id, node.name, op_id)
         outputs = row.get("outputs")
+        self._unmasked(outputs, workflow.workflow_id, node.name, op_id)
         if outputs is None:
             return None                          # nothing stored: the call returned None
         try:
@@ -774,6 +868,116 @@ class Replayer:
         self._forks.clear()
 
 
+RESUMABLE = ("crashed", "interrupted", "failed", "suspended")
+
+
+class Resumer(Replayer):
+    """Continues a run that did not finish (FR-RSM-01): the application runs again, each call is
+    answered from the run journal when the run finished it, and runs for real when the run died in
+    it or never got to it.  The journal holds the application's own values, so nothing is masked
+    and a call is matched on exactly what the application passes.  Memory is the run's own (not a
+    fork): what the finished turns wrote is there, and a turn the run died in is completed by
+    memory's interrupted-turn handling.  The new run continues the journal of the run it resumes,
+    so a resume that dies in turn can itself be resumed from that one journal."""
+
+    def __init__(self, store: RunStore, run: Dict[str, Any], redactor: Any, journal: JournalOps,
+                 plan: Optional[LivePlan] = None) -> None:
+        self._setup(store, run, redactor, plan)
+        self.raw, self.resume, self.feeds_history = True, True, True
+        self.journal = journal
+        self.cuts, self.ends = {}, {}
+        self.branch_points = {}
+        self._check_resumable()
+        self._index()
+
+    def _check_resumable(self) -> None:
+        rid, status = self.run_id, self.run["status"]
+        if status not in RESUMABLE:
+            raise ReplayUnavailable(
+                f"run {rid} is {status}: only a run that crashed, failed, was interrupted or is "
+                "suspended can be resumed")
+        note = self._notes()
+        if note.get("resumed_by"):
+            raise ReplayUnavailable(f"run {rid} was already resumed as run {note['resumed_by']}: "
+                                    "resume that one")
+        kept = note.get("journal")
+        if isinstance(kept, dict) and kept.get("complete") is False:
+            raise ReplayUnavailable(f"run {rid}'s journal could not be kept whole "
+                                    f"({kept.get('why')}), so it cannot be resumed")
+        if self.journal.damaged:
+            raise ReplayUnavailable(f"run {rid}'s journal is damaged in the middle (not only at "
+                                    "its end), so it cannot be resumed")
+        if self.journal.header.get("v") != VERSION:
+            raise ReplayUnavailable(f"run {rid}'s journal is of another version")
+
+    def _run_ops(self, run: Dict[str, Any]) -> Dict[Tuple[str, str], List[Tuple]]:
+        self._by_op = {e["issue"]["op"]: e for e in self.journal.ops}
+        done = {op for op, e in self._by_op.items() if e["outcome"] is not None}
+        out: Dict[Tuple[str, str], List[Tuple]] = {}
+        for entry in self.journal.ops:
+            issue, outcome = entry["issue"], entry["outcome"]
+            if issue.get("nested") in done:           # made inside a call that finished: answered whole
+                continue
+            out.setdefault((issue["wf"], issue["node"]), []).append(
+                (issue["op"], issue["seq"], issue["kind"],
+                 outcome["state"] if outcome else "unfinished", self.run_id))
+        return out
+
+    def _find_branches(self) -> None:
+        self.branch_points = {}
+
+    def _row(self, op_id: str, kind: str, run_id: Optional[str] = None) -> Dict[str, Any]:
+        entry = self._by_op[op_id]
+        issue, outcome = entry["issue"], entry["outcome"] or {}
+        row: Dict[str, Any] = {"error": outcome.get("err")}
+        if kind in SERVICE_KINDS:
+            row["input"] = row["input_show"] = json.dumps(issue["in"], default=str)
+            row["input_norm"] = json.dumps(codec.normalise(issue["in"]), sort_keys=True)
+            out = outcome.get("out")
+            row["outputs"] = None if out is None else json.dumps(out)
+        else:
+            row["input"] = row["input_norm"] = row["input_show"] = issue["in"]
+            row["reply"] = (outcome.get("out") or {}).get("text")
+        return row
+
+    def finish(self, status: str, exit_code: int) -> Optional[Dict[str, Any]]:
+        """A recorded op the application never issued is a divergence (an op the run died in is
+        not: it has no outcome to give)."""
+        with self._lock:
+            if self.stop is not None:
+                return self.stop.report
+            if self.live:
+                return None
+            unissued = [(key, [o for i, o in enumerate(ops) if self._left(key, i)
+                               and o[3] in ("completed", "failed")])
+                        for key, ops in self.expected.items()]
+            unissued = [(key, ops) for key, ops in unissued if ops]
+            if unissued:
+                key, ops = unissued[0]
+                total = sum(len(o) for _, o in unissued)
+                self.stop = ReplayDivergence({
+                    "reason": f"the application ended before issuing {total} finished op(s) of "
+                              "the run", "workflow_id": key[0], "node": key[1],
+                    "position": self._next.get(key, 0),
+                    "recorded_ops_of_node": len(self.expected[key]), "ops_answered": self.answered,
+                    "first_unissued": {"op_id": ops[0][0], "kind": ops[0][2]}})
+                return self.stop.report
+            return None
+
+    def tool(self, agent, tool_name: str, arguments: Any) -> Any:
+        return LIVE                       # the run's own tool journal keeps effects from repeating
+
+    def fork_store(self, workflow, source, close_source: bool):
+        return source                     # the run's own memory, not a copy
+
+    def check_ephemeral(self, workflow) -> None:
+        with self._lock:
+            if self._answered_in.get(workflow.workflow_id):
+                raise self._refuse(
+                    "the memory of this workflow lives only in memory, so what its finished turns "
+                    "wrote is gone: the run cannot be resumed", workflow_id=workflow.workflow_id)
+
+
 # -- the network guard ---------------------------------------------------------------------------
 def _is_local(address: Any) -> bool:
     if isinstance(address, (str, bytes)):            # a unix socket path
@@ -846,10 +1050,13 @@ def app_file_hashes(root: str, modules: Optional[Any] = None) -> Dict[str, str]:
 
 
 def compatibility(run: Dict[str, Any], root: str, script: str, current_patterns: Any,
-                  version: str) -> List[str]:
-    """What differs between the run and now, as sentences; empty when the replay can proceed."""
+                  version: str, split: bool = False):
+    """What differs between the run and now, as sentences; empty when the replay can proceed.
+    With ``split``: ``(blocking, code_changes)``: a resume goes on with changed code (that is what
+    it is for) but not with another MotifAI or other redaction patterns."""
     note = json.loads(run.get("config_json") or "{}")
     problems: List[str] = []
+    changed: List[str] = []
     marker = note.get("replay_code") or {}
     recorded_version = marker.get("motif_ai")
     if recorded_version and recorded_version != version:
@@ -860,15 +1067,15 @@ def compatibility(run: Dict[str, Any], root: str, script: str, current_patterns:
             with open(path, "rb") as handle:
                 now = hashlib.sha256(handle.read()).hexdigest()
         except OSError:
-            problems.append(f"{rel}: no longer exists")
+            changed.append(f"{rel}: no longer exists")
             continue
         if now != digest:
-            problems.append(f"{rel}: changed since the run")
+            changed.append(f"{rel}: changed since the run")
     recorded_patterns = (note.get("observability") or {}).get("redact_patterns")
     if recorded_patterns is not None and list(recorded_patterns) != list(current_patterns or []):
         problems.append("the redaction patterns differ from those of the run, so recorded "
                         "inputs cannot be compared")
-    return problems
+    return (problems, changed) if split else problems + changed
 
 
 def report_text(report: Dict[str, Any]) -> str:

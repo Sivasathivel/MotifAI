@@ -22,6 +22,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _run(ns, app_args)
     if ns.command == "replay":
         return _replay(ns, app_args)
+    if ns.command == "resume":
+        return _resume(ns, app_args)
     if ns.command == "resources":
         return _resources(ns)
     if ns.command == "explain":
@@ -103,6 +105,37 @@ def _replay(ns, app_args: List[str]) -> int:
     else:
         print(f"replayed run {result.source_run_id} as {result.run_id}: {result.answered} op(s) "
               "answered from the record, none called", file=sys.stderr)
+    return result.code
+
+
+# -- resume ------------------------------------------------------------------------------------
+def _resume(ns, app_args: List[str]) -> int:
+    from motif_ai.runtime.launcher import LaunchError, resume_application
+    from motif_ai.runtime.replay import report_text
+    retry = [n.strip() for v in ns.retry_effects for n in v.split(",") if n.strip()]
+    try:
+        result = resume_application(ns.run, app_args or None, config_file=ns.config,
+                                    force=ns.force, from_divergence=ns.from_divergence,
+                                    retry_effects=retry, parallelism=ns.parallelism,
+                                    print_level=ns.print_level)
+    except LaunchError as exc:
+        if ns.json:
+            _emit({"resumed": False, "error": str(exc)})
+        raise CliError(str(exc), exc.code) from None
+    if ns.json:
+        _emit({"resumed": result.status == "resumed", "run_id": result.run_id,
+               "source_run_id": result.source_run_id, "status": result.status,
+               "exit_code": result.code, "application_exit": result.app_exit,
+               "ops_answered": result.answered, "live_from": result.live_info,
+               "report": result.report})
+    elif result.status == "diverged":
+        if result.report:
+            print(report_text(result.report), file=sys.stderr)
+        print(f"the resume stopped; run {result.run_id} holds everything done so far and can be "
+              "resumed", file=sys.stderr)
+    else:
+        print(f"resumed run {result.source_run_id} as {result.run_id}: {result.answered} call(s) "
+              "answered from the journal, the rest run", file=sys.stderr)
     return result.code
 
 

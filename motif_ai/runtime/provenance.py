@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
+from motif_ai.core.replay_hook import take_superseded
 from motif_ai.runtime import codec
 from motif_ai.runtime.redact import SafeRedactor
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
@@ -50,12 +51,14 @@ class _Op:
     """What the recorder knows of a running turn."""
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
-                 "first", "lock", "ended", "late", "late_written", "service", "started", "ticket")
+                 "first", "lock", "ended", "late", "late_written", "service", "started", "ticket",
+                 "nested")
 
     def __init__(self, call_id, seq, kind, workflow, agent, issued, worker,
                  started=None, ticket=None) -> None:
         self.started = issued if started is None else started
         self.ticket = ticket
+        self.nested: Optional[str] = None             # the op whose code made this call
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
         self.call_id, self.seq = call_id, seq
         self.kind = "service" if self.service else kind
@@ -71,13 +74,14 @@ class _Op:
 
 class ProvenanceRecorder:
     def __init__(self, store: RunStore, run_id: str, redactor: SafeRedactor,
-                 capture: str = "full") -> None:
+                 capture: str = "full", journal: Any = None) -> None:
         if capture not in CAPTURE_MODES:
             raise ValueError(f"capture must be one of {CAPTURE_MODES}")
         self.store = store
         self.run_id = run_id
         self.redactor = redactor
         self.capture = capture
+        self.journal = journal                           # FR-RSM-02: written on the caller's thread
         self.errors = 0
         self.snapshots_skipped = 0
         self._seq = itertools.count(1)
@@ -147,6 +151,7 @@ class ProvenanceRecorder:
         if op.service:
             if parent_id:
                 parents.append((parent_id, "call"))     # the op whose code made the call
+                op.nested = parent_id
         else:
             previous = self._last.get((name, agent))
             self._last[(name, agent)] = call_id
@@ -156,6 +161,8 @@ class ProvenanceRecorder:
                 made_by = self._open.get(parent_id)     # a service call, or an episode step
                 parents.append((parent_id, "call" if made_by is not None and made_by.service
                                 else "episode"))
+                if made_by is not None and made_by.service:
+                    op.nested = parent_id
         if after_id and after_id != call_id and all(after_id != pid for pid, _ in parents):
             parents.append((after_id, "seq"))           # issued after that op returned here
         run_id = self.run_id
@@ -177,6 +184,8 @@ class ProvenanceRecorder:
         """What a service node was called with.  Kept by reference and written when the call
         ends, so a value the service changes in place is recorded as it was left."""
         op.first = {"args": args, "kwargs": kwargs}
+        if self.journal is not None:
+            self._journal_issue(op, codec.encode({"args": list(args), "kwargs": dict(kwargs)}))
 
     def op_prepared(self, op: _Op, prepared) -> None:
         """Take what the first request is made of.  Copies of small lists only."""
@@ -186,11 +195,15 @@ class ProvenanceRecorder:
             "shown": list(prepared.shown_nodes), "refs": list(prepared.refs),
             "store_seq": getattr(prepared, "store_seq", 0),
         }
+        if self.journal is not None:
+            self._journal_issue(op, prepared.user_input)
 
     def op_input(self, op: _Op, user_input: str) -> None:
         """A turn without memory: its input is all there is to take (no prompt, no notes)."""
         if op.first is None:
             op.first = {"user_input": user_input}
+            if self.journal is not None:
+                self._journal_issue(op, user_input)
 
     def _memory_ends(self) -> Dict[str, int]:
         """Where each store stood at the end of the run (a live replay that starts after the last
@@ -216,7 +229,34 @@ class ProvenanceRecorder:
         self._cuts.setdefault(name, int(getattr(store, "current_seq", 0)))
         self._stores[name] = store
 
+    def _journal_issue(self, op: _Op, value: Any) -> None:
+        try:
+            self.journal.issue(op.call_id, op.seq, op.kind, op.workflow, op.agent, value,
+                               op.nested)
+            old = take_superseded(op.workflow, op.agent)       # a resume ran this op again
+            if old:
+                self.journal.write({"t": "X", "op": old, "by": op.call_id})
+        except Exception:                               # noqa: BLE001 - never fail the application
+            self.errors += 1
+
+    def _journal_outcome(self, op: _Op, response, error) -> None:
+        """The outcome of the op, durable before its result goes back to the application."""
+        try:
+            if error is not None:
+                self.journal.outcome(op.call_id, "failed", err={
+                    "type": type(error).__name__, "message": str(error),
+                    **codec.error_record(error)})
+            elif op.service:
+                self.journal.outcome(op.call_id, "completed", out=codec.encode(response))
+            else:
+                self.journal.outcome(op.call_id, "completed",
+                                     out={"text": getattr(response, "content", None)})
+        except Exception:                               # noqa: BLE001
+            self.errors += 1
+
     def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
+        if self.journal is not None:
+            self._journal_outcome(op, response, error)
         ended = time.time()
         pressure = self.store.under_pressure()
         text = self.capture == "full" and not pressure

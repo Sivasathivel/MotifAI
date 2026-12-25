@@ -22,9 +22,27 @@ that catches ``Exception`` does not turn it into something else).
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import contextvars
+from typing import Any, Optional, Tuple
 
 _replayer: Any = None
+_superseding: "contextvars.ContextVar[Optional[Tuple[str, str, str]]]" = contextvars.ContextVar(
+    "motif_superseding", default=None)
+
+
+def supersede(old_op: str, workflow: str, node: str) -> None:
+    """A resume runs for real an op the run died in: the next op issued here for that workflow
+    and node replaces ``old_op`` in the run journal."""
+    _superseding.set((old_op, workflow, node))
+
+
+def take_superseded(workflow: str, node: str) -> Optional[str]:
+    """The op the op being issued replaces, if it is the one a resume meant (once)."""
+    mark = _superseding.get()
+    if mark is None:
+        return None
+    _superseding.set(None)
+    return mark[0] if (mark[1], mark[2]) == (workflow, node) else None
 
 
 class Live:

@@ -70,6 +70,36 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}")
 
+    rsm = sub.add_parser("resume", help="continue a run that did not finish",
+                         usage=f"{PROG} resume RUN [--from-divergence] [--retry-effects NODE,...] "
+                               "[--parallelism on|off] [--force] [--json] [--config F] "
+                               "[-p LEVEL] [-- ARGS]",
+                         description="Runs the application again.  Every call the run finished is "
+                                     "answered from its journal (no model or tool is called "
+                                     "again); the call it died in and the calls after run for "
+                                     "real, against the run's own memory.  A run that crashed, "
+                                     "failed, was interrupted or is suspended can be resumed.  "
+                                     "Exit status: the application's own; 4 when the run cannot "
+                                     "be resumed or the application no longer matches its "
+                                     "journal.  The code may have changed since the run (that is "
+                                     "the point); a call that no longer matches stops the "
+                                     "resume.")
+    rsm.add_argument("run", metavar="RUN")
+    rsm.add_argument("--config", metavar="FILE")
+    rsm.add_argument("--from-divergence", action="store_true",
+                     help="when a call no longer matches the journal, run for real from there "
+                          "instead of stopping")
+    rsm.add_argument("--retry-effects", action="append", default=[], metavar="NODES",
+                     help="run again a service with effects that the run died in (it may have "
+                          "done its work); comma separated, or all")
+    rsm.add_argument("--parallelism", choices=("on", "off"), default="off",
+                     help="run the resumed application with parallelism on (default off)")
+    rsm.add_argument("--force", action="store_true",
+                     help="resume although MotifAI or the redaction patterns differ")
+    rsm.add_argument("--json", action="store_true")
+    rsm.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
+                     default="warn", metavar="{info,all,warn,error}")
+
     res = sub.add_parser("resources", help="show CPU and memory budgets")
     res.add_argument("--json", action="store_true")
     res.add_argument("--config", metavar="FILE")
@@ -162,8 +192,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ns = parser.parse_args(argv)
     except SystemExit as exc:                          # argparse exits 2 on usage errors
         return exc.code if isinstance(exc.code, int) else 2
-    if app_args and ns.command not in ("run", "replay"):
-        print(f"{PROG}: arguments after -- are only valid for 'run' and 'replay'", file=sys.stderr)
+    if app_args and ns.command not in ("run", "replay", "resume"):
+        print(f"{PROG}: arguments after -- are only valid for 'run', 'replay' and 'resume'", file=sys.stderr)
         return 2
     if not ns.command:
         parser.print_help(sys.stderr)

@@ -269,6 +269,10 @@ class RunStore:
         self._guard("mark_crashed", go)
         return marked
 
+    def journal_path(self, run_id: str) -> str:
+        """Where the run journal of ``run_id`` is (it may not exist)."""
+        return os.path.join(os.path.dirname(self.path), f"{run_id}.journal")
+
     def fault_path(self, run_id: str) -> str:
         """Where the launcher's faulthandler writes a native crash dump for ``run_id``."""
         return os.path.join(os.path.dirname(self.path), f"{run_id}.fault")
@@ -303,10 +307,11 @@ class RunStore:
                     for table in _RUN_TABLES:
                         self._conn.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
                     self._conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
-                    try:
-                        os.unlink(self.fault_path(run_id))
-                    except OSError:
-                        pass
+                    for path in (self.fault_path(run_id), self.journal_path(run_id)):
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
             removed = len(doomed)
         self._guard("prune", go)
         self._guard("blob cleanup", self._collect_blobs)

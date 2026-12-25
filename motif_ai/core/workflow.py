@@ -611,13 +611,6 @@ class Workflow:
             ``StateNode``.  They are shown in their own section, always, and count against the
             memory budget.  Only within one workflow.
         """
-        replayer = current_replayer()
-        if replayer is not None:                     # a replay: answered from the record, or live
-            self._get_agent_state(agent_name)
-            answer = replayer.answer(self, "send", agent_name, user_input)
-            if not isinstance(answer, Live):
-                return answer
-            user_input = answer.user_input
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
         response = contextvars.copy_context().run(
@@ -629,6 +622,12 @@ class Workflow:
                       refs: Optional[Sequence[Any]]) -> Message:
         """:meth:`_send` in this agent's turn (a no-op unless the runtime orders turns)."""
         with agent_turn(self._get_agent_state(agent_name).fifo):
+            replayer = current_replayer()
+            if replayer is not None:             # a replay: answered from the record, or live
+                answer = replayer.answer(self, "send", agent_name, user_input)
+                if not isinstance(answer, Live):
+                    return answer
+                user_input = answer.user_input
             return self._send(agent_name, user_input, _parent_span_id, refs)
 
     def _send(self, agent_name: str, user_input: str, _parent_span_id: str,
@@ -784,13 +783,6 @@ class Workflow:
         which resolves tool calls when the agent has a ``toolset`` configured.  ``refs`` as for
         :meth:`send`.
         """
-        replayer = current_replayer()
-        if replayer is not None:                     # a replay: answered from the record, or live
-            self._get_agent_state(agent_name)
-            answer = replayer.answer(self, "send_async", agent_name, user_input)
-            if not isinstance(answer, Live):
-                return answer
-            user_input = answer.user_input
         # A task copies the context: what is bound for this call does not leak into the caller's.
         turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
         if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
@@ -802,6 +794,12 @@ class Workflow:
     async def _send_async_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
                                   refs: Optional[Sequence[Any]]) -> Message:
         async with agent_turn_async(self._get_agent_state(agent_name).fifo):
+            replayer = current_replayer()
+            if replayer is not None:             # a replay: answered from the record, or live
+                answer = replayer.answer(self, "send_async", agent_name, user_input)
+                if not isinstance(answer, Live):
+                    return answer
+                user_input = answer.user_input
             return await self._send_async(agent_name, user_input, _parent_span_id, refs)
 
     async def _send_async(self, agent_name: str, user_input: str, _parent_span_id: str,

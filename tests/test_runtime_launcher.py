@@ -207,7 +207,8 @@ def test_agentos_retention_prunes_at_start(tmp_path):
         assert _run(["-m", "motif_ai", "run", str(tmp_path / "app.py")], env=env).returncode == 0
     runs = json.loads(_run(["-m", "motif_ai", "runs", "list", "--json"]).stdout)["runs"]
     assert len(runs) == 3          # pruned to 2 before each new run is recorded, plus the new one
-    assert runs[0]["config"]["runs"] == {"keep": 2, "keep_source": "agentos"}
+    assert runs[0]["config"]["runs"] == {"keep": 2, "keep_source": "agentos",
+                                           "journal": "on", "fsync": "never"}
     # prune --keep can lower, never raise, the contract value
     assert "removed 2" in _run(["-m", "motif_ai", "runs", "prune", "--keep", "1"], env=env).stdout
     assert "removed 0" in _run(["-m", "motif_ai", "runs", "prune", "--keep", "50"], env=env).stdout
