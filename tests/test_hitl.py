@@ -304,6 +304,5 @@ asyncio.run(main())
     done = motif(tmp_path, env, "resume", run["run_id"], "--input", key + "=true")
     assert done.returncode == 0, done.stderr
     assert "DONE reply" in done.stdout
-    # KNOWN LIMITATION until the M6c-2 spike: the reply was made before the output guardrail
-    # escalated, and the turn is run again on resume, so the model is asked a second time
-    assert len(log_of(env)) == 2
+    # the reply was recorded before the output guardrail escalated: the resume does not ask again
+    assert len(log_of(env)) == 1

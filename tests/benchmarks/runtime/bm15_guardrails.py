@@ -2,7 +2,8 @@
 
 An agent without memory and an instant model, a ``send`` per operation, with no guardrail
 (``none``), with one input and one output guardrail that allow (``plain``: no runtime), and the same
-recorded by a ``ProvenanceRecorder`` with a journal (``recorded``: each guard run is an op).  The
+recorded by a ``ProvenanceRecorder`` with a journal (``recorded``: each guard run is an op, and since
+M6c-2 so is the model call, because a turn that can suspend records it; its cost is in this figure).  The
 cost is, per repetition, the warm p50 with guardrails minus the warm p50 without; the figure is the
 median.  ``none`` also shows what an agent that declares nothing pays (the same as before
 guardrails existed, within noise).  No gate until a baseline exists (spec 19).

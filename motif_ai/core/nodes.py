@@ -14,9 +14,11 @@ Three concrete node types are provided:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
@@ -25,7 +27,7 @@ from motif_ai.core.executor import offload
 from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
-from motif_ai.core.exceptions import ToolOutcomeUnknownError
+from motif_ai.core.exceptions import GuardBlockedError, HumanRejectedError, ToolOutcomeUnknownError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope,
@@ -40,6 +42,45 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Base node
 # ---------------------------------------------------------------------------
+
+def _check_approval(entry: Dict[str, Any]) -> None:
+    """Refuse a bad ``approval`` in a toolset entry: ``"all"`` or a list of tool names."""
+    approval = entry.get("approval")
+    if approval is None or approval == "all":
+        return
+    if not (isinstance(approval, (list, tuple)) and all(isinstance(t, str) for t in approval)):
+        raise ValueError(f"toolset entry {entry.get('name')!r}: approval must be \"all\" or a "
+                         "list of tool names")
+
+
+def _model_payload(step: int, messages: List[Message], tools: Any) -> Dict[str, Any]:
+    """What identifies a model call of a turn when a resume looks for its recorded answer: its
+    place in the turn and the part of the conversation that belongs to the turn (from the last
+    user message on)."""
+    last = max((i for i, m in enumerate(messages) if m.role == "user"), default=0)
+    local = [[m.role, m.content, m.tool_call_id,
+              [(c.tool_call_id, c.tool_name, c.arguments) for c in (m.tool_calls or [])]]
+             for m in messages[last:]]
+    names = sorted(getattr(t, "name", str(t)) for t in (tools or []))
+    text = json.dumps([local, names], default=str, sort_keys=True)
+    return {"step": step, "turn": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def _encode_reply(reply: Any) -> Dict[str, Any]:
+    if isinstance(reply, ToolCallMessage):
+        return {"kind": "tools", "role": reply.role, "content": reply.content,
+                "calls": [[c.tool_call_id, c.tool_name, c.arguments] for c in reply.tool_calls]}
+    return {"kind": "message", "role": reply.role, "content": reply.content,
+            "tool_call_id": getattr(reply, "tool_call_id", None)}
+
+
+def _decode_reply(data: Dict[str, Any]) -> Any:
+    if data.get("kind") == "tools":
+        from motif_ai.core.llm import ToolCallRequest
+        return ToolCallMessage(role=data["role"], content=data["content"], tool_calls=[
+            ToolCallRequest(i, n, a) for i, n, a in data["calls"]])
+    return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"))
+
 
 class BaseNode:
     """Generic node in a workflow graph."""
@@ -158,6 +199,9 @@ class AgentNode(BaseNode):
         self.toolset: List[Dict[str, Any]] = toolset or []
         for entry in self.toolset:
             tool_runtime.check_max_concurrency(entry)
+            _check_approval(entry)
+        self._approval_count: Dict[str, int] = {}     # approvals asked so far, per tool
+        self._approval_lock = threading.Lock()
         # lazily populated on first use: server name -> client
         self._tool_clients: Dict[str, BaseToolClient] = {}
         # maps tool name -> owning server name
@@ -327,7 +371,7 @@ class AgentNode(BaseNode):
         """:meth:`invoke_tool`, reported to the hook of the agent call it belongs to."""
         call = current_call()
         if call is None:
-            return await self.invoke_tool(tool_name, arguments)
+            return await self._call_tool(tool_name, arguments)
         span_id = new_span_id()
         original = self._tool_original.get(tool_name, tool_name)
         call.tool_calls += 1
@@ -337,7 +381,7 @@ class AgentNode(BaseNode):
         started = time.time()
         failed, shown, raised = True, "", True
         try:
-            result = await self.invoke_tool(tool_name, arguments)
+            result = await self._call_tool(tool_name, arguments)
             failed, shown, raised = result.startswith("Tool error:"), result, False
             return result
         except Exception as exc:
@@ -349,6 +393,99 @@ class AgentNode(BaseNode):
                 trace_id=call.trace_id, span_id=span_id, parent_span_id=call.span_id,
                 tool_name=original, latency_s=time.time() - started, is_error=failed,
                 result_preview=shown[:200]))
+
+    # ------------------------------------------------------------------
+    # A turn that can be suspended (an approval, a guardrail that may escalate) records its model
+    # and tool calls as ops of the run, so that a resume answers the finished ones from the run
+    # journal and nothing is asked or run twice (FR-HITL-04).  Any other agent is untouched.
+    # ------------------------------------------------------------------
+
+    def _durable(self) -> bool:
+        if self.workflow is None or (current_sink() is None and current_replayer() is None):
+            return False
+        return bool(self._guardrails or getattr(self.workflow, "_guardrails", None)
+                    or _guardrails.active() or self._has_approval())
+
+    def _has_approval(self) -> bool:
+        return any(entry.get("approval") for entry in self.toolset)
+
+    def _chat_recorded(self, messages: List[Message], kwargs: Dict[str, Any]) -> Any:
+        node = ServiceNode(None, f"model:{self.name}",
+                           lambda payload: _encode_reply(self.llm.chat(messages, **kwargs)))
+        return _decode_reply(node.execute(self.workflow, _model_payload(0, messages, None)))
+
+    async def _chat_recorded_async(self, messages: List[Message], tools: Any,
+                                   kwargs: Dict[str, Any], step: int) -> Any:
+        async def ask(payload):
+            if tools is not None:
+                return _encode_reply(await self.llm.chat_async(messages, tools=tools, **kwargs))
+            return _encode_reply(await self.llm.chat_async(messages, **kwargs))
+        node = ServiceNode(None, f"model:{self.name}", ask)
+        return _decode_reply(await node.execute_async(
+            self.workflow, _model_payload(step, messages, tools)))
+
+    async def _call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+        """:meth:`invoke_tool`; for a turn that can be suspended, an op of the run."""
+        if not self._durable():
+            return await self.invoke_tool(tool_name, arguments)
+
+        async def run(args):
+            return await self.invoke_tool(tool_name, args)
+        node = ServiceNode(None, f"tool:{self.name}:{tool_name}", run,
+                           effects=self.tool_has_effects(tool_name))
+        return await node.execute_async(self.workflow, arguments)
+
+    def _needs_approval(self, tool_name: str) -> bool:
+        owner = self._tool_owner.get(tool_name)
+        original = self._tool_original.get(tool_name, tool_name)
+        for config in self.toolset:
+            if config.get("name") == owner:
+                marked = config.get("approval", ())
+                return marked == "all" or tool_name in marked or original in marked
+        return False
+
+    def _tool_guards(self) -> List[Any]:
+        return _guardrails.chain("tool", getattr(self.workflow, "_guardrails", None),
+                                 self._guardrails)
+
+    def _gated(self, tool_name: str) -> bool:
+        return self._needs_approval(tool_name) or bool(self._tool_guards())
+
+    async def _gate_tool(self, tool_name: str, arguments: Dict[str, Any]):
+        """Approval, then the tool guardrails, before a tool runs.  Returns ``(arguments, None)``
+        to go on (the arguments may have been edited) or ``(arguments, text)`` when the tool is
+        not to run: the text is what the model is told."""
+        from motif_ai.core import interrupts
+        original = self._tool_original.get(tool_name, tool_name)
+        try:
+            if self._needs_approval(tool_name):
+                with self._approval_lock:
+                    n = self._approval_count[tool_name] = self._approval_count.get(tool_name, 0) + 1
+                wf = getattr(self.workflow, "workflow_id", "")
+                answer = await offload(
+                    interrupts.interrupt,
+                    {"agent": self.name, "tool": original, "arguments": arguments,
+                     "approval": True},
+                    key=f"approve:{wf}:{self.name}:{original}:{n}", workflow=self.workflow)
+                action, value, reason = interrupts.verdict(answer)
+                if action == "reject":
+                    return arguments, f"Tool call rejected: {reason or 'not approved'}"
+                if action == "edit":
+                    if not isinstance(value, dict):
+                        raise HumanRejectedError("an edit of tool arguments must be an object")
+                    arguments = value
+            guards = self._tool_guards()
+            if guards:
+                _guardrails_value = await _guardrails.run_async(
+                    guards, self.workflow, self.name, "tool", arguments, tool=original,
+                    arguments=arguments)
+                if isinstance(_guardrails_value, dict):
+                    arguments = _guardrails_value
+        except GuardBlockedError as exc:
+            return arguments, f"Tool call blocked by a guardrail: {exc.reason}"
+        except HumanRejectedError as exc:
+            return arguments, f"Tool call rejected: {exc.reason}"
+        return arguments, None
 
     def tool_has_effects(self, tool_name: str) -> bool:
         """Whether a tool is marked as having effects (a payment, an email, a write).
@@ -432,6 +569,8 @@ class AgentNode(BaseNode):
             messages.append(Message(role="user", content=context))
         elif context:
             messages.extend(context)
+        if self._durable():
+            return self._chat_recorded(messages, kwargs)
         return self.llm.chat(messages, **kwargs)
 
     @property
@@ -511,13 +650,19 @@ class AgentNode(BaseNode):
         elif context:
             messages.extend(context)
 
+        durable = self._durable()
         if not self.toolset:
+            if durable:
+                return await self._chat_recorded_async(messages, None, kwargs, 0)
             return await self.llm.chat_async(messages, **kwargs)
 
         tools = await self.get_tool_schemas()
 
-        for _ in range(10):
-            response = await self.llm.chat_async(messages, tools=tools, **kwargs)
+        for step in range(10):
+            if durable:
+                response = await self._chat_recorded_async(messages, tools, kwargs, step)
+            else:
+                response = await self.llm.chat_async(messages, tools=tools, **kwargs)
             if not isinstance(response, ToolCallMessage):
                 return response
 
@@ -531,11 +676,14 @@ class AgentNode(BaseNode):
                 await asyncio.shield(offload(tool_journal.request, response.content, [
                     (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
             for req in response.tool_calls:
-                result = None
-                if tool_journal is not None and self.tool_has_effects(req.tool_name):
+                result, arguments = None, req.arguments
+                if durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
+                    arguments, result = await self._gate_tool(req.tool_name, req.arguments)
+                if result is None and tool_journal is not None and not durable \
+                        and self.tool_has_effects(req.tool_name):
                     result = tool_journal.lookup(req.tool_name, req.arguments)
                 if result is None:
-                    result = await self._observed_tool_call(req.tool_name, req.arguments)
+                    result = await self._observed_tool_call(req.tool_name, arguments)
                 if tool_journal is not None:
                     await asyncio.shield(offload(
                         tool_journal.result, req.tool_call_id, result))
