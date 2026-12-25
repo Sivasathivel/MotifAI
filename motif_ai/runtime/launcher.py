@@ -101,21 +101,24 @@ def _apply_limits(config: Config, resources: Resources) -> None:
               "%d CPU(s) busy at launch", threads, slots, config.vector_wait, permits, busy)
 
 
-def _start_parallelism(config: Config, root: str, script: str, rule=None):
-    """Tier S1 (spec 9.2): transform the application and let calls start early.  Returns the
-    hook, or ``None`` when parallelism is off or cannot work."""
-    if config.parallelism != "on":
-        return None
-    if config.agent_fifo != "on":
+def _start_transform(config: Config, root: str, script: str, rule=None, nondet: bool = False):
+    """Load the application through the transformer: Tier S1 (spec 9.2, calls start early) with
+    ``parallelism = "on"``, and the ``datetime`` rewrite that records the clock (FR-RSM-04) when
+    ``nondet``.  Returns the hook, or ``None`` when there is nothing to rewrite."""
+    s1 = config.parallelism == "on"
+    if s1 and config.agent_fifo != "on":
         log.warning("parallelism is on but agent_fifo is off: calls to one agent would not keep "
                     "their order, so calls are not started early")
+        s1 = False
+    if not s1 and not nondet:
         return None
     from motif_ai.core.datadir import data_dir
     from motif_ai.runtime import rt
     from motif_ai.runtime.importhook import ApplicationHook
     hook = ApplicationHook(root, script, config.include, config.exclude,
-                           os.path.join(data_dir(), "transform-cache"))
-    rt.configure(True, config.window, config.loops == "on", rule)
+                           os.path.join(data_dir(), "transform-cache"), s1=s1, nondet=nondet)
+    if s1:
+        rt.configure(True, config.window, config.loops == "on", rule)
     hook.install()
     global _hook
     _hook = hook
@@ -123,6 +126,54 @@ def _start_parallelism(config: Config, root: str, script: str, rule=None):
 
 
 _hook = None
+
+
+def _start_nondet(config: Config, journal, *, answers=None, gates=None, replayer=None):
+    """Record the clock, random numbers and uuids of application code (FR-RSM-04) and answer
+    ``version_gate`` (FR-RSM-06) for the length of the run; with ``answers`` (a resume or a replay)
+    answer them instead.  ``None`` when the run keeps no text (``capture=refs``)."""
+    if config.capture != "full":
+        return None
+    from motif_ai.core.replay_hook import configure_gates
+    from motif_ai.runtime import nondet
+    state = nondet.NondetState(
+        config.nondeterminism_cap, journal, answers, gates,
+        on_mismatch=replayer.nondet_mismatch if replayer is not None else None,
+        beyond_is_live=(lambda: replayer.resume) if replayer is not None else (lambda: True),
+        live_probe=(lambda: replayer.live) if replayer is not None else (lambda: False))
+    if replayer is not None:
+        replayer.nondet = state
+    nondet.install(state)
+    configure_gates(state.gate)
+    return state
+
+
+def _link_gaps(hook, state) -> None:
+    """A module that calls ``datetime.now()`` and could not be rewritten is a gap in the record:
+    the run is marked as not exact the moment it is found."""
+    if hook is not None and state is not None:
+        hook.compiler.on_gap = lambda path, why: state.flag(f"transform {path}", why)
+
+
+def _stop_nondet(state, store: RunStore, run_id: str) -> None:
+    if state is None:
+        return
+    from motif_ai.core.replay_hook import configure_gates
+    from motif_ai.runtime import nondet
+    nondet.uninstall()
+    configure_gates(None)
+    note = state.note()
+    try:
+        blob = state.blob()
+        if blob is not None and store.available:
+            note["ref"] = store.put_run_blob(run_id, blob)
+    except OSError as exc:
+        state.flag("record", f"the record could not be stored: {exc}")
+        note = state.note()
+    store.set_run_note(run_id, "nondet", note)
+    if not note["exact"]:
+        log.warning("run %s cannot be resumed or replayed exactly: %s", run_id,
+                    "; ".join(f"{k}: {v}" for k, v in note["flags"].items()))
 
 
 def _stop_parallelism(hook, store, run_id: str) -> None:
@@ -418,6 +469,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
+    nd_state = None
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     fault_file = None
@@ -431,7 +483,10 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         fault_file = _enable_faulthandler(store, identity.run_id)
         sys.argv = [script, *args]
         sys.path.insert(0, os.path.dirname(script))
-        hook = _start_parallelism(config, root, script, ordering_rule)
+        if recorder is not None:
+            nd_state = _start_nondet(config, recorder.journal)
+        hook = _start_transform(config, root, script, ordering_rule, nondet=nd_state is not None)
+        _link_gaps(hook, nd_state)
         store.set_status(identity.run_id, "inprogress")
         log.info("application started")
         if hook is not None:
@@ -449,6 +504,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         signals.restore()
         set_run_trace(None)
         _reset_limits()
+        _stop_nondet(nd_state, store, identity.run_id)
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, root, script)
@@ -580,11 +636,38 @@ def _target(source: dict, args: Optional[Sequence[str]], config_file: Optional[s
     return _Target(script, list(args), code_hash, config, root, redactor, identity)
 
 
+def _nondet_answers(store: RunStore, source: dict, note: dict):
+    """What a replay answers the clock, random and uuid calls of application code with: the
+    recorded calls and gates of ``source``; ``None`` for a run recorded before they were."""
+    record = note.get("nondet")
+    if not isinstance(record, dict):
+        return None
+    from motif_ai.runtime import nondet
+    answers = []
+    if record.get("ref"):
+        try:
+            answers = nondet.answers_from_blob(store.read_blob(record["ref"]))
+        except (OSError, ValueError, KeyError) as exc:
+            raise LaunchError(f"run {source['run_id']}'s record of clock/random calls cannot be "
+                              f"read ({exc})", 4) from None
+    return {"answers": answers, "gates": dict(record.get("gates") or {}), "journal": None}
+
+
+def _nondet_problems(flags: dict, secrets: int = 0) -> List[str]:
+    """Why a run cannot be resumed or replayed exactly (it is refused unless ``--force``)."""
+    out = [f"not exactly repeatable ({name}): {detail}" for name, detail in flags.items()]
+    if secrets:
+        out.append(f"it made {secrets} os.urandom/secrets call(s), whose values are kept out of "
+                   "the run store: they cannot be answered")
+    return out
+
+
 def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], recorder,
-                  guard, hook_start=None):
+                  guard, rule=None, nd: Optional[dict] = None):
     """Run the application with ``replayer`` installed (a replay or a resume) and return
     ``(status, code, error)``.  A ``ReplayStop`` is status ``diverged``, code 1: the report is in
-    the replayer."""
+    the replayer.  ``nd`` (``answers``, ``gates``, ``journal``) answers the clock, random and uuid
+    calls of the application from the record."""
     global _current
     from motif_ai.core.replay_hook import configure_replayer
     from motif_ai.runtime import replay as rp
@@ -593,6 +676,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     hook = None
+    state = None
     _current = ctx
     try:
         signals.install()
@@ -605,8 +689,11 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
             guard.__enter__()
         sys.argv = [script, *args]
         sys.path.insert(0, os.path.dirname(script))
-        if hook_start is not None:
-            hook = hook_start()
+        if nd is not None:
+            state = _start_nondet(config, nd["journal"], answers=nd["answers"], gates=nd["gates"],
+                                  replayer=replayer)
+        hook = _start_transform(config, ctx.project_root, script, rule, nondet=state is not None)
+        _link_gaps(hook, state)
         store.set_status(identity.run_id, "inprogress")
         if hook is not None:
             hook.run_script(script)
@@ -630,6 +717,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         signals.restore()
         set_run_trace(None)
         _reset_limits()
+        _stop_nondet(state, store, identity.run_id)
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, ctx.project_root, script)
@@ -650,6 +738,9 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     if source.get("code_hash") and source["code_hash"] != code_hash:
         problems.append(f"{os.path.basename(script)}: changed since the run")
     problems += rp.compatibility(source, root, script, config.redact_patterns, version)
+    notes = json.loads(source.get("config_json") or "{}")
+    recorded_nd = notes.get("nondet") if isinstance(notes.get("nondet"), dict) else {}
+    problems += _nondet_problems(recorded_nd.get("flags") or {}, recorded_nd.get("secret", 0))
     if problems and not force:
         raise LaunchError("the application is not the one that was recorded (use --force to "
                           "replay anyway; expect a divergence):\n  " + "\n  ".join(problems), 4)
@@ -682,7 +773,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
                          f"{info['position']}, {info['why']}): models and tools run for real\n")
         sys.stderr.flush()
     replayer.on_live = went_live
-    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, guard)
+    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, guard,
+                                        nd=_nondet_answers(store, source, notes))
     app_exit = code
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     live = replayer.live
@@ -789,8 +881,9 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
                                          __version__, split=True)
     if source.get("code_hash") and source["code_hash"] != code_hash:
         changed.insert(0, f"{os.path.basename(script)}: changed since the run")
+    blocking += _nondet_problems(journal.flags)
     if blocking and not force:
-        raise LaunchError("the application is not the one that was recorded (use --force to "
+        raise LaunchError("the run cannot be resumed as it was recorded (use --force to "
                           "resume anyway):\n  " + "\n  ".join(blocking), 4)
     if changed:
         log.warning("code changed since the run (a call that no longer matches stops the "
@@ -833,11 +926,11 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
                          f"(call {info['position']}, {info['why']})\n")
         sys.stderr.flush()
     replayer.on_live = went_live
-    hook_start = None
-    if config.parallelism == "on":
-        rule = build_rule(env)
-        hook_start = lambda: _start_parallelism(config, root, script, rule)   # noqa: E731
-    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, hook_start)
+    rule = build_rule(env) if config.parallelism == "on" else None
+    nd = None
+    if journal.header.get("nd"):                    # a journal written before records: none to answer
+        nd = {"answers": journal.nondet, "gates": journal.gates, "journal": out}
+    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, rule, nd)
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     stopped = replayer.stop is not None
     if stopped:

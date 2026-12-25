@@ -26,6 +26,7 @@ import contextvars
 from typing import Any, Optional, Tuple
 
 _replayer: Any = None
+_gates: Any = None                        # runtime.nondet: answers version_gate; None outside a run
 _superseding: "contextvars.ContextVar[Optional[Tuple[str, str, str]]]" = contextvars.ContextVar(
     "motif_superseding", default=None)
 
@@ -61,6 +62,23 @@ def configure_replayer(replayer: Any) -> None:
     """Install a replayer (``None`` removes it)."""
     global _replayer
     _replayer = replayer
+
+
+def configure_gates(provider: Any) -> None:
+    """Install what answers :func:`version_gate` (a callable ``name -> bool``; ``None`` removes it)."""
+    global _gates
+    _gates = provider
+
+
+def version_gate(name: str) -> bool:
+    """``True`` in a new run, which records that the run took the new code path; in a run that is
+    resumed or replayed, the value that run recorded (``False`` for a name it never saw), so that
+    code can change without diverging the runs that already exist.  ``True`` outside
+    ``motif-ai run``/``resume``/``replay``, where nothing is recorded."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("version_gate needs a non-empty name")
+    provider = _gates
+    return True if provider is None else bool(provider(name))
 
 
 def current_replayer() -> Optional[Any]:

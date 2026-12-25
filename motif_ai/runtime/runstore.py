@@ -481,6 +481,14 @@ class RunStore:
                 raise
         return BLOB_PREFIX + digest
 
+    def put_run_blob(self, run_id: str, text: str) -> str:
+        """A blob that belongs to a run (so that it is kept while the run is, and removed with it)."""
+        ref = self.put_blob(text)
+        digest = ref[len(BLOB_PREFIX):]
+        self._guard("run blob", lambda: self._conn.execute(
+            "INSERT OR IGNORE INTO run_blobs(run_id, sha256) VALUES (?,?)", (run_id, digest)))
+        return ref
+
     def read_blob(self, ref: str) -> str:
         """The text a blob reference stands for; a value that is not a reference is returned
         as it is.  Raises ``OSError`` for a blob that is gone."""

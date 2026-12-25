@@ -14,7 +14,9 @@ run recorded with ``capture=refs``, which keeps no text, keeps no journal either
 Records (``t``): ``H`` header, ``I`` issue (``op``, ``seq``, ``kind``, ``wf``, ``node``, ``in``,
 ``nested`` = the op whose code made this call), ``O`` outcome (``op``, ``state``, ``out``/``err``),
 ``X`` an unfinished op that a resume ran again (``op`` is superseded by ``by``), ``E`` end of
-the run (``status``).  A resume continues the journal of the run it resumes (the file is renamed
+the run (``status``), ``N`` a nondeterministic call of application code (``k`` kind, ``s`` site,
+``v`` value, ``o`` the op it was made in, if any; FR-RSM-04), ``G`` a version gate (``name``,
+``v``; FR-RSM-06), ``F`` a flag: the run is not exactly resumable (``flag``, ``detail``).  A resume continues the journal of the run it resumes (the file is renamed
 to the new run's id), so one journal always holds the whole run.  Values are written with :mod:`motif_ai.runtime.codec`.
 """
 
@@ -59,7 +61,7 @@ class RunJournal:
         except OSError as exc:
             self._fail(f"cannot open {path}: {exc}")
             return
-        self.write({"t": "H", "v": VERSION, "run": run_id, **(header or {})})
+        self.write({"t": "H", "v": VERSION, "nd": 1, "run": run_id, **(header or {})})
 
     def _fail(self, why: str) -> None:
         if self.failed is None:
@@ -124,6 +126,9 @@ class JournalOps:
         self.header: Dict[str, Any] = {}
         self.ops: List[Dict[str, Any]] = []
         self.ended: Optional[str] = None
+        self.nondet: List[Dict[str, Any]] = []      # N records, in order, as the answers of a resume
+        self.gates: Dict[str, bool] = {}
+        self.flags: Dict[str, Any] = {}
         self.torn = 0                    # lines dropped: a damaged line, or a torn last one
         self.damaged = False             # a damaged line that was not the last
 
@@ -167,6 +172,13 @@ def read_journal(path: str) -> JournalOps:
             superseded[record.get("op")] = record.get("by")
         elif kind == "E":
             out.ended = record.get("status")
+        elif kind == "N":
+            out.nondet.append({"k": record.get("k"), "s": record.get("s"), "v": record.get("v"),
+                               "o": record.get("o")})
+        elif kind == "G":
+            out.gates[str(record.get("name"))] = bool(record.get("v"))
+        elif kind == "F":
+            out.flags[str(record.get("flag"))] = record.get("detail")
     out.ops = [e for e in out.ops if e["issue"]["op"] not in superseded]
     for entry in out.ops:                          # work made inside a call that was run again
         nested, hops = entry["issue"].get("nested"), 0

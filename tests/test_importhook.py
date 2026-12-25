@@ -279,7 +279,8 @@ def test_parallelism_off_runs_untransformed_with_the_same_output(tmp_path):
     assert values(on) == values(off)
     elapsed = float(off.stdout.split("elapsed ")[1].split()[0])
     assert elapsed >= 1.5                      # nothing started early
-    assert _note(tmp_path) is None or _note(tmp_path).get("transformed") is None
+    note = _note(tmp_path)          # the loader is on for the clock (FR-RSM-04), but rewrites no call
+    assert note is None or note.get("transformed") == 0
 
 
 def test_a_traceback_from_transformed_code_looks_like_python_s(tmp_path):

@@ -56,6 +56,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
     "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
+    "runs.nondeterminism_cap": ("int", 1, "MOTIF_AI_RUNS_NONDETERMINISM_CAP"),
     "hitl.mode": ("enum", ("auto", "interactive", "suspend", "ui"), None),
     "hitl.approve": ("strs", None, None),
     "hitl.pause_before": ("strs", None, None),
@@ -92,6 +93,7 @@ class Config:
     runs_keep: int = 100
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
     journal_fsync: str = "never"           # never: survives the process; op: survives the machine
+    nondeterminism_cap: int = 15000        # recorded clock/random/uuid calls per run (FR-RSM-04)
     hitl_mode: str = "auto"
     hitl_approve: Tuple[str, ...] = ()
     hitl_pause_before: Tuple[str, ...] = ()
@@ -126,7 +128,8 @@ class Config:
             "observability": {"capture": self.capture,
                               "redact_patterns": list(self.redact_patterns)},
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
-                     "journal": self.journal, "fsync": self.journal_fsync},
+                     "journal": self.journal, "fsync": self.journal_fsync,
+                     "nondeterminism_cap": self.nondeterminism_cap},
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
                      "pause_before": list(self.hitl_pause_before),
                      "pause_after": list(self.hitl_pause_after),
@@ -149,6 +152,7 @@ _FIELD_OF_KEY = {
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
+    "runs.nondeterminism_cap": "nondeterminism_cap",
     "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
     "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",

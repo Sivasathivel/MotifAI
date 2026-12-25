@@ -183,6 +183,7 @@ class Replayer:
         self.feeds_history = self.plan.wanted                # memoryless agents keep the exchanges
         self.raw = False                                     # values are the application's own
         self.resume = False                                  # the run is being continued
+        self.nondet: Any = None                              # runtime.nondet.NondetState, if the run has one
         self.unordered = False                               # resume with parallelism on
         self._used: Dict[Tuple[str, str], set] = {}
         self._by_input_keys: set = set()
@@ -338,6 +339,28 @@ class Replayer:
             self.stop = ReplayDivergence(report)
             raise self.stop
 
+    def nondet_mismatch(self, reason: str, **detail: Any) -> bool:
+        """A recorded clock, random or uuid call does not match what the application does
+        (FR-RSM-05): stop with a report, or with ``--from-divergence`` go on live from here."""
+        with self._lock:
+            if self.stop is not None:
+                raise self.stop
+            if self.plan.on_divergence:
+                log.warning("nondeterminism diverged (%s): continuing live", reason)
+                return True
+        raise self._diverge(reason, "-", "nondeterminism", **detail)
+
+    def _nondet_left(self) -> Optional[ReplayDivergence]:
+        """Recorded calls the application never made: the end of a divergence like any other."""
+        left = self.nondet.unconsumed() if self.nondet is not None else 0
+        if not left:
+            return None
+        self.stop = ReplayDivergence({
+            "reason": f"the application ended before making {left} recorded clock/random/uuid "
+                      "call(s)", "workflow_id": "-", "node": "nondeterminism",
+            "ops_answered": self.answered})
+        return self.stop
+
     def _refuse(self, reason: str, **detail: Any) -> ReplayStop:
         """Stop the replay for a reason that is not a divergence (the live part cannot be placed,
         a tool is not allowed)."""
@@ -365,6 +388,8 @@ class Replayer:
                     "workflow_id": key[0], "node": key[1], "position": self._next[key],
                     "recorded_ops_of_node": len(self.expected[key]), "ops_answered": self.answered,
                     "first_unissued": {"op_id": ops[0][0], "kind": ops[0][2]}})
+                return self.stop.report
+            if self._nondet_left() is not None:
                 return self.stop.report
             recorded = self.run.get("exit_code")
             if recorded is not None and recorded != exit_code:
@@ -961,6 +986,8 @@ class Resumer(Replayer):
                     "position": self._next.get(key, 0),
                     "recorded_ops_of_node": len(self.expected[key]), "ops_answered": self.answered,
                     "first_unissued": {"op_id": ops[0][0], "kind": ops[0][2]}})
+                return self.stop.report
+            if self._nondet_left() is not None:
                 return self.stop.report
             return None
 

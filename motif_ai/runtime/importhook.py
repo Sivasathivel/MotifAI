@@ -1,7 +1,9 @@
 """Loading the application through the S1 transformer (spec 9.2, FR-INF-01, FR-APP-03).
 
-Only the launcher installs this, and only for a run with ``parallelism = "on"``: plain
-``import motif_ai`` never touches ``sys.meta_path`` (T-APP-03).
+Only the launcher installs this (plain ``import motif_ai`` never touches ``sys.meta_path``,
+T-APP-03), for every ``run``, ``replay`` and ``resume`` that records: the rewrite that records
+``datetime.now()`` and its kind (``nondet_transform.py``, FR-RSM-04) is always on, the Tier S1
+rewrite only with ``parallelism = "on"``.
 
 * **What is transformed.** The entry script, always; and the modules it imports whose file is
   under the project root, leaving out the standard library, ``site-packages``/``dist-packages``,
@@ -14,13 +16,16 @@ Only the launcher installs this, and only for a run with ``parallelism = "on"``:
   bring back untransformed code.  It keeps its own cache (key: source, path, transformer, Python
   version) in the data directory.
 * **If anything fails** (the transformer, the compile, the cache) the module is loaded from its
-  original source and one warning names it; the run goes on.  An entry script that does not
+  original source and one warning names it; the run goes on.  A module that calls ``now``,
+  ``utcnow`` or ``today`` and could not be rewritten is a gap in the record: it is listed in
+  ``summary()["gaps"]`` and the launcher marks the run as not exactly resumable.  An entry script that does not
   compile is run by ``runpy`` so Python's own error is shown.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import ast
 import hashlib
 import importlib.abc
 import importlib.machinery
@@ -35,11 +40,12 @@ import types
 from typing import Any, Dict, List, Optional, Sequence
 
 from motif_ai.runtime import rt as _rt
-from motif_ai.runtime.transform import RT_MODULE, transform_source
+from motif_ai.runtime import nondet_transform
+from motif_ai.runtime.transform import RT_MODULE, TransformResult, transform_source
 
 log = logging.getLogger("motif_ai.runtime")
 
-TRANSFORM_VERSION = "2"                      # change when the rewrite changes: invalidates the cache
+TRANSFORM_VERSION = "3"                      # change when the rewrite changes: invalidates the cache
 
 
 # -- which files are application code ---------------------------------------------------------
@@ -107,14 +113,17 @@ class Selection:
 class Compiler:
     """Source to code object, transformed, with a cache and a count of what happened."""
 
-    def __init__(self, cache_dir: Optional[str], rt_module: str = RT_MODULE) -> None:
+    def __init__(self, cache_dir: Optional[str], rt_module: str = RT_MODULE, s1: bool = True,
+                 nondet: bool = False) -> None:
         self.cache_dir = cache_dir
         self.rt_module = rt_module
+        self.s1, self.nondet = s1, nondet
+        self.on_gap: Optional[Any] = None             # called with (path, why) for a gap
         self.counts = {"transformed": 0, "unchanged": 0, "failed": 0, "cached": 0, "loop_modules": 0}
         self.failed: List[Dict[str, str]] = []
         self.modules: List[str] = []
         self._salt = "|".join((TRANSFORM_VERSION, rt_module, sys.version, str(sys.hexversion),
-                               importlib.util.MAGIC_NUMBER.hex())).encode()
+                               importlib.util.MAGIC_NUMBER.hex(), f"s1={s1}", f"nd={nondet}")).encode()
 
     def _key(self, path: str, data: bytes) -> str:
         digest = hashlib.sha256()
@@ -158,13 +167,20 @@ class Compiler:
             return code
         try:
             source = importlib.util.decode_source(data)
-            result = transform_source(source, path, self.rt_module)
+            result = transform_source(source, path, self.rt_module) if self.s1 \
+                else TransformResult(path=path)
             if result.error:                            # does not parse: Python says why
                 raise SyntaxError(result.error)
             for problem in result.loop_errors:           # a loop left as written, with the reason
                 log.warning("%s: loop not overlapped, runs as written (%s)", path, problem)
-            if result.changed:
-                code, tag = result.compile(), (b"L" if result.loops else b"T")
+            rewritten = 0
+            if self.nondet and nondet_transform.CALLS.search(data):
+                tree = result.tree if result.tree is not None else ast.parse(source, filename=path)
+                result.tree = tree
+                rewritten = nondet_transform.transform(tree, path)
+            if result.changed or rewritten:
+                code = result.compile()
+                tag = b"L" if result.loops else (b"T" if result.changed else b"N")
             else:
                 code, tag = compile(data, path, "exec", dont_inherit=True), b"U"
         except Exception as exc:                        # noqa: BLE001
@@ -174,13 +190,16 @@ class Compiler:
         return code
 
     def _count(self, tag: bytes) -> None:
-        self.counts["transformed" if tag in (b"T", b"L") else "unchanged"] += 1
+        self.counts["transformed" if tag in (b"T", b"L", b"N") else "unchanged"] += 1
         if tag == b"L":
             self.counts["loop_modules"] += 1               # modules with a loop whose iterations may overlap
 
     def _original(self, path: str, data: bytes, exc: BaseException):
         self.counts["failed"] += 1
-        self.failed.append({"path": path, "reason": f"{type(exc).__name__}: {exc}"})
+        if self.on_gap is not None and nondet_transform.CALLS.search(data) and self.nondet:
+            self.on_gap(path, f"{type(exc).__name__}: {exc}")
+        gap = bool(self.nondet and nondet_transform.CALLS.search(data))
+        self.failed.append({"path": path, "reason": f"{type(exc).__name__}: {exc}", "gap": gap})
         log.warning("%s was not transformed (%s: %s); it runs as written", path,
                     type(exc).__name__, exc)
         return compile(data, path, "exec", dont_inherit=True)
@@ -223,10 +242,10 @@ class ApplicationHook:
 
     def __init__(self, root: str, script: str, include: Sequence[str] = (),
                  exclude: Sequence[str] = (), cache_dir: Optional[str] = None,
-                 rt_module: str = RT_MODULE) -> None:
+                 rt_module: str = RT_MODULE, s1: bool = True, nondet: bool = False) -> None:
         self.script = script
         self.selection = Selection(root, script, include, exclude)
-        self.compiler = Compiler(cache_dir, rt_module)
+        self.compiler = Compiler(cache_dir, rt_module, s1, nondet)
         self._finder = _Finder(self.selection, self.compiler)
         self._installed = False
 
@@ -275,4 +294,5 @@ class ApplicationHook:
 
     def summary(self) -> Dict[str, Any]:
         return {**self.compiler.counts, "failed_modules": list(self.compiler.failed),
+                "gaps": [f["path"] for f in self.compiler.failed if f.get("gap")],
                 "modules": len(self.compiler.modules)}

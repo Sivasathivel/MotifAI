@@ -8,6 +8,7 @@ from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detecto
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
 from motif_ai.core.facts import pin_facts
+from motif_ai.core.replay_hook import version_gate
 from motif_ai.core.embedding import Embedder, FastEmbedEmbedder
 from motif_ai.core.memory import (
     MemoryBackend,
@@ -114,6 +115,7 @@ __all__ = [
     # MCP server
     "WorkflowMCPServer",
     "pin_facts",
+    "version_gate",
     # Exceptions
     "MotifError",
     "WorkflowError",

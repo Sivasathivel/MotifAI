@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
 from motif_ai.core.replay_hook import take_superseded
-from motif_ai.runtime import codec
+from motif_ai.runtime import codec, nondet
 from motif_ai.runtime.redact import SafeRedactor
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 
@@ -147,6 +147,7 @@ class ProvenanceRecorder:
             op = _Op(call_id, issue.seq, kind, name, agent, issue.issued,
                      threading.current_thread().name, started=now, ticket=issue)
         self._open[call_id] = op
+        nondet.enter(call_id, kind.endswith("async"))                  # calls made inside this op belong to it
         parents = [(pid, "data") for pid in dict.fromkeys(data) if pid != call_id]
         if op.service:
             if parent_id:
@@ -255,6 +256,7 @@ class ProvenanceRecorder:
             self.errors += 1
 
     def end_op(self, op: _Op, workflow, response, prepared, call, error, cpu) -> None:
+        nondet.leave(op.call_id)
         if self.journal is not None:
             self._journal_outcome(op, response, error)
         ended = time.time()
