@@ -54,6 +54,7 @@ from motif_ai.core.agent_fifo import (AgentFifo, acquire_turn, acquire_turn_asyn
                                       agent_turn_async, mark_inside)
 from motif_ai.core.executor import offload, offload_model
 from motif_ai.core import memory as memory_module
+from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.agent_memory import (
@@ -308,8 +309,11 @@ class Workflow:
         memory: Optional[MemoryConfig] = DEFAULT_MEMORY,
         instance: Any = None,
         reuse: bool = True,
+        guardrails: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.name = name
+        #: Guardrails of every agent of this workflow (see ``motif_ai.core.guardrails``).
+        self._guardrails = _guardrails.Declared(guardrails, "workflow") if guardrails else None
         # MEMCHG-2: workflows of one name may coexist.  They share the store of the name and keep
         # their conversations apart under ``workflow_id``; ``reuse=False`` gives this one a file
         # of its own.
@@ -587,6 +591,39 @@ class Workflow:
     # Messaging
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Guardrails (motif_ai.core.guardrails): one attribute read when none are declared
+    # ------------------------------------------------------------------
+
+    def _guard_list(self, state: "AgentState", phase: str):
+        agent_declared = getattr(state.agent, "_guardrails", None)
+        if agent_declared is None and self._guardrails is None and not _guardrails.active():
+            return ()
+        return _guardrails.chain(phase, self._guardrails, agent_declared)
+
+    def _streams(self, state: "AgentState") -> bool:
+        """:func:`_streams`, and the agent has no output guardrail (a reply is released only after
+        it passed, FR-GRD-03)."""
+        return _streams(state) and not self._guard_list(state, "output")
+
+    def _early(self, state: "AgentState") -> bool:
+        return state.agent.can_stream and not self._guard_list(state, "output")
+
+    def _guard_failed(self, op, call, agent_name, span_id, parent_span_id, start, exc) -> None:
+        """A guardrail ended a call before the model was asked: close its op and span."""
+        op_end(op, self, None, None, call, exc)
+        if self._observability:
+            _safe_emit(self._observability, AgentCallError(
+                trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
+                workflow_name=self.name, agent_name=agent_name, latency_s=time.time() - start,
+                error_type=type(exc).__name__, error_message=str(exc)))
+
+    @staticmethod
+    def _guarded_reply(response: Message, new_visible: str) -> Message:
+        if new_visible != _guardrails.visible(response.content):
+            response.content = _guardrails.with_visible(response.content or "", new_visible)
+        return response
+
     def send(
         self,
         agent_name: str,
@@ -655,6 +692,15 @@ class Workflow:
                 prompt_preview=user_input[:200],
             ))
 
+        in_guards = self._guard_list(state, "input")
+        if in_guards:                              # before memory sees the input
+            try:
+                user_input = _guardrails.run_sync(in_guards, self, agent_name, "input", user_input)
+            except BaseException as exc:
+                self._guard_failed(op, call, agent_name, span_id, _parent_span_id, time.time(), exc)
+                raise
+        out_guards = self._guard_list(state, "output")
+
         prepared = None
         if state.memory is not None:
             prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
@@ -672,7 +718,8 @@ class Workflow:
         transcript: List[Message] = []
         tool_journal = None
         try:
-            if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
+            if prepared is not None and state.memory.config.early_return and state.agent.can_stream \
+                    and not out_guards:
                 response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start,
                                              call)
                 early = True
@@ -685,6 +732,9 @@ class Workflow:
                     state, prepared, response, transcript, tool_journal)
             else:
                 response = _execute(state.agent, context=context)
+            if out_guards and not early:           # before the reply is stored as the agent's answer
+                response = self._guarded_reply(response, _guardrails.run_sync(
+                    out_guards, self, agent_name, "output", _guardrails.visible(response.content)))
         except Exception as exc:
             if prepared is not None:
                 state.memory.fail_turn(prepared, exc)
@@ -825,6 +875,16 @@ class Workflow:
                 prompt_preview=user_input[:200],
             ))
 
+        in_guards = self._guard_list(state, "input")
+        if in_guards:
+            try:
+                user_input = await _guardrails.run_async(
+                    in_guards, self, agent_name, "input", user_input)
+            except BaseException as exc:
+                self._guard_failed(op, call, agent_name, span_id, _parent_span_id, time.time(), exc)
+                raise
+        out_guards = self._guard_list(state, "output")
+
         prepared = None
         transcript: List[Message] = []
         if state.memory is not None:
@@ -843,7 +903,8 @@ class Workflow:
         start = time.time()
         early = False
         try:
-            if prepared is not None and state.memory.config.early_return and state.agent.can_stream:
+            if prepared is not None and state.memory.config.early_return and state.agent.can_stream \
+                    and not out_guards:
                 response = await self._stream_turn_async(
                     state, agent_name, prepared, span_id, _parent_span_id, start, call)
                 early = True
@@ -856,6 +917,9 @@ class Workflow:
                     state, prepared, response, transcript, tool_journal)
             else:
                 response = await state.agent.execute_async(context=context)
+            if out_guards and not early:
+                response = self._guarded_reply(response, await _guardrails.run_async(
+                    out_guards, self, agent_name, "output", _guardrails.visible(response.content)))
         except Exception as exc:
             if prepared is not None:
                 await _off_loop(state.memory.fail_turn, prepared, exc)
@@ -1012,14 +1076,14 @@ class Workflow:
         replayer = current_replayer()
         if replayer is not None:                     # a replay: answered from the record, or live
             # an agent that cannot stream (or is buffered) answers a stream with a send
-            kind = "stream" if _streams(state) else "send"
+            kind = "stream" if self._streams(state) else "send"
             answer = replayer.answer(self, kind, agent_name, user_input)
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
                 return answer
             user_input = answer.user_input
-        if not _streams(state):
+        if not self._streams(state):
             return (yield from self._stream(agent_name, user_input, _parent_span_id, refs))
         # With the runtime, the agent's turn is held while the caller reads, and given back when
         # the stream ends, is closed, fails, or is dropped.
@@ -1040,7 +1104,7 @@ class Workflow:
         _held: bool = False,
     ) -> Generator[str, None, Message]:
         state = self._get_agent_state(agent_name)
-        if not _streams(state):
+        if not self._streams(state):
             message = self.send(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
@@ -1058,6 +1122,9 @@ class Workflow:
         done = object()
         reader = prepared = None
         try:
+            in_guards = self._guard_list(state, "input")
+            if in_guards:
+                user_input = _guardrails.run_sync(in_guards, self, agent_name, "input", user_input)
             if state.memory is None:
                 state.history.append(Message(role="user", content=user_input))
                 op_input(op, user_input)
@@ -1121,14 +1188,14 @@ class Workflow:
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
         if replayer is not None:                     # a replay: answered from the record, or live
-            kind = "stream_async" if _streams(state) else "send_async"
+            kind = "stream_async" if self._streams(state) else "send_async"
             answer = replayer.answer(self, kind, agent_name, user_input)
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
                 return
             user_input = answer.user_input
-        if not _streams(state):
+        if not self._streams(state):
             async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs):
                 yield piece
             return
@@ -1150,7 +1217,7 @@ class Workflow:
         _held: bool = False,
     ) -> AsyncIterator[str]:
         state = self._get_agent_state(agent_name)
-        if not _streams(state):
+        if not self._streams(state):
             message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs)
             if message.content:
                 yield message.content
@@ -1179,6 +1246,10 @@ class Workflow:
             return reader, pieces
 
         try:
+            in_guards = self._guard_list(state, "input")
+            if in_guards:
+                user_input = await _guardrails.run_async(
+                    in_guards, self, agent_name, "input", user_input)
             if state.memory is None:
                 state.history.append(Message(role="user", content=user_input))
                 op_input(op, user_input)

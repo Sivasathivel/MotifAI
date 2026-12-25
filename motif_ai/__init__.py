@@ -9,6 +9,9 @@ from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
 from motif_ai.core.facts import pin_facts
 from motif_ai.core.replay_hook import version_gate
+from motif_ai.core.guardrails import Allow, Block, Escalate, GuardContext, Modify
+from motif_ai.core.interrupts import interrupt, set_interrupt_handler
+from motif_ai.core.exceptions import GuardBlockedError, HumanRejectedError, InterruptRequired
 from motif_ai.core.embedding import Embedder, FastEmbedEmbedder
 from motif_ai.core.memory import (
     MemoryBackend,
@@ -116,6 +119,17 @@ __all__ = [
     "WorkflowMCPServer",
     "pin_facts",
     "version_gate",
+    # Guardrails and human-in-the-loop
+    "Allow",
+    "Block",
+    "Modify",
+    "Escalate",
+    "GuardContext",
+    "GuardBlockedError",
+    "interrupt",
+    "set_interrupt_handler",
+    "HumanRejectedError",
+    "InterruptRequired",
     # Exceptions
     "MotifError",
     "WorkflowError",

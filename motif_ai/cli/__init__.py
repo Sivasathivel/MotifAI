@@ -10,9 +10,24 @@ from typing import List, Optional, Sequence
 PROG = "motif-ai"            # one constant, for the planned rename
 
 
+def _hitl_options(cmd) -> None:
+    cmd.add_argument("--hitl", choices=("auto", "interactive", "suspend", "ui"),
+                     help="how interrupts are answered: interactive (prompt in the terminal), "
+                          "suspend (end the run, exit 7, answer with 'resume --input'); default "
+                          "auto: interactive on a terminal, else suspend")
+    cmd.add_argument("--input", action="append", default=[], metavar="KEY=JSON",
+                     help="the answer to an interrupt (JSON, or @FILE); repeatable")
+    cmd.add_argument("--override-guardrails", action="store_true",
+                     help="let guardrail blocks and escalations through (each is recorded as "
+                          "overridden); guardrails of Agent OS still apply")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="MotifAI runtime and tools")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    itr = sub.add_parser("interrupts", help="the interrupts a suspended run is waiting for")
+    itr.add_argument("run", metavar="RUN")
+    itr.add_argument("--json", action="store_true")
 
     run = sub.add_parser("run", help="run an application under the runtime",
                          usage=f"{PROG} run PATH [--config F] [--parallelism on|off] "
@@ -21,6 +36,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--config", metavar="FILE")
     run.add_argument("--parallelism", choices=("on", "off"))
     run.add_argument("--capture", choices=("full", "refs"))
+    _hitl_options(run)
     run.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}",
                      help="runtime diagnostics on stderr: error, warn (default), info, or all "
@@ -97,6 +113,9 @@ def _build_parser() -> argparse.ArgumentParser:
     rsm.add_argument("--force", action="store_true",
                      help="resume although MotifAI or the redaction patterns differ")
     rsm.add_argument("--json", action="store_true")
+    _hitl_options(rsm)
+    rsm.add_argument("--reject-rest", action="store_true",
+                     help="reject the interrupts the run is waiting for that have no --input")
     rsm.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}")
 

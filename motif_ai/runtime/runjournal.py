@@ -16,7 +16,8 @@ Records (``t``): ``H`` header, ``I`` issue (``op``, ``seq``, ``kind``, ``wf``, `
 ``X`` an unfinished op that a resume ran again (``op`` is superseded by ``by``), ``E`` end of
 the run (``status``), ``N`` a nondeterministic call of application code (``k`` kind, ``s`` site,
 ``v`` value, ``o`` the op it was made in, if any; FR-RSM-04), ``G`` a version gate (``name``,
-``v``; FR-RSM-06), ``F`` a flag: the run is not exactly resumable (``flag``, ``detail``).  A resume continues the journal of the run it resumes (the file is renamed
+``v``; FR-RSM-06), ``P`` an interrupt the run is waiting for (``key``, ``payload``; FR-HITL-01),
+``F`` a flag: the run is not exactly resumable (``flag``, ``detail``).  A resume continues the journal of the run it resumes (the file is renamed
 to the new run's id), so one journal always holds the whole run.  Values are written with :mod:`motif_ai.runtime.codec`.
 """
 
@@ -129,6 +130,7 @@ class JournalOps:
         self.nondet: List[Dict[str, Any]] = []      # N records, in order, as the answers of a resume
         self.gates: Dict[str, bool] = {}
         self.flags: Dict[str, Any] = {}
+        self.pending: Dict[str, Any] = {}           # P records: interrupts raised, by key
         self.torn = 0                    # lines dropped: a damaged line, or a torn last one
         self.damaged = False             # a damaged line that was not the last
 
@@ -175,6 +177,8 @@ def read_journal(path: str) -> JournalOps:
         elif kind == "N":
             out.nondet.append({"k": record.get("k"), "s": record.get("s"), "v": record.get("v"),
                                "o": record.get("o")})
+        elif kind == "P":
+            out.pending[str(record.get("key"))] = record.get("payload")
         elif kind == "G":
             out.gates[str(record.get("name"))] = bool(record.get("v"))
         elif kind == "F":
@@ -187,6 +191,13 @@ def read_journal(path: str) -> JournalOps:
         entry["issue"]["nested"] = nested
     out.ops.sort(key=lambda e: e["issue"].get("seq", 0))
     return out
+
+
+def unanswered(data: "JournalOps") -> Dict[str, Any]:
+    """The interrupts a run is waiting for: raised (``P``) and with no finished
+    ``interrupt:<key>`` op in the journal."""
+    answered = {e["issue"].get("node") for e in data.ops if e["outcome"] is not None}
+    return {k: v for k, v in data.pending.items() if f"interrupt:{k}" not in answered}
 
 
 def rebuild_rows(store, run_id: str, path: str) -> int:

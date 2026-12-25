@@ -22,6 +22,7 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.executor import offload
+from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
 from motif_ai.core.exceptions import ToolOutcomeUnknownError
@@ -124,6 +125,7 @@ class AgentNode(BaseNode):
         graph: Optional[str] = None,
         response_mode: str = "stream",
         ledger_statement_chars: Optional[int] = None,
+        guardrails: Optional[Dict[str, Any]] = None,
     ) -> None:
         if ledger_statement_chars is not None and ledger_statement_chars < 1:
             raise ValueError("ledger_statement_chars must be at least 1")
@@ -148,6 +150,9 @@ class AgentNode(BaseNode):
         self.backstory: Optional[str] = backstory
         self.system_prompt: Optional[str] = system_prompt
         self.llm: Optional[LLM] = llm
+        #: What this agent declared as guardrails (``None``: nothing; see ``core.guardrails``).
+        self._guardrails: Optional[_guardrails.Declared] = (
+            _guardrails.Declared(guardrails, f"agent:{name}") if guardrails else None)
 
         # toolset: list of server-config dicts
         self.toolset: List[Dict[str, Any]] = toolset or []
@@ -166,6 +171,7 @@ class AgentNode(BaseNode):
 
         if not self.system_prompt:
             self.system_prompt = self._build_system_prompt()
+        self._add_guardrail_prompts()
 
     # ------------------------------------------------------------------
     # System prompt
@@ -197,6 +203,19 @@ class AgentNode(BaseNode):
     def set_system_prompt(self, prompt: str) -> None:
         if prompt:
             self.system_prompt = prompt
+            self._add_guardrail_prompts()
+
+    def _add_guardrail_prompts(self) -> None:
+        """The guardrails that are sentences (application-wide, the workflow's, the agent's) go
+        into the system prompt, once.  Nothing changes for an agent with none."""
+        sentences = list(_guardrails.global_prompts())
+        declared = getattr(self.workflow, "_guardrails", None)
+        if declared is not None:
+            sentences += declared.prompts
+        if self._guardrails is not None:
+            sentences += self._guardrails.prompts
+        if sentences:
+            self.system_prompt = _guardrails.with_prompts(self.system_prompt, sentences)
 
     def __repr__(self) -> str:
         return (

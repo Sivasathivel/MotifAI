@@ -24,6 +24,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _replay(ns, app_args)
     if ns.command == "resume":
         return _resume(ns, app_args)
+    if ns.command == "interrupts":
+        return _interrupts(ns)
     if ns.command == "resources":
         return _resources(ns)
     if ns.command == "explain":
@@ -46,6 +48,28 @@ def _fmt_time(ts) -> str:
 
 
 # -- run ---------------------------------------------------------------------------------------
+def _hitl_of(ns, reject_rest: bool = False):
+    """``--hitl``, ``--input KEY=JSON`` and ``--override-guardrails`` as the launcher takes them."""
+    from motif_ai.runtime.launcher import Hitl
+    inputs: Dict[str, Any] = {}
+    for item in ns.input:
+        key, sep, text = item.partition("=")
+        if not sep or not key:
+            raise CliError(f"--input needs KEY=JSON (got {item!r})")
+        if text.startswith("@"):
+            try:
+                with open(text[1:], encoding="utf-8") as handle:
+                    text = handle.read()
+            except OSError as exc:
+                raise CliError(f"--input {key}: cannot read {text[1:]}: {exc}") from None
+        try:
+            inputs[key] = json.loads(text)
+        except ValueError as exc:
+            raise CliError(f"--input {key}: not JSON ({exc}); strings need quotes") from None
+    return Hitl(mode=ns.hitl, inputs=inputs, reject_rest=reject_rest,
+                override_guardrails=ns.override_guardrails)
+
+
 def _run(ns, app_args: List[str]) -> int:
     from motif_ai.runtime.launcher import LaunchError, run_application
     overrides = {}
@@ -55,7 +79,7 @@ def _run(ns, app_args: List[str]) -> int:
         overrides["observability.capture"] = ns.capture
     try:
         return run_application(ns.path, app_args, config_file=ns.config, overrides=overrides,
-                               print_level=ns.print_level)
+                               print_level=ns.print_level, hitl=_hitl_of(ns))
     except LaunchError as exc:
         raise CliError(str(exc), exc.code) from None
 
@@ -117,7 +141,8 @@ def _resume(ns, app_args: List[str]) -> int:
         result = resume_application(ns.run, app_args or None, config_file=ns.config,
                                     force=ns.force, from_divergence=ns.from_divergence,
                                     retry_effects=retry, parallelism=ns.parallelism,
-                                    print_level=ns.print_level)
+                                    print_level=ns.print_level,
+                                    hitl=_hitl_of(ns, ns.reject_rest))
     except LaunchError as exc:
         if ns.json:
             _emit({"resumed": False, "error": str(exc)})
@@ -137,6 +162,39 @@ def _resume(ns, app_args: List[str]) -> int:
         print(f"resumed run {result.source_run_id} as {result.run_id}: {result.answered} call(s) "
               "answered from the journal, the rest run", file=sys.stderr)
     return result.code
+
+
+# -- interrupts --------------------------------------------------------------------------------
+def _interrupts(ns) -> int:
+    from motif_ai.runtime.runjournal import read_journal, unanswered
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    try:
+        store, run = find_run(ns.run)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise CliError(str(exc)) from None
+    try:
+        path = store.journal_path(run["run_id"])
+        try:
+            waiting = unanswered(read_journal(path))
+        except FileNotFoundError:
+            note = json.loads(run.get("config_json") or "{}").get("resumed_by")
+            raise CliError(f"run {run['run_id']} has no journal: " + (
+                f"it was resumed as {note}" if note else f"it is {run['status']}")) from None
+    finally:
+        store.close()
+    if ns.json:
+        _emit({"run_id": run["run_id"], "status": run["status"],
+               "interrupts": [{"key": k, "payload": v} for k, v in waiting.items()]})
+        return 0
+    if not waiting:
+        print(f"run {run['run_id']} ({run['status']}) is not waiting for anything")
+        return 0
+    print(f"run {run['run_id']} ({run['status']}) is waiting for {len(waiting)} answer(s):")
+    for key, payload in waiting.items():
+        print(f"  {key}: {json.dumps(payload, default=str)}")
+    print(f"answer with: {PROG} resume {run['run_id'][:12]} " + " ".join(
+        f"--input {k}=JSON" for k in waiting))
+    return 0
 
 
 # -- resources ---------------------------------------------------------------------------------

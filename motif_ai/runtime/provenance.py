@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
+from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.replay_hook import take_superseded
 from motif_ai.runtime import codec, nondet
 from motif_ai.runtime.redact import SafeRedactor
@@ -242,6 +243,8 @@ class ProvenanceRecorder:
 
     def _journal_outcome(self, op: _Op, response, error) -> None:
         """The outcome of the op, durable before its result goes back to the application."""
+        if isinstance(error, RunSuspended):      # the run stops here to wait: the op is not finished
+            return
         try:
             if error is not None:
                 self.journal.outcome(op.call_id, "failed", err={

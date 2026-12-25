@@ -21,7 +21,7 @@ else:  # pragma: no cover - exercised on 3.10 only
 
 SCHEMA = 1
 ROOT_MARKERS = ("motif-ai.toml", "pyproject.toml")
-_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay"}
+_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails"}
 
 
 class ConfigError(Exception):
@@ -57,6 +57,10 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
     "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
     "runs.nondeterminism_cap": ("int", 1, "MOTIF_AI_RUNS_NONDETERMINISM_CAP"),
+    "guardrails.prompt": ("guards", "prompt", None),
+    "guardrails.input_guardrails": ("guards", "list", None),
+    "guardrails.output_guardrails": ("guards", "list", None),
+    "guardrails.tool_guardrails": ("guards", "list", None),
     "hitl.mode": ("enum", ("auto", "interactive", "suspend", "ui"), None),
     "hitl.approve": ("strs", None, None),
     "hitl.pause_before": ("strs", None, None),
@@ -94,6 +98,10 @@ class Config:
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
     journal_fsync: str = "never"           # never: survives the process; op: survives the machine
     nondeterminism_cap: int = 15000        # recorded clock/random/uuid calls per run (FR-RSM-04)
+    gr_prompt: Tuple[str, ...] = ()        # guardrails declared for the whole application
+    gr_input: Tuple[Any, ...] = ()
+    gr_output: Tuple[Any, ...] = ()
+    gr_tool: Tuple[Any, ...] = ()
     hitl_mode: str = "auto"
     hitl_approve: Tuple[str, ...] = ()
     hitl_pause_before: Tuple[str, ...] = ()
@@ -102,6 +110,16 @@ class Config:
     live_effects: str = "deny"
     retention_source: str = "config"       # "config" or "agentos" (Run Retention Contract)
     sources: Tuple[str, ...] = ()          # files that contributed
+
+    def guardrails_spec(self) -> Dict[str, Any]:
+        """The guardrails declared in the configuration, as ``core.guardrails`` takes them."""
+        spec: Dict[str, Any] = {}
+        for key, value in (("prompt", self.gr_prompt), ("input_guardrails", self.gr_input),
+                           ("output_guardrails", self.gr_output),
+                           ("tool_guardrails", self.gr_tool)):
+            if value:
+                spec[key] = list(value)
+        return spec
 
     def hitl_declared(self) -> bool:
         return bool(self.hitl_approve or self.hitl_pause_before or self.hitl_pause_after
@@ -130,6 +148,7 @@ class Config:
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
                      "journal": self.journal, "fsync": self.journal_fsync,
                      "nondeterminism_cap": self.nondeterminism_cap},
+            "guardrails": self.guardrails_spec(),
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
                      "pause_before": list(self.hitl_pause_before),
                      "pause_after": list(self.hitl_pause_after),
@@ -153,6 +172,8 @@ _FIELD_OF_KEY = {
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.nondeterminism_cap": "nondeterminism_cap",
+    "guardrails.prompt": "gr_prompt", "guardrails.input_guardrails": "gr_input",
+    "guardrails.output_guardrails": "gr_output", "guardrails.tool_guardrails": "gr_tool",
     "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
     "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",
@@ -238,6 +259,17 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
                     re.compile(pattern)
                 except re.error as exc:
                     raise bad(f"bad regular expression {pattern!r}: {exc}") from None
+        return tuple(value)
+    if kind == "guards":
+        if bound == "prompt" and isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list) or not value:
+            raise bad("expected a non-empty list")
+        if bound == "prompt":
+            if not all(isinstance(v, str) and v.strip() for v in value):
+                raise bad("expected sentences (strings)")
+        elif not all(isinstance(v, (dict, str)) for v in value):
+            raise bad("expected a list of guardrail entries (tables)")
         return tuple(value)
     if kind == "providers":
         if not isinstance(value, dict):

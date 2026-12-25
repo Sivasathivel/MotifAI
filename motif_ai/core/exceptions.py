@@ -19,7 +19,10 @@ MotifError
 ├── WorkflowError
 │   ├── AgentNotFoundError
 │   ├── AgentQueueTimeoutError
-│   └── AgentRegistrationError
+│   ├── AgentRegistrationError
+│   ├── GuardBlockedError
+│   ├── HumanRejectedError
+│   └── InterruptRequired
 ├── EpisodeError
 ├── LLMError
 │   └── IncompleteReplyError
@@ -120,6 +123,39 @@ class AgentRegistrationError(WorkflowError):
 # ---------------------------------------------------------------------------
 # Episode exceptions
 # ---------------------------------------------------------------------------
+
+class GuardBlockedError(WorkflowError):
+    """A guardrail stopped a call (``input``, ``output`` or ``tool`` phase).
+
+    Attributes: ``reason``, ``phase``, ``guard`` (which entry), ``agent``, ``tool``.  A blocked
+    output is never stored as the agent's answer.
+    """
+
+    def __init__(self, reason: str, *, phase: str = "", guard: str = "", agent: str = "",
+                 tool: Optional[str] = None) -> None:
+        super().__init__(f"{phase} guardrail {guard} blocked {agent or 'the call'}: {reason}")
+        self.reason, self.phase, self.guard, self.agent, self.tool = reason, phase, guard, agent, tool
+
+
+class HumanRejectedError(WorkflowError):
+    """A person rejected what was put to them (an interrupt, a pause, an escalation)."""
+
+    def __init__(self, reason: str = "rejected by a person", key: Optional[str] = None) -> None:
+        super().__init__(reason)
+        self.reason, self.key = reason, key
+
+
+class InterruptRequired(WorkflowError):
+    """``interrupt()`` was called and nothing can answer it (no handler, no terminal).
+
+    Attributes: ``key`` and ``payload``.
+    """
+
+    def __init__(self, key: str, payload: Any = None) -> None:
+        super().__init__(f"interrupt {key!r} needs an answer: install one with "
+                         "motif_ai.set_interrupt_handler(), or run under 'motif-ai run'")
+        self.key, self.payload = key, payload
+
 
 class EpisodeError(MotifError):
     """Raised for invalid episode state transitions.

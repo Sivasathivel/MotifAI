@@ -27,6 +27,7 @@ from motif_ai.core.episode import configure_episode_concurrency
 from motif_ai.core.cpu_permits import configure_cpu_permits
 from motif_ai.core.embedding import set_embedder_threads
 from motif_ai.core.executor import configure_executor
+from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.memory import configure_vector_search
 from motif_ai.core.observability import set_run_trace
 from motif_ai.core.permits import configure_provider_limits
@@ -34,7 +35,7 @@ from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
 from motif_ai.runtime.provenance import ProvenanceRecorder
-from motif_ai.runtime.runjournal import RunJournal, rebuild_rows
+from motif_ai.runtime.runjournal import RunJournal, rebuild_rows, unanswered
 from motif_ai.runtime.ordering import build_rule
 from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
@@ -126,6 +127,76 @@ def _start_transform(config: Config, root: str, script: str, rule=None, nondet: 
 
 
 _hook = None
+
+
+@dataclass
+class Hitl:
+    """What a person asked for on the command line about interrupts and guardrails."""
+    mode: Optional[str] = None                    # --hitl; None: the configuration's
+    inputs: dict = None                           # --input KEY=JSON, parsed
+    reject_rest: bool = False                     # resume: reject the interrupts left unanswered
+    override_guardrails: bool = False             # --override-guardrails
+
+    def __post_init__(self) -> None:
+        self.inputs = dict(self.inputs or {})
+
+
+def _compile_guardrails(config: Config, env: Optional[Mapping[str, str]]):
+    """The application-wide guardrails: Agent OS's (mandatory, first), then the configuration's."""
+    from motif_ai.core import guardrails
+    environment = os.environ if env is None else env
+    guards, prompts = [], []
+    raw = environment.get("MOTIF_AGENTOS_GUARDRAILS")
+    try:
+        if raw:
+            try:
+                spec = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"MOTIF_AGENTOS_GUARDRAILS is not JSON: {exc}") from None
+            g, p = guardrails.compile_spec(spec, "agentos", mandatory=True)
+            guards, prompts = guards + g, prompts + p
+        g, p = guardrails.compile_spec(config.guardrails_spec() or None, "config")
+        guards, prompts = guards + g, prompts + p
+    except ValueError as exc:
+        raise LaunchError(str(exc)) from None
+    return guards, prompts
+
+
+def _check_hitl(config: Config, hitl: Hitl, env) -> None:
+    """Refuse what cannot work before anything is recorded (exit status 2)."""
+    if (hitl.mode or config.hitl_mode) == "ui":
+        raise LaunchError("--hitl ui needs the developer UI, which is not available yet; use "
+                          "interactive or suspend", 2)
+    _compile_guardrails(config, env)
+
+
+def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=()):
+    """Install the application-wide guardrails and what answers interrupts for one run."""
+    from motif_ai.core import guardrails, interrupts
+    from motif_ai.runtime import hitl as hitl_module
+    mode = hitl.mode or config.hitl_mode
+    guards, prompts = _compile_guardrails(config, env)
+    guardrails.configure(guards, prompts, hitl.override_guardrails, redactor.redact)
+    guardrails.reset_counters()
+    controller = hitl_module.Controller(mode, hitl.inputs, journal, redactor.redact, set(reject))
+    interrupts.configure_controller(controller)
+    if hitl.override_guardrails:
+        log.warning("--override-guardrails: guardrail blocks and escalations are let through "
+                    "(each is recorded as overridden); Agent OS guardrails still apply")
+    return controller
+
+
+def _stop_hitl() -> None:
+    from motif_ai.core import guardrails, interrupts
+    guardrails.configure()
+    interrupts.configure_controller(None)
+
+
+def _suspended(controller, status: str, code: int, error):
+    """A run whose interrupts were not answered did not finish, however it ended."""
+    if controller is not None and controller.pending and status in ("completed", "failed"):
+        return "suspended", 7, None
+    return status, code, error
 
 
 def _start_nondet(config: Config, journal, *, answers=None, gates=None, replayer=None):
@@ -394,6 +465,8 @@ def _outcome(exc: BaseException):
         return 128 + exc.signum, "interrupted"
     if isinstance(exc, KeyboardInterrupt):
         return 130, "interrupted"
+    if isinstance(exc, RunSuspended):
+        return 7, "suspended"
     return None
 
 
@@ -401,7 +474,7 @@ def run_application(script: str, args: Sequence[str] = (), *,
                     config_file: Optional[str] = None,
                     overrides: Optional[Mapping[str, Any]] = None,
                     env: Optional[Mapping[str, str]] = None,
-                    print_level: str = DEFAULT_PRINT) -> int:
+                    print_level: str = DEFAULT_PRINT, hitl: Optional[Hitl] = None) -> int:
     """Run ``script`` under the runtime and return its exit status.
 
     Raises ``LaunchError`` (status 2) when the script or configuration is unusable.
@@ -410,10 +483,10 @@ def run_application(script: str, args: Sequence[str] = (), *,
     if print_level not in PRINT_LEVELS:
         raise LaunchError(f"--print must be one of {', '.join(PRINT_LEVELS)}")
     with _Printing(print_level):
-        return _run_application(script, args, config_file, overrides, env)
+        return _run_application(script, args, config_file, overrides, env, hitl or Hitl())
 
 
-def _run_application(script, args, config_file, overrides, env) -> int:
+def _run_application(script, args, config_file, overrides, env, hitl) -> int:
     global _current
     script = os.path.abspath(script)
     if not os.path.isfile(script):
@@ -428,6 +501,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
                                    env=env, overrides=overrides)
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
+    _check_hitl(config, hitl, env)
     if config.hitl_declared():
         log.warning("[hitl] settings are not supported yet and are ignored")
 
@@ -470,6 +544,7 @@ def _run_application(script, args, config_file, overrides, env) -> int:
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
     nd_state = None
+    controller = None
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     fault_file = None
@@ -485,6 +560,8 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         sys.path.insert(0, os.path.dirname(script))
         if recorder is not None:
             nd_state = _start_nondet(config, recorder.journal)
+        controller = _start_hitl(config, hitl, recorder.journal if recorder is not None else None,
+                                 redactor, env)
         hook = _start_transform(config, root, script, ordering_rule, nondet=nd_state is not None)
         _link_gaps(hook, nd_state)
         store.set_status(identity.run_id, "inprogress")
@@ -505,6 +582,8 @@ def _run_application(script, args, config_file, overrides, env) -> int:
         set_run_trace(None)
         _reset_limits()
         _stop_nondet(nd_state, store, identity.run_id)
+        _stop_hitl()
+        status, code, error = _suspended(controller, status, code, error)
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, root, script)
@@ -663,7 +742,8 @@ def _nondet_problems(flags: dict, secrets: int = 0) -> List[str]:
 
 
 def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], recorder,
-                  guard, rule=None, nd: Optional[dict] = None):
+                  guard, rule=None, nd: Optional[dict] = None, hitl: Optional[Hitl] = None,
+                  redactor=None, env=None, journal=None, reject=()):
     """Run the application with ``replayer`` installed (a replay or a resume) and return
     ``(status, code, error)``.  A ``ReplayStop`` is status ``diverged``, code 1: the report is in
     the replayer.  ``nd`` (``answers``, ``gates``, ``journal``) answers the clock, random and uuid
@@ -677,6 +757,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
     status, code, error = "completed", 0, None
     hook = None
     state = None
+    controller = None
     _current = ctx
     try:
         signals.install()
@@ -692,6 +773,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         if nd is not None:
             state = _start_nondet(config, nd["journal"], answers=nd["answers"], gates=nd["gates"],
                                   replayer=replayer)
+        controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject)
         hook = _start_transform(config, ctx.project_root, script, rule, nondet=state is not None)
         _link_gaps(hook, state)
         store.set_status(identity.run_id, "inprogress")
@@ -718,6 +800,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         set_run_trace(None)
         _reset_limits()
         _stop_nondet(state, store, identity.run_id)
+        _stop_hitl()
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, ctx.project_root, script)
@@ -726,7 +809,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         sys.stdout.flush()
         sys.stderr.flush()
         replayer.cleanup()
-    return status, code, error
+    return _suspended(controller, status, code, error)
 
 
 def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,
@@ -738,6 +821,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     if source.get("code_hash") and source["code_hash"] != code_hash:
         problems.append(f"{os.path.basename(script)}: changed since the run")
     problems += rp.compatibility(source, root, script, config.redact_patterns, version)
+    _check_hitl(config, Hitl(), env)
     notes = json.loads(source.get("config_json") or "{}")
     recorded_nd = notes.get("nondet") if isinstance(notes.get("nondet"), dict) else {}
     problems += _nondet_problems(recorded_nd.get("flags") or {}, recorded_nd.get("secret", 0))
@@ -774,7 +858,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         sys.stderr.flush()
     replayer.on_live = went_live
     status, code, error = _drive_replay(ctx, replayer, script, args, recorder, guard,
-                                        nd=_nondet_answers(store, source, notes))
+                                        nd=_nondet_answers(store, source, notes),
+                                        redactor=redactor, env=env)
     app_exit = code
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     live = replayer.live
@@ -833,7 +918,8 @@ def resume_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
                        config_file: Optional[str] = None, force: bool = False,
                        from_divergence: bool = False, retry_effects: Sequence[str] = (),
                        parallelism: str = "off", env: Optional[Mapping[str, str]] = None,
-                       print_level: str = DEFAULT_PRINT) -> "ReplayResult":
+                       print_level: str = DEFAULT_PRINT,
+                       hitl: Optional[Hitl] = None) -> "ReplayResult":
     """Continue a run that did not finish: the application runs again, every call the run finished
     is answered from its journal and the rest run for real, against the run's own memory.
 
@@ -855,13 +941,13 @@ def resume_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
         source = store.find_runs(source["run_id"])[0]
         with _Printing(print_level):
             return _resume_in(store, source, args, config_file, force, from_divergence,
-                              list(retry_effects), parallelism, env)
+                              list(retry_effects), parallelism, env, hitl or Hitl())
     finally:
         store.close()
 
 
 def _resume_in(store, source, args, config_file, force, from_divergence, retry_effects,
-               parallelism, env) -> ReplayResult:
+               parallelism, env, hitl) -> ReplayResult:
     from motif_ai import __version__
     from motif_ai.runtime import replay as rp
     from motif_ai.runtime.identity import uuid7
@@ -882,6 +968,13 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     if source.get("code_hash") and source["code_hash"] != code_hash:
         changed.insert(0, f"{os.path.basename(script)}: changed since the run")
     blocking += _nondet_problems(journal.flags)
+    _check_hitl(config, hitl, env)
+    waiting = unanswered(journal)                      # interrupts the run is waiting for
+    missing = sorted(set(waiting) - set(hitl.inputs))
+    if missing and not hitl.reject_rest:
+        raise LaunchError(
+            f"run {source['run_id']} is waiting for {len(waiting)} answer(s); missing --input for: "
+            + ", ".join(missing) + " (or --reject-rest to reject the ones left)", 2)
     if blocking and not force:
         raise LaunchError("the run cannot be resumed as it was recorded (use --force to "
                           "resume anyway):\n  " + "\n  ".join(blocking), 4)
@@ -930,7 +1023,8 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     nd = None
     if journal.header.get("nd"):                    # a journal written before records: none to answer
         nd = {"answers": journal.nondet, "gates": journal.gates, "journal": out}
-    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, rule, nd)
+    status, code, error = _drive_replay(ctx, replayer, script, args, recorder, None, rule, nd,
+                                        hitl, redactor, env, out, missing if hitl.reject_rest else ())
     report = replayer.finish(status, code) if status in ("completed", "failed", "diverged") else None
     stopped = replayer.stop is not None
     if stopped:
