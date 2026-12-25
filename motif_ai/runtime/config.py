@@ -44,6 +44,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.vector_wait": ("enum", ("on", "off"), "MOTIF_AI_VECTOR_WAIT"),
     "runtime.vector_timeout_s": ("num", 0, "MOTIF_AI_VECTOR_TIMEOUT_S"),
     "runtime.cpu_permits": ("auto_int_off", 1, "MOTIF_AI_CPU_PERMITS"),
+    "runtime.process_workers": ("auto_int", 1, "MOTIF_AI_PROCESS_WORKERS"),
+    "runtime.max_tasks_per_child": ("int", 1, "MOTIF_AI_MAX_TASKS_PER_CHILD"),
     "runtime.tool_loop_lag_warn_s": ("num", 0, "MOTIF_AI_TOOL_LOOP_LAG_WARN_S"),
     "runtime.embedder_threads": ("auto_int", 1, "MOTIF_AI_EMBEDDER_THREADS"),
     "runtime.agent_fifo": ("enum", ("on", "off"), "MOTIF_AI_AGENT_FIFO"),
@@ -91,6 +93,8 @@ class Config:
     vector_wait: str = "on"                # on: a search waits for a slot (within vector_timeout); off: skips to keywords
     vector_timeout_s: float = 0.5          # raise vector_timeout to at least this (searches queue); 0 = leave as set
     cpu_permits: Any = "off"               # "off", "auto" or an int: turns doing CPU work at once
+    process_workers: Any = "auto"          # "auto" or an int: worker processes for cpu_bound services
+    max_tasks_per_child: int = 500         # a worker is replaced after this many calls
     tool_loop_lag_warn_s: float = 0.5      # warn when the tool event loop runs this late; 0 = off
     embedder_threads: Any = "auto"         # "auto" or an int: ONNX threads (MEMCHG-4)
     agent_fifo: str = "on"                 # on: calls to one agent run in issue order (FR-SCH-02)
@@ -158,6 +162,7 @@ class Config:
                 "shutdown_grace_s": self.shutdown_grace_s,
                 "vector_slots": self.vector_slots, "vector_wait": self.vector_wait, "vector_timeout_s": self.vector_timeout_s,
                 "cpu_permits": self.cpu_permits,
+                "process_workers": self.process_workers, "max_tasks_per_child": self.max_tasks_per_child,
                 "tool_loop_lag_warn_s": self.tool_loop_lag_warn_s,
                 "embedder_threads": self.embedder_threads,
                 "agent_fifo": self.agent_fifo, "agent_fifo_timeout_s": self.agent_fifo_timeout_s,
@@ -187,6 +192,7 @@ _FIELD_OF_KEY = {
     "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
     "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",
     "runtime.vector_slots": "vector_slots", "runtime.vector_wait": "vector_wait", "runtime.vector_timeout_s": "vector_timeout_s", "runtime.cpu_permits": "cpu_permits",
+    "runtime.process_workers": "process_workers", "runtime.max_tasks_per_child": "max_tasks_per_child",
     "runtime.tool_loop_lag_warn_s": "tool_loop_lag_warn_s",
     "runtime.embedder_threads": "embedder_threads", "runtime.agent_fifo": "agent_fifo",
     "runtime.agent_fifo_timeout_s": "agent_fifo_timeout_s",

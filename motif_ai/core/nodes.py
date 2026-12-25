@@ -25,16 +25,17 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.executor import offload
 from motif_ai.core import guardrails as _guardrails
+from motif_ai.core import isolation as _isolation
 from motif_ai.core import pauses as _pauses
 from motif_ai.core import policy as _policy
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
 from motif_ai.core.exceptions import (
     GuardBlockedError, HumanRejectedError, InterruptRequired, PolicyViolationError,
-    ToolOutcomeUnknownError)
+    IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.provenance_sink import (
-    CpuAccount, cpu_timed, current_sink, op_begin, op_end, op_service_inputs, service_scope,
+    CpuAccount, cpu_timed, current_sink, op_add_cpu, op_begin, op_end, op_service_inputs, service_scope,
     mark_returned, tool_io)
 from motif_ai.core.observability import (
     ToolCallEnd, ToolCallStart, _safe_emit, current_call, new_span_id)
@@ -811,6 +812,17 @@ class ServiceNode(BaseNode):
         sends a message) or calls agents of the workflow.  The runtime then completes the call
         before the next statement of the application runs (FR-INF-04); without it the call may
         overlap the statements that follow it.  Has no effect outside the runtime.
+    cpu_bound:
+        ``True`` if the callable is CPU-bound Python.  The runtime then runs it on a worker
+        process, so it neither holds the GIL against the other turns nor limits them to one core;
+        the op is recorded as for any service.  The callable must be importable by name (a
+        function of a module, not a lambda, a nested function or one defined in the entry script)
+        and its arguments and result picklable; if not, it runs on a thread, with a warning.
+        Not allowed together with ``effects`` (a worker cannot call the agents of the workflow)
+        or with a coroutine function.  Has no effect outside the runtime.
+    isolation:
+        ``"process"`` is ``cpu_bound=True`` that fails (``IsolationUnavailableError``) instead of
+        falling back to a thread.
     """
 
     def __init__(
@@ -820,10 +832,58 @@ class ServiceNode(BaseNode):
         service_fn: Callable[..., Any],
         properties: Optional[Dict[str, Any]] = None,
         effects: bool = False,
+        cpu_bound: bool = False,
+        isolation: Optional[str] = None,
     ) -> None:
         super().__init__(name, "service", properties, workflow=workflow)
+        if isolation not in (None, "process"):
+            raise ValueError(f"isolation must be None or 'process', got {isolation!r}")
         self.service_fn = service_fn
         self.effects = bool(effects)
+        self.isolation = isolation
+        self.cpu_bound = bool(cpu_bound) or isolation == "process"
+        self._warned_thread = False
+        self._thread_only = False             # the callable itself cannot go to a worker
+        if self.cpu_bound:
+            if self.effects:
+                raise ValueError(f"service {name!r}: cpu_bound with effects=True is not allowed: "
+                                 "a worker process cannot call the agents of the workflow")
+            if inspect.iscoroutinefunction(service_fn):
+                raise ValueError(f"service {name!r}: a coroutine function cannot be cpu_bound")
+            self._check_isolation()
+
+    def _check_isolation(self) -> None:
+        """At build time: say now if the callable cannot go to a worker (when a runner is set)."""
+        runner = _isolation.runner()
+        reason = runner.check(self.service_fn) if runner is not None else None
+        if reason is not None:
+            self._not_isolated(reason)
+            self._thread_only = True
+
+    def _not_isolated(self, reason: str) -> None:
+        text = f"service {self.name!r} cannot run on a worker process: {reason}"
+        if self.isolation == "process":
+            raise IsolationUnavailableError(text)
+        if not self._warned_thread:
+            self._warned_thread = True
+            logger.warning("%s; it runs on a thread", text)
+
+    def _invoke(self, args: tuple, kwargs: dict, op: Any = None) -> Any:
+        """The call itself: on a worker process for a ``cpu_bound`` node under the runtime.  The
+        CPU time of the worker is added to the op's own."""
+        if self.cpu_bound and not self._thread_only:
+            runner = _isolation.runner()
+            if runner is not None:
+                token = _isolation.charge_to(lambda seconds: op_add_cpu(op, seconds))
+                try:
+                    return runner.run(self.name, self.service_fn, args, kwargs)
+                except IsolationUnavailableError as exc:
+                    if self.isolation == "process":
+                        raise
+                    self._not_isolated(str(exc))
+                finally:
+                    _isolation.reset_charge(token)
+        return self.service_fn(*args, **kwargs)
 
     def execute(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
         """Invoke the wrapped callable.
@@ -853,12 +913,12 @@ class ServiceNode(BaseNode):
         (an async caller does, in its own context)."""
         op = self._begin("service", workflow, args, kwargs)
         if op is None:
-            return self.service_fn(*args, **kwargs)
+            return self._invoke(args, kwargs)
         if box is not None:
             box.append(op.call_id)
         try:
             with service_scope(op):
-                result = self.service_fn(*args, **kwargs)
+                result = self._invoke(args, kwargs, op)
         except BaseException as exc:
             op_end(op, workflow, None, None, None, exc)
             if box is None:
@@ -887,7 +947,7 @@ class ServiceNode(BaseNode):
         if current_sink() is None:
             if inspect.iscoroutinefunction(self.service_fn):
                 return await self.service_fn(*args, **kwargs)
-            return await offload(self.service_fn, *args, **kwargs)
+            return await offload(self._invoke, args, kwargs)
         box: list = []
         try:
             if not inspect.iscoroutinefunction(self.service_fn):

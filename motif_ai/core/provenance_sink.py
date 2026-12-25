@@ -147,6 +147,17 @@ class OpToken:
         self.kind = kind
 
 
+def op_add_cpu(token: Optional[OpToken], seconds: float) -> None:
+    """Add CPU seconds spent elsewhere (a worker process) to the op: its CPU time is then the
+    time of its own thread plus these."""
+    if token is None or seconds <= 0.0:
+        return
+    if token.account is not None:
+        token.account.add(seconds)
+    elif token.cpu_start is not None:
+        token.cpu_start -= seconds
+
+
 # -- calls the runtime issues ahead of time (M4b 2b) --------------------------------------------
 class IssueTicket:
     """The record of one call issued ahead of time, made when it is issued: its place in the

@@ -32,6 +32,7 @@ from motif_ai.core.exceptions import PolicyViolationError
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.memory import configure_vector_search
 from motif_ai.core.observability import set_run_trace
+from motif_ai.core.isolation import configure_isolation, runner as _isolation_runner
 from motif_ai.core.permits import configure_provider_limits
 from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
@@ -42,7 +43,8 @@ from motif_ai.runtime.ordering import build_rule
 from motif_ai.runtime.redact import build_redactor
 from motif_ai.runtime.identity import Identity, make_identity
 from motif_ai.runtime import resources as _resources_module
-from motif_ai.runtime.resources import Resources, discover
+from motif_ai.runtime.procpool import ProcessIsolation
+from motif_ai.runtime.resources import Resources, cpu_permits, discover
 from motif_ai.runtime.runstore import RunStore, db_path_for
 from motif_ai.runtime.tuning import cpu_permit_count, plan
 
@@ -99,6 +101,9 @@ def _apply_limits(config: Config, resources: Resources) -> None:
                          config.agent_fifo_on_timeout)
     permits = cpu_permit_count(resources, config.cpu_reserve, setting=config.cpu_permits, load=busy)
     configure_cpu_permits(permits)
+    workers = (cpu_permits(resources.cpu_eff, config.cpu_reserve) if config.process_workers == "auto"
+               else config.process_workers)
+    configure_isolation(ProcessIsolation(workers, config.max_tasks_per_child, config.shutdown_grace_s))
     configure_tool_lag(config.tool_loop_lag_warn_s)
     configure_episode_concurrency(config.episode_concurrency == "on", config.max_inflight)
     log.debug("embedder threads %d, vector slots %d (wait %s), cpu permits %s, "
@@ -445,6 +450,10 @@ def _reset_limits() -> None:
     configure_vector_search()
     configure_agent_fifo(False)
     configure_cpu_permits(None)
+    isolation = _isolation_runner()
+    configure_isolation(None)
+    if isolation is not None:
+        isolation.close()                         # workers: running calls finish within the grace
     configure_tool_lag(None)
     configure_episode_concurrency(False)
     configure_sink(None)

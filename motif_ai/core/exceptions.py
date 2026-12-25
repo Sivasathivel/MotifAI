@@ -257,6 +257,22 @@ class PoisonTurnError(WorkflowError):
     """
 
 
+class WorkerCrashedError(WorkflowError):
+    """The worker process running a ``cpu_bound`` service call died before it answered.
+
+    Only that call fails: the other calls, running on other workers, are not affected, and the
+    worker is replaced.  The call may or may not have done its work (a service with effects is not
+    allowed on a worker, so a repeat is safe unless the callable itself writes somewhere).
+    """
+
+
+class IsolationUnavailableError(WorkflowError):
+    """A service node declared ``isolation="process"`` and its call cannot run on a worker
+    process: the callable cannot be imported by name, or its arguments or result cannot be
+    pickled.  (A node that only says ``cpu_bound=True`` runs on a thread instead, with a warning.)
+    """
+
+
 class ToolOutcomeUnknownError(WorkflowError):
     """A tool that has effects may or may not have run before the process stopped.
 
