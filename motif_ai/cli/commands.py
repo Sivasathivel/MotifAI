@@ -33,6 +33,7 @@ def dispatch(ns, app_args: List[str]) -> int:
     if ns.command == "inspect":
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
+               "ps": _ps, "stop": _stop, "validate": _validate, "bench": _bench,
                "export": _export}.get(ns.command)
     if handler:
         return handler(ns)
@@ -511,6 +512,101 @@ def _logs(ns) -> int:
     finally:
         store.close()
     return 0
+
+
+def _ps(ns) -> int:
+    from motif_ai.runtime import procs
+    if ns.limit < 1:
+        raise CliError("--limit must be at least 1")
+    rows = procs.list_runs(ns.app, ns.all, ns.limit)
+    if ns.json:
+        _emit({"runs": rows})
+        return 0
+    if not rows:
+        print("no active runs")
+        return 0
+    print(f"{'RUN':36}  {'STATUS':11}  {'PROCESS':10}  {'PID':>7}  {'OPS':>5}  {'STARTED':19}  APPLICATION")
+    for r in rows:
+        print(f"{r['run_id']:36}  {r['status']:11}  {r['process']:10}  {r['pid'] or '-'!s:>7}  "
+              f"{r['ops']:>5}  {_fmt_time(r['started'])}  {r['application_id']}")
+    return 0
+
+
+def _stop(ns) -> int:
+    from motif_ai.runtime import procs
+    if ns.wait is not None and ns.wait < 0:
+        raise CliError("--wait must not be negative")
+    store, row = _open(ns.run)
+    store.close()
+    try:
+        result = procs.stop(row, force=ns.force, wait=ns.wait)
+    except procs.StopRefused as exc:
+        raise CliError(str(exc), exc.code) from None
+    if result["stopped"]:
+        print(f"run {row['run_id']}: process {result['pid']} ended after {result['signal']}")
+        return 0
+    print(f"{PROG}: run {row['run_id']}: process {result['pid']} is still running after "
+          f"{result['signal']}; use --force to kill it", file=sys.stderr)
+    return 1
+
+
+def _validate(ns) -> int:
+    from motif_ai.runtime import validate
+    if not os.path.exists(ns.path):
+        raise CliError(f"{ns.path}: no such file or folder")
+    report = validate.validate(ns.path, config_file=ns.config, strict=ns.strict)
+    if ns.json:
+        _emit(report)
+    else:
+        for label, key in (("error", "errors"), ("warning", "warnings"), ("note", "notes")):
+            for text in report[key]:
+                print(f"{label}: {text}")
+        print("ok" if report["ok"] else "not ok")
+    return 0 if report["ok"] else 1
+
+
+def _bench(ns) -> int:
+    import subprocess
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(here)
+    script = os.path.join(root, "tests", "benchmarks", "runtime", "run_all.py")
+    if not os.path.isfile(script):
+        raise CliError("the benchmarks are not part of the installed package; run `bench` from a "
+                       "source checkout of motifai (tests/benchmarks/runtime)", 2)
+    sys.path.insert(0, root)
+    try:
+        from tests.benchmarks.runtime import run_all, harness
+    finally:
+        sys.path.remove(root)
+    suite = run_all.SUITE
+    if ns.list:
+        for name in sorted(suite):
+            print(f"{name}  {suite[name].__doc__.splitlines()[0]}")
+        return 0
+    unknown = [s for s in ns.suite if s not in suite]
+    if unknown:
+        raise CliError(f"unknown benchmark(s): {', '.join(unknown)}; known: {', '.join(sorted(suite))}")
+    if ns.compare and len(ns.suite) != 1:
+        raise CliError("--compare needs exactly one benchmark")
+    if ns.reps is not None and ns.reps < 1:
+        raise CliError("--reps must be at least 1")
+    out = ns.out or harness.DEFAULT_OUT
+    cmd = [sys.executable, "-m", "tests.benchmarks.runtime.run_all", "--out", out]
+    if ns.reps:
+        cmd += ["--reps", str(ns.reps)]
+    if ns.quick:
+        cmd.append("--quick")
+    if ns.suite:
+        cmd += ["--only", *ns.suite]
+    env = {**os.environ, "PYTHONPATH": root + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    code = subprocess.call(cmd, cwd=root, env=env)
+    if code != 0 or not ns.compare:
+        return code
+    indexes = sorted(f for f in os.listdir(out) if f.startswith("index-"))
+    with open(os.path.join(out, indexes[-1]), encoding="utf-8") as handle:
+        produced = json.load(handle)["files"][ns.suite[0]]
+    return subprocess.call([sys.executable, "-m", "tests.benchmarks.runtime.compare",
+                            ns.compare, os.path.join(out, produced)], cwd=root, env=env)
 
 
 def _events(ns) -> int:

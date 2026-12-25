@@ -188,6 +188,45 @@ def _build_parser() -> argparse.ArgumentParser:
     evt.add_argument("--kinds", metavar="K,...", help="only these kinds")
     evt.add_argument("--json", action="store_true", help="one JSON object per line")
 
+    pss = sub.add_parser("ps", help="the active runs of this user, and their processes",
+                         description="Active runs in every application's run store. Read-only: a "
+                                     "run whose process is gone is shown as dead; the next run "
+                                     "of the application marks it crashed.")
+    pss.add_argument("--all", action="store_true", help="also recent finished runs")
+    pss.add_argument("--app", metavar="APPLICATION_ID", help="only this application")
+    pss.add_argument("--limit", type=int, default=100, metavar="N")
+    pss.add_argument("--json", action="store_true")
+
+    stp = sub.add_parser("stop", help="end an active run: SIGTERM, or SIGKILL with --force",
+                         description="Signals the run's process only after checking that its pid "
+                                     "is still that process. Exit 0 stopped, 1 still running, 2 "
+                                     "unknown or not active, 4 cannot be verified. POSIX only.")
+    stp.add_argument("run", metavar="RUN")
+    stp.add_argument("--force", action="store_true", help="SIGKILL instead of SIGTERM (the run "
+                     "then reads as crashed; it can be resumed)")
+    stp.add_argument("--wait", type=float, metavar="SECONDS",
+                     help="how long to wait for the process to end (default: the run's "
+                          "shutdown_grace_s plus 5)")
+
+    val = sub.add_parser("validate", help="static checks of an application and its configuration",
+                         description="Imports and runs nothing. Exit 0 ok, 1 errors found (or "
+                                     "warnings with --strict), 2 usage.")
+    val.add_argument("path", metavar="PATH")
+    val.add_argument("--config", metavar="FILE")
+    val.add_argument("--strict", action="store_true", help="warnings fail the check too")
+    val.add_argument("--json", action="store_true")
+
+    bnc = sub.add_parser("bench", help="run the benchmark suite (from a source checkout)",
+                         description="Runs tests/benchmarks/runtime (not part of the installed "
+                                     "package). With no suite, all of them.")
+    bnc.add_argument("suite", nargs="*", metavar="BM-NN")
+    bnc.add_argument("--list", action="store_true", help="list the benchmarks and exit")
+    bnc.add_argument("--reps", type=int, metavar="N")
+    bnc.add_argument("--quick", action="store_true", help="small sizes, a smoke run only")
+    bnc.add_argument("--out", metavar="DIR", help="folder for the result files")
+    bnc.add_argument("--compare", metavar="BASELINE",
+                     help="compare the result of ONE suite with a baseline result file")
+
     dif = sub.add_parser("diff", help="compare two runs", description="Exit 0 when the runs do "
                          "not differ, 1 when they do (timing is shown, not compared).")
     dif.add_argument("run_a", metavar="RUN_A")

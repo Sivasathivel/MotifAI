@@ -24,6 +24,7 @@ import apsw
 
 from motif_ai.core import foreground
 from motif_ai.core.datadir import data_dir
+from motif_ai.runtime import procinfo
 
 log = logging.getLogger("motif_ai.runtime.runstore")
 
@@ -215,7 +216,8 @@ class RunStore:
                   code_hash: Optional[str], config: Dict[str, Any], host: Dict[str, Any],
                   parent_run_id: Optional[str] = None, branch_id: Optional[str] = None,
                   trace_id: Optional[str] = None) -> None:
-        host = dict(host, pid=os.getpid(), hostname=socket.gethostname())
+        host = dict(host, pid=os.getpid(), hostname=socket.gethostname(),
+                    pid_start=procinfo.token(os.getpid()))
 
         def go():
             self._conn.execute(
@@ -262,7 +264,7 @@ class RunStore:
                     continue
                 pid = host.get("pid")
                 if (host.get("hostname") == socket.gethostname() and isinstance(pid, int)
-                        and not pid_alive(pid)):
+                        and procinfo.same_process(pid, host.get("pid_start")) is False):
                     self._conn.execute("UPDATE runs SET status='crashed', error_json=? "
                                        "WHERE run_id=?", (self._native_crash(run_id), run_id))
                     marked.append(run_id)

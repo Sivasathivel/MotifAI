@@ -270,10 +270,13 @@ def _check_command(entry: Dict[str, Any], where: str) -> Callable[[GuardContext]
     return check
 
 
-def _check_function(entry: Dict[str, Any], where: str) -> Callable[[GuardContext], Any]:
+def _check_function(entry: Dict[str, Any], where: str,
+                    resolve: bool = True) -> Callable[[GuardContext], Any]:
     ref = entry.get("ref")
     if not isinstance(ref, str) or ":" not in ref:
         raise _fail(where, 'a function guardrail needs ref "package.module:callable"')
+    if not resolve:                          # a check of the shape only: nothing is imported
+        return lambda ctx: None
     module, _, attr = ref.partition(":")
     try:
         target = getattr(importlib.import_module(module), attr)
@@ -337,7 +340,8 @@ def _check_tools(entry: Dict[str, Any], where: str, deny: bool) -> Callable[[Gua
     return check
 
 
-def compile_entry(raw: Any, phase: str, source: str, index: int, mandatory: bool = False) -> _Guard:
+def compile_entry(raw: Any, phase: str, source: str, index: int, mandatory: bool = False,
+                  resolve: bool = True) -> _Guard:
     """One entry of ``input_guardrails``/``output_guardrails``/``tool_guardrails``: a callable or
     a JSON object.  An entry that cannot work is an error here, not at the first turn."""
     where = f"{source}.{phase}[{index}]"
@@ -358,7 +362,9 @@ def compile_entry(raw: Any, phase: str, source: str, index: int, mandatory: bool
         raise _fail(where, 'send is "redacted" or "raw"')
     builders = {"http": _check_http, "command": _check_command, "function": _check_function,
                 "regex_deny": _check_regex, "max_length": _check_length}
-    if kind in builders:
+    if kind == "function":
+        check = _check_function(raw, where, resolve)
+    elif kind in builders:
         check = builders[kind](raw, where)
     else:
         check = _check_tools(raw, where, deny=kind == "tool_deny")
@@ -366,8 +372,10 @@ def compile_entry(raw: Any, phase: str, source: str, index: int, mandatory: bool
                   external=kind in ("http", "command"), send=send)
 
 
-def compile_spec(spec: Any, source: str, mandatory: bool = False) -> Tuple[List["_Guard"], List[str]]:
-    """A whole declaration: ``(guards, prompts)``.  ``None`` or ``{}`` declares nothing."""
+def compile_spec(spec: Any, source: str, mandatory: bool = False,
+                 resolve: bool = True) -> Tuple[List["_Guard"], List[str]]:
+    """A whole declaration: ``(guards, prompts)``.  ``None`` or ``{}`` declares nothing.  With
+    ``resolve=False`` the shape is checked and no ``function`` entry is imported (``validate``)."""
     if spec is None:
         return [], []
     if not isinstance(spec, dict):
@@ -389,7 +397,7 @@ def compile_spec(spec: Any, source: str, mandatory: bool = False) -> Tuple[List[
         if not isinstance(entries, list):
             raise ValueError(f"guardrails.{key} is a list")
         for i, entry in enumerate(entries):
-            guards.append(compile_entry(entry, phase, source, i, mandatory))
+            guards.append(compile_entry(entry, phase, source, i, mandatory, resolve))
     return guards, list(prompts)
 
 
