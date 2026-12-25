@@ -56,6 +56,7 @@ from motif_ai.core.executor import offload, offload_model
 from motif_ai.core import memory as memory_module
 from motif_ai.core import guardrails as _guardrails
 from motif_ai.core import pauses as _pauses
+from motif_ai import events as _events
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.agent_memory import (
@@ -218,6 +219,27 @@ async def _execute_async(agent: AgentNode, **kwargs: Any) -> Message:
         return await agent.execute_async(**kwargs)
     except IncompleteReplyError as exc:
         return _whole_reply(exc)
+
+
+def _tapped(workflow, agent_name: str, pieces):
+    """``pieces`` (a stream's generator), with each piece also reported as a ``token`` event when
+    someone subscribed to them; the generator itself when no one did."""
+    if not _events.wants_tokens():
+        return pieces
+    return _tee(workflow, agent_name, pieces)
+
+
+def _tee(workflow, agent_name: str, pieces):
+    try:
+        while True:
+            try:
+                piece = next(pieces)
+            except StopIteration as done:
+                return done.value
+            _events.token(workflow, agent_name, piece)
+            yield piece
+    finally:
+        pieces.close()
 
 
 def _run_in(context, iterator):
@@ -1087,13 +1109,14 @@ class Workflow:
                 return answer
             user_input = answer.user_input
         if not self._streams(state):
-            return (yield from self._stream(agent_name, user_input, _parent_span_id, refs))
+            return (yield from _tapped(self, agent_name, self._stream(
+                agent_name, user_input, _parent_span_id, refs)))
         # With the runtime, the agent's turn is held while the caller reads, and given back when
         # the stream ends, is closed, fails, or is dropped.
         turn = acquire_turn(state.fifo)
         try:
-            return (yield from self._stream(
-                agent_name, user_input, _parent_span_id, refs, _held=turn is not None))
+            return (yield from _tapped(self, agent_name, self._stream(
+                agent_name, user_input, _parent_span_id, refs, _held=turn is not None)))
         finally:
             if turn is not None:
                 turn.release()
@@ -1200,12 +1223,14 @@ class Workflow:
             user_input = answer.user_input
         if not self._streams(state):
             async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs):
+                _events.token(self, agent_name, piece)
                 yield piece
             return
         turn = await acquire_turn_async(state.fifo)
         try:
             async for piece in self._stream_async(
                     agent_name, user_input, _parent_span_id, refs, _held=turn is not None):
+                _events.token(self, agent_name, piece)
                 yield piece
         finally:
             if turn is not None:

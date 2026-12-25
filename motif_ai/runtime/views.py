@@ -389,6 +389,60 @@ def follow_logs(store: RunStore, run_id: str, workflow=None, agent=None, node=No
             time.sleep(poll)
 
 
+# -- events (FR-EVT-02): the stream a run recorded ---------------------------------------------
+def _event_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    body = json.loads(row["data"] or "{}")
+    return {"v": 1, "seq": row["seq"], "ts": body.get("ts"), "run_id": row["run_id"],
+            "op_id": row["op_id"], "workflow_id": row["workflow_id"], "agent_id": row["agent_id"],
+            "node_id": row["node_id"], "parents": body.get("parents", []), "kind": row["kind"],
+            "data": body.get("data", {})}
+
+
+def has_events(store: RunStore, run_id: str) -> bool:
+    return bool(store._query("SELECT 1 FROM events WHERE run_id=? LIMIT 1", (run_id,)))
+
+
+def iter_events(store: RunStore, run_id: str, kinds=None, workflow=None, agent=None,
+                node=None) -> Iterator[Dict[str, Any]]:
+    """The events a run recorded, in sequence order (``token`` events are never recorded)."""
+    where, params = _filters(run_id, workflow, agent, node)
+    if kinds:
+        where += f" AND kind IN ({','.join('?' * len(kinds))})"
+        params += list(kinds)
+    for row in store.iter_query(f"SELECT * FROM events WHERE {where} ORDER BY seq", params):
+        yield _event_row(row)
+
+
+def follow_events(store: RunStore, run_id: str, kinds=None, workflow=None, agent=None,
+                  node=None, poll: float = POLL_S) -> Iterator[Dict[str, Any]]:
+    """Events as the run writes them, until it is over.  In the order the store received them
+    (which can differ from ``seq`` by a few places when ops finish together)."""
+    where, params = _filters(run_id, workflow, agent, node)
+    if kinds:
+        where += f" AND kind IN ({','.join('?' * len(kinds))})"
+        params += list(kinds)
+    cursor = 0
+    while True:
+        status = store._query("SELECT status FROM runs WHERE run_id=?", (run_id,))
+        running = bool(status) and status[0]["status"] in ACTIVE
+        rows = store._query(f"SELECT rowid AS _rid, * FROM events WHERE {where} AND rowid>? "
+                            "ORDER BY rowid", params + [cursor])
+        for row in rows:
+            cursor = max(cursor, row.pop("_rid"))
+            yield _event_row(row)
+        if not running and not rows:
+            return
+        if not rows:
+            time.sleep(poll)
+
+
+def event_line(event: Dict[str, Any], t0: float) -> str:
+    data = " ".join(f"{k}={v}" for k, v in event["data"].items())
+    where = f"{event['workflow_id'] or '-'}:{event['agent_id'] or event['node_id'] or '-'}"
+    return (f"#{event['seq']:<5} +{(event['ts'] or t0) - t0:9.3f}s  {event['kind']:<17} "
+            f"{where:<28} {('op:' + event['op_id']) if event['op_id'] else '':<12} {data}")
+
+
 def log_line(event: Dict[str, Any], t0: float) -> str:
     data = " ".join(f"{k}={v}" for k, v in event["data"].items())
     where = f"{event['workflow_id'] or '-'}:{event['agent_id'] or event['node_id'] or '-'}"

@@ -30,6 +30,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from motif_ai import events as _events
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.replay_hook import take_superseded
@@ -122,6 +123,66 @@ class ProvenanceRecorder:
     def next_seq(self) -> int:
         return next(self._seq)
 
+    # -- the event stream (FR-EVT): what the recorder knows, as events ------------------------
+    def identity(self, call_id: str) -> Dict[str, Any]:
+        """The identity fields of an open op, for an event emitted inside it."""
+        op = self._open.get(call_id)
+        return {} if op is None else self._ids(op)
+
+    def last_op(self, workflow: str, agent: str) -> Optional[str]:
+        """The latest op of an agent: the turn a stream being read belongs to."""
+        return self._last.get((workflow, agent))
+
+    @staticmethod
+    def _ids(op: "_Op") -> Dict[str, Any]:
+        return {"op_id": op.call_id, "workflow_id": op.workflow,
+                "agent_id": None if op.service else op.agent, "node_id": op.agent}
+
+    def record_event(self, event: Dict[str, Any]) -> None:
+        """The event stream's sink: every event but ``token`` is kept in the run store (secrets
+        redacted on the writer thread, off the caller's)."""
+        run_id, redact = self.run_id, self.redactor.redact
+
+        def job():
+            body = {"ts": event["ts"], "parents": event["parents"], "data": redact(event["data"])}
+            return [("events", {
+                "run_id": run_id, "seq": event["seq"], "op_id": event["op_id"],
+                "workflow_id": event["workflow_id"], "agent_id": event["agent_id"],
+                "node_id": event["node_id"], "kind": event["kind"],
+                "data": json.dumps(body, default=_note)})]
+        self.store.enqueue_job(job)
+
+    def _began(self, op: "_Op", now: float, parents: List[tuple]) -> None:
+        ids, order = self._ids(op), [pid for pid, _ in parents]
+        _events.publish("op.issued", parents=order, ts=op.issued,
+                        data={"seq": op.seq, "kind": op.kind}, **ids)
+        _events.publish("op.started", ts=now, data={"worker": op.worker}, **ids)
+        if op.service and op.agent.startswith("interrupt:"):
+            _events.publish("interrupt.raised", data={"key": op.agent[len("interrupt:"):]}, **ids)
+
+    def _ended(self, op: "_Op", response, error, ended: float, usage: Dict[str, Any]) -> None:
+        ids = self._ids(op)
+        _events.publish("op.phase", ts=op.started, **ids,
+                        data={"name": "queued", "start": op.issued, "end": op.started})
+        _events.publish("op.phase", ts=ended, **ids,
+                        data={"name": "run", "start": op.started, "end": ended})
+        if op.service and op.agent.startswith("guard:") and isinstance(response, dict):
+            _, agent, phase, _ = (op.agent.split(":", 3) + ["", "", "", ""])[:4]
+            _events.publish("guard.decision", ts=ended, **ids, data={
+                "guard": response.get("guard"), "decision": response.get("decision"),
+                "phase": phase, "agent": agent, "overridden": "overridden" in response})
+        if op.service and op.agent.startswith("interrupt:") and not isinstance(error, RunSuspended):
+            _events.publish("interrupt.resolved", ts=ended, **ids, data={
+                "key": op.agent[len("interrupt:"):], "rejected": error is not None})
+        data = {"state": "failed" if error is not None else "completed",
+                "latency_s": round(ended - op.started, 6)}
+        if error is not None:
+            data["error"] = type(error).__name__
+        if not op.service:
+            data.update({k: usage.get(k, 0) for k in
+                         ("prompt_tokens", "completion_tokens", "llm_calls", "tool_calls")})
+        _events.publish("op.finished", ts=ended, **ids, data=data)
+
     def op_cancelled(self, ticket) -> None:
         """A call issued ahead of time and cancelled before it started (spec 9.5)."""
         run_id, ended = self.run_id, time.time()
@@ -169,6 +230,8 @@ class ProvenanceRecorder:
             parents.append((after_id, "seq"))           # issued after that op returned here
         run_id = self.run_id
         agent_id = None if op.service else agent
+        if _events.active():
+            self._began(op, now, parents)
 
         def job():
             rows: List[tuple] = [("ops", {
@@ -273,6 +336,8 @@ class ProvenanceRecorder:
                  "llm_calls": getattr(call, "llm_calls", 0),
                  "tool_calls": getattr(call, "tool_calls", 0)}
         first = op.first
+        if _events.active():
+            self._ended(op, response, error, ended, usage)
         final = None
         if prepared is not None:
             final = {"retrievals": list(prepared.retrievals), "recalls": list(prepared.recalls),
@@ -312,6 +377,11 @@ class ProvenanceRecorder:
         usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                  "state_usable": usable, "recalled": recalled, "complete": True}
         op = self._open.get(call_id)
+        if _events.active():
+            ids = self._ids(op) if op is not None else {"op_id": call_id}
+            _events.publish("state.stored", data={
+                "usable": usable, "recalled": recalled, "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens}, **ids)
         if op is not None:
             with op.lock:
                 if not op.ended:                         # the turn has not ended: it will use this
@@ -347,9 +417,16 @@ class ProvenanceRecorder:
         elif kind == "tool_call_start":
             op.events.append(("tool", event.timestamp, event.span_id, event.tool_name,
                               event.arguments_preview))
+            if _events.active():
+                _events.publish("tool.call", ts=event.timestamp, **self._ids(op),
+                                data={"name": event.tool_name, "call": event.span_id})
         elif kind == "tool_call_end":
             op.events.append(("tool_end", event.timestamp, event.span_id, event.latency_s,
                               event.is_error, event.result_preview))
+            if _events.active():
+                _events.publish("tool.result", ts=event.timestamp, **self._ids(op), data={
+                    "name": event.tool_name, "call": event.span_id,
+                    "is_error": event.is_error, "latency_s": event.latency_s})
 
     # -- the state snapshot, the one thing taken on the caller's thread (FR-OBS-05) ----------
     def _snapshot(self, workflow) -> Optional[str]:

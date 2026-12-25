@@ -141,6 +141,7 @@ class Hitl:
     pause_before: tuple = ()                      # --pause-before SELECTOR
     pause_after: tuple = ()                       # --pause-after SELECTOR
     pause_on: tuple = ()                          # --pause-on KIND
+    events: Optional[str] = None                  # run --events FILE|-  (JSON lines, live)
 
     def __post_init__(self) -> None:
         self.inputs = dict(self.inputs or {})
@@ -218,6 +219,53 @@ def _stop_hitl() -> None:
     guardrails.configure()
     pauses.configure()
     interrupts.configure_controller(None)
+
+
+def _open_events_target(hitl: Hitl):
+    """Where ``--events`` writes: a file opened now (so a bad path is a usage error before
+    anything runs) or standard output (``-``)."""
+    if not hitl.events:
+        return None
+    if hitl.events == "-":
+        return -1
+    try:
+        return open(hitl.events, "a", encoding="utf-8")
+    except OSError as exc:
+        raise LaunchError(f"--events {hitl.events}: {exc}", 2) from None
+
+
+def _start_events(config: Config, run_id: str, recorder, redactor, target, identity):
+    """Number the events of this run, keep them in the run store, and write them to ``--events``
+    as they happen (redacted).  Returns what :func:`_stop_events` needs."""
+    from motif_ai import events
+    sink = recorder.record_event if (recorder is not None and config.events == "on") else None
+    events.begin_run(run_id, sink)
+    sub = None
+    if target is not None:
+        redact = redactor.redact
+
+        def write(event):
+            line = json.dumps({**event, "data": redact(event["data"])}, default=str) + "\n"
+            if target == -1:
+                os.write(1, line.encode("utf-8"))          # one write: a line is never split
+            else:
+                target.write(line)
+                target.flush()
+        sub = events.subscribe(write)
+    events.publish("run.started", data={"application_id": identity.application_id,
+                                        "trace_id": identity.trace_id})
+    return sub, target
+
+
+def _stop_events(handle, status: str, code: int) -> None:
+    from motif_ai import events
+    events.publish("run.finished", data={"status": status, "exit_code": code})
+    events.end_run()
+    sub, target = handle
+    if sub is not None:
+        sub.close()
+    if target not in (None, -1):
+        target.close()
 
 
 def _unmatched_points(status: str, code: int, error):
@@ -545,6 +593,7 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         raise LaunchError(str(exc)) from None
     config = _with_points(config, hitl)
     _check_hitl(config, hitl, env)
+    events_target = _open_events_target(hitl)
 
     try:
         redactor = build_redactor(config.redact_patterns, env)     # Agent OS may supply it
@@ -589,6 +638,7 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
     signals = _Signals(ctx)
     status, code, error = "completed", 0, None
     fault_file = None
+    event_handle = None
     _current = ctx
     try:
         signals.install()
@@ -603,6 +653,8 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
             nd_state = _start_nondet(config, recorder.journal)
         controller = _start_hitl(config, hitl, recorder.journal if recorder is not None else None,
                                  redactor, env)
+        event_handle = _start_events(config, identity.run_id, recorder, redactor, events_target,
+                                     identity)
         hook = _start_transform(config, root, script, ordering_rule, nondet=nd_state is not None)
         _link_gaps(hook, nd_state)
         store.set_status(identity.run_id, "inprogress")
@@ -627,6 +679,10 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         status, code, error, missed = _unmatched_points(status, code, error)
         if missed:
             log.error("%s", missed)
+        if event_handle is None and events_target not in (None, -1):
+            events_target.close()
+        if event_handle is not None:
+            _stop_events(event_handle, status, code)
         _stop_hitl()
         if recorder is not None:
             recorder.close()
@@ -820,6 +876,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
     hook = None
     state = None
     controller = None
+    event_handle = None
     _current = ctx
     try:
         signals.install()
@@ -836,6 +893,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
             state = _start_nondet(config, nd["journal"], answers=nd["answers"], gates=nd["gates"],
                                   replayer=replayer)
         controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject)
+        event_handle = _start_events(config, identity.run_id, recorder, redactor, None, identity)
         hook = _start_transform(config, ctx.project_root, script, rule, nondet=state is not None)
         _link_gaps(hook, state)
         store.set_status(identity.run_id, "inprogress")
@@ -865,6 +923,8 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         status, code, error, missed = _unmatched_points(*_suspended(controller, status, code, error))
         if missed:
             log.error("%s", missed)
+        if event_handle is not None:
+            _stop_events(event_handle, status, code)
         _stop_hitl()
         if recorder is not None:
             recorder.close()

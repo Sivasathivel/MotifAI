@@ -8,6 +8,8 @@ from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detecto
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
 from motif_ai.core.facts import pin_facts
+from motif_ai import events
+from motif_ai.events import emit
 from motif_ai.core.replay_hook import version_gate
 from motif_ai.core.guardrails import Allow, Block, Escalate, GuardContext, Modify
 from motif_ai.core.interrupts import interrupt, set_interrupt_handler
@@ -119,6 +121,8 @@ __all__ = [
     "WorkflowMCPServer",
     "pin_facts",
     "version_gate",
+    "events",
+    "emit",
     # Guardrails and human-in-the-loop
     "Allow",
     "Block",

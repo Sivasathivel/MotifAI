@@ -32,7 +32,7 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _explain(ns)
     if ns.command == "inspect":
         return _inspect(ns)
-    handler = {"trace": _trace, "graph": _graph, "logs": _logs, "diff": _diff,
+    handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "export": _export}.get(ns.command)
     if handler:
         return handler(ns)
@@ -71,7 +71,8 @@ def _hitl_of(ns, reject_rest: bool = False):
                 approve=tuple(getattr(ns, "approve", ())),
                 pause_before=tuple(getattr(ns, "pause_before", ())),
                 pause_after=tuple(getattr(ns, "pause_after", ())),
-                pause_on=tuple(getattr(ns, "pause_on", ())))
+                pause_on=tuple(getattr(ns, "pause_on", ())),
+                events=getattr(ns, "events", None))
 
 
 def _run(ns, app_args: List[str]) -> int:
@@ -491,6 +492,33 @@ def _logs(ns) -> int:
         source = (views.follow_logs if ns.follow else views.iter_logs)(
             store, row["run_id"], ns.workflow, ns.agent, ns.node)
         lines = (json.dumps(e, default=str) if ns.json else views.log_line(e, t0)
+                 for e in source)
+        try:
+            _write_lines(lines)
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        store.close()
+    return 0
+
+
+def _events(ns) -> int:
+    from motif_ai import events as bus
+    from motif_ai.runtime import views
+    from motif_ai.runtime.runstore import ACTIVE
+    kinds = [k.strip() for k in (ns.kinds or "").split(",") if k.strip()]
+    unknown = sorted(set(kinds) - set(bus.KINDS))
+    if unknown:
+        raise CliError(f"unknown event kind(s): {', '.join(unknown)}; known: {', '.join(bus.KINDS)}")
+    store, row = _open(ns.run)
+    try:
+        if not views.has_events(store, row["run_id"]) and row["status"] not in ACTIVE:
+            raise CliError(f"run {row['run_id']} recorded no events (it ran before the event "
+                           "stream, or with observability.events = off); `logs` shows its ops", 4)
+        t0 = row["started"]
+        source = (views.follow_events if ns.follow else views.iter_events)(
+            store, row["run_id"], kinds or None, ns.workflow, ns.agent, ns.node)
+        lines = (json.dumps(e, default=str) if ns.json else views.event_line(e, t0)
                  for e in source)
         try:
             _write_lines(lines)

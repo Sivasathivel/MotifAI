@@ -53,6 +53,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.providers": ("providers", None, None),
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
+    "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
     "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
@@ -93,6 +94,7 @@ class Config:
     episode_concurrency: str = "on"        # on: the agents of an episode round run together (FR-EPI-01)
     providers: Mapping[str, int] = field(default_factory=dict)   # endpoint -> max_concurrency
     capture: str = "full"
+    events: str = "on"                   # keep the event stream of a run in the store
     redact_patterns: Tuple[str, ...] = ()
     runs_keep: int = 100
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
@@ -139,7 +141,7 @@ class Config:
                 "episode_concurrency": self.episode_concurrency,
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
             },
-            "observability": {"capture": self.capture,
+            "observability": {"capture": self.capture, "events": self.events,
                               "redact_patterns": list(self.redact_patterns)},
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
                      "journal": self.journal, "fsync": self.journal_fsync,
@@ -166,6 +168,7 @@ _FIELD_OF_KEY = {
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
+    "observability.events": "events",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.nondeterminism_cap": "nondeterminism_cap",
     "guardrails.prompt": "gr_prompt", "guardrails.input_guardrails": "gr_input",

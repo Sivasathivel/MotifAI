@@ -37,6 +37,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--parallelism", choices=("on", "off"))
     run.add_argument("--capture", choices=("full", "refs"))
     _hitl_options(run)
+    run.add_argument("--events", metavar="FILE", help="write the run's events (JSON lines, "
+                     "secrets redacted) to FILE as they happen; - for standard output, where they "
+                     "mix with the application's own output")
     run.add_argument("--approve", action="append", default=[], metavar="SELECTOR",
                      help="ask a person before a tool runs: all, effects, TOOL or WF:AGENT:TOOL; "
                           "repeatable")
@@ -174,6 +177,16 @@ def _build_parser() -> argparse.ArgumentParser:
     lgs.add_argument("--follow", "-f", action="store_true",
                      help="keep reading while the run is active")
     lgs.add_argument("--json", action="store_true", help="one JSON object per line")
+
+    evt = sub.add_parser("events", help="the event stream of a run, recorded or live",
+                         description="Events (schema v1) a run recorded: run.*, op.*, tool.*, "
+                                     "state.stored, interrupt.*, guard.decision, custom, gap. "
+                                     "Tokens are live only (run --events, motif_ai.events).")
+    scoped(evt)
+    evt.add_argument("--follow", "-f", action="store_true",
+                     help="keep reading while the run is active")
+    evt.add_argument("--kinds", metavar="K,...", help="only these kinds")
+    evt.add_argument("--json", action="store_true", help="one JSON object per line")
 
     dif = sub.add_parser("diff", help="compare two runs", description="Exit 0 when the runs do "
                          "not differ, 1 when they do (timing is shown, not compared).")
