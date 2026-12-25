@@ -53,6 +53,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.agent_fifo_on_timeout": ("enum", ("warn", "raise"), "MOTIF_AI_AGENT_FIFO_ON_TIMEOUT"),
     "runtime.episode_concurrency": ("enum", ("on", "off"), "MOTIF_AI_EPISODE_CONCURRENCY"),
     "runtime.providers": ("providers", None, None),
+    "runtime.adaptive_providers": ("strs", None, None),
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
@@ -102,6 +103,7 @@ class Config:
     agent_fifo_on_timeout: str = "warn"    # warn: log it and keep waiting; raise: AgentQueueTimeoutError
     episode_concurrency: str = "on"        # on: the agents of an episode round run together (FR-EPI-01)
     providers: Mapping[str, int] = field(default_factory=dict)   # endpoint -> max_concurrency
+    adaptive_providers: Tuple[str, ...] = ()   # endpoints whose limit follows 429/Retry-After (ceiling: max_concurrency)
     capture: str = "full"
     events: str = "on"                   # keep the event stream of a run in the store
     redact_patterns: Tuple[str, ...] = ()
@@ -169,6 +171,7 @@ class Config:
                 "agent_fifo_on_timeout": self.agent_fifo_on_timeout,
                 "episode_concurrency": self.episode_concurrency,
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
+                "adaptive_providers": list(self.adaptive_providers),
             },
             "observability": {"capture": self.capture, "events": self.events,
                               "redact_patterns": list(self.redact_patterns)},
@@ -191,6 +194,7 @@ _FIELD_OF_KEY = {
     "runtime.include": "include", "runtime.exclude": "exclude",
     "runtime.max_inflight": "max_inflight", "runtime.cpu_reserve": "cpu_reserve",
     "runtime.shutdown_grace_s": "shutdown_grace_s", "runtime.providers": "providers",
+    "runtime.adaptive_providers": "adaptive_providers",
     "runtime.vector_slots": "vector_slots", "runtime.vector_wait": "vector_wait", "runtime.vector_timeout_s": "vector_timeout_s", "runtime.cpu_permits": "cpu_permits",
     "runtime.process_workers": "process_workers", "runtime.max_tasks_per_child": "max_tasks_per_child",
     "runtime.tool_loop_lag_warn_s": "tool_loop_lag_warn_s",
@@ -387,6 +391,10 @@ def load_config(start_dir: str, *, config_file: Optional[str] = None,
         merged[key] = _coerce(key, value, "command line", from_text=False)
 
     values = {_FIELD_OF_KEY[key]: value for key, value in merged.items() if key in _FIELD_OF_KEY}
+    lacking = sorted(set(values.get("adaptive_providers", ())) - set(values.get("providers", {})))
+    if lacking:
+        raise ConfigError("runtime.adaptive_providers: no max_concurrency (the ceiling) in "
+                          f"[runtime.providers] for {', '.join(lacking)}")
     keep = agentos_runs_keep(env)
     if keep is not None:                       # Agent OS is authoritative for retention
         values["runs_keep"] = keep

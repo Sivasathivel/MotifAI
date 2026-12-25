@@ -86,7 +86,7 @@ def _apply_limits(config: Config, resources: Resources) -> None:
         configure_executor(model_workers=config.max_inflight, work_workers=config.max_inflight)
     except RuntimeError as exc:
         log.warning("executor size not applied: %s", exc)
-    configure_provider_limits(config.providers)
+    configure_provider_limits(config.providers, config.adaptive_providers)
     if config.providers:
         log.debug("provider limits: %s", dict(config.providers))
     threads, slots, busy = plan(resources, config.cpu_reserve,

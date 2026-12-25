@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Union
 import requests
 
 from motif_ai.core.executor import offload_model
-from motif_ai.core.permits import provider_permit
+from motif_ai.core.permits import provider_feedback, provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError
 
 # Observability is imported lazily-ish to avoid a circular import:
@@ -238,6 +238,13 @@ class LLM:
     # Core HTTP
     # ------------------------------------------------------------------
 
+    def _report(self, resp: requests.Response) -> None:
+        """Tell the provider's limit (when it is adaptive) what the provider answered."""
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int):              # feedback never decides the fate of a request
+            headers = getattr(resp, "headers", None) or {}
+            provider_feedback(self.endpoint, status, headers.get("Retry-After"))
+
     def _post(self, *args: Any, **kwargs: Any) -> Union[str, ToolCallMessage]:
         """:meth:`_send` under the provider's concurrency limit, if one is set."""
         with provider_permit(self.endpoint):
@@ -324,6 +331,7 @@ class LLM:
                 raise last_exc from exc
 
             req_latency = time.time() - req_start
+            self._report(resp)
 
             if resp.ok:
                 break
@@ -499,6 +507,7 @@ class LLM:
                     time.sleep(delay)
                     continue
                 raise
+            self._report(resp)
             if resp.ok:
                 break
             detail = self._extract_error_detail(resp)
