@@ -121,10 +121,6 @@ class Config:
                 spec[key] = list(value)
         return spec
 
-    def hitl_declared(self) -> bool:
-        return bool(self.hitl_approve or self.hitl_pause_before or self.hitl_pause_after
-                    or self.hitl_pause_on)
-
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema": SCHEMA,

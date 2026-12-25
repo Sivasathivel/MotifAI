@@ -184,13 +184,13 @@ def test_inprogress_status_while_running(tmp_path):
     ("error", False, False, False), ("warn", False, False, True),
     ("info", True, False, True), ("all", True, True, True)])
 def test_print_levels(tmp_path, level, expect_info, expect_debug, expect_warn):
-    (tmp_path / "motif-ai.toml").write_text('[hitl]\napprove = ["all"]\n')
     (tmp_path / "app.py").write_text("print('app output')")
-    r = _run(["-m", "motif_ai", "run", "-p", level, str(tmp_path / "app.py")])
+    r = _run(["-m", "motif_ai", "run", "-p", level, "--override-guardrails",   # a run that warns
+              str(tmp_path / "app.py")])
     assert r.stdout == "app output\n"                      # application output untouched
     assert ("INFO: run " in r.stderr) == expect_info
     assert ("DEBUG: effective config" in r.stderr) == expect_debug
-    assert ("WARNING: [hitl]" in r.stderr) == expect_warn
+    assert ("WARNING: --override-guardrails" in r.stderr) == expect_warn
 
 
 def test_print_default_is_quiet_and_flag_validated(tmp_path):

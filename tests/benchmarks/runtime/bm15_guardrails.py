@@ -5,7 +5,8 @@ An agent without memory and an instant model, a ``send`` per operation, with no 
 recorded by a ``ProvenanceRecorder`` with a journal (``recorded``: each guard run is an op, and since
 M6c-2 so is the model call, because a turn that can suspend records it; its cost is in this figure).  The
 cost is, per repetition, the warm p50 with guardrails minus the warm p50 without; the figure is the
-median.  ``none`` also shows what an agent that declares nothing pays (the same as before
+median.  ``unselected`` has launch-declared pause points (M6c-3) that name another agent: what an
+agent no selector names pays.  ``none`` also shows what an agent that declares nothing pays (the same as before
 guardrails existed, within noise).  No gate until a baseline exists (spec 19).
 """
 
@@ -20,7 +21,7 @@ from tests.benchmarks.runtime.models import fixed_latency_llm
 from motif_ai import Allow, AgentNode, Workflow
 
 _counter = [0]
-VARIANTS = ("none", "plain", "recorded")
+VARIANTS = ("none", "plain", "recorded", "unselected")
 
 
 def _allow(ctx):
@@ -43,11 +44,17 @@ def _one_run(variant: str, ops: int, folder: str) -> Dict[str, Any]:
         journal = RunJournal(store.journal_path(tag), tag, "never")
         recorder = ProvenanceRecorder(store, tag, build_redactor(), "full", journal)
         recorder.install()
+    if variant == "unselected":                 # points declared at launch, none for this agent
+        from motif_ai.core import pauses
+        pauses.configure(before=["bm15:Other"], approve=["bm15:Other:tool"])
     wf = Workflow("bm15", memory=None)
     try:
         AgentNode(wf, "A", role="r", llm=fixed_latency_llm(0.0), guardrails=spec)
         latencies = h.time_ops(lambda i: wf.send("A", f"question number {i} about tariffs"), ops)
     finally:
+        if variant == "unselected":
+            from motif_ai.core import pauses
+            pauses.configure()
         wf.close_sync()
         if recorder is not None:
             recorder.close(timeout=60)
@@ -71,7 +78,7 @@ def run(reps: int = 5, quick: bool = False) -> Dict[str, Any]:
     summary: Dict[str, Dict[str, Any]] = {
         "BM-15 send, no guardrail, warm p50": {"value": variants["none"]["warm"]["p50_ms"],
                                                "unit": "ms", "gate": None}}
-    for name in ("plain", "recorded"):
+    for name in ("plain", "recorded", "unselected"):
         diff = [a - b for a, b in zip(variants[name]["warm_p50_ms_per_rep"], base)]
         summary[f"BM-15 two guardrails ({name}) cost p50"] = {"value": h.median(diff), "unit": "ms",
                                                               "gate": None}

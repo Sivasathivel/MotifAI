@@ -67,7 +67,11 @@ def _hitl_of(ns, reject_rest: bool = False):
         except ValueError as exc:
             raise CliError(f"--input {key}: not JSON ({exc}); strings need quotes") from None
     return Hitl(mode=ns.hitl, inputs=inputs, reject_rest=reject_rest,
-                override_guardrails=ns.override_guardrails)
+                override_guardrails=ns.override_guardrails,
+                approve=tuple(getattr(ns, "approve", ())),
+                pause_before=tuple(getattr(ns, "pause_before", ())),
+                pause_after=tuple(getattr(ns, "pause_after", ())),
+                pause_on=tuple(getattr(ns, "pause_on", ())))
 
 
 def _run(ns, app_args: List[str]) -> int:

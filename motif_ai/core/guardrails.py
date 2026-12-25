@@ -171,6 +171,7 @@ class _Guard:
         self.mandatory, self.on_error = mandatory, on_error
         self.external, self.send = external, send
         self._nodes: Dict[Tuple[str, str], Any] = {}
+        self.point: Any = None              # the launch-declared pause this guard stands for
 
     def node(self, agent: str):
         """The service node a run of this guard is recorded under (one per agent)."""
@@ -437,14 +438,31 @@ def _apply(decision: Dict[str, Any], guard: _Guard, agent: str, phase: str, valu
         return value
     if kind == "modify":
         return decision["value"]
+    from motif_ai.core import interrupts, pauses
     if kind == "block":
-        raise GuardBlockedError(decision.get("reason") or "blocked", phase=phase,
-                                guard=guard.label, agent=agent, tool=tool)
-    from motif_ai.core import interrupts
+        if not (pauses.review_blocks() and not guard.mandatory and not decision.get("errored")):
+            raise GuardBlockedError(decision.get("reason") or "blocked", phase=phase,
+                                    guard=guard.label, agent=agent, tool=tool)
+        # --pause-on escalation: a person sees the block and can let it through or change the value
+        n = _turns.take(agent, phase, guard.label)
+        answer = interrupts.interrupt(
+            {"guardrail": guard.label, "phase": phase, "agent": agent, "tool": tool,
+             "value": value, "blocked": decision.get("reason")},
+            key=f"block:{agent}:{phase}:{guard.label}:{n}", workflow=workflow)
+        verdict = interrupts.verdict(answer)
+        if verdict[0] == "reject":
+            raise GuardBlockedError(decision.get("reason") or "blocked", phase=phase,
+                                    guard=guard.label, agent=agent, tool=tool)
+        return verdict[1] if verdict[0] == "edit" else value
     payload = {"guardrail": guard.label, "phase": phase, "agent": agent, "tool": tool,
                "value": value, "escalation": decision.get("payload")}
-    answer = interrupts.interrupt(payload, key=decision.get("key") or f"guardrail:{agent}:{phase}:{guard.label}:{_turns.take(agent, phase, guard.label)}",
-                                  workflow=workflow)
+    key = decision.get("key")
+    if key is None or "{n}" in key:                  # numbered per run, replays included
+        n = _turns.take(agent, phase, guard.label)
+        key = (key or f"guardrail:{agent}:{phase}:{guard.label}:{{n}}").replace("{n}", str(n))
+    if guard.point is not None:
+        pauses.hit(guard.point)
+    answer = interrupts.interrupt(payload, key=key, workflow=workflow)
     verdict = interrupts.verdict(answer)
     if verdict[0] == "reject":
         raise HumanRejectedError(verdict[2] or f"{guard.label} was rejected by a person",

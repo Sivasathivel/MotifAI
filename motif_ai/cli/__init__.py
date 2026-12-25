@@ -37,6 +37,17 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--parallelism", choices=("on", "off"))
     run.add_argument("--capture", choices=("full", "refs"))
     _hitl_options(run)
+    run.add_argument("--approve", action="append", default=[], metavar="SELECTOR",
+                     help="ask a person before a tool runs: all, effects, TOOL or WF:AGENT:TOOL; "
+                          "repeatable")
+    run.add_argument("--pause-before", action="append", default=[], metavar="SELECTOR",
+                     help="pause before an agent turn or service call: *, WF, WF:AGENT or "
+                          "WF:NODE; repeatable")
+    run.add_argument("--pause-after", action="append", default=[], metavar="SELECTOR",
+                     help="pause after one, before its result is used; same selectors")
+    run.add_argument("--pause-on", action="append", default=[], metavar="KIND",
+                     help="escalation: a guardrail block is shown to a person (error and budget "
+                          "are not available yet)")
     run.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}",
                      help="runtime diagnostics on stderr: error, warn (default), info, or all "

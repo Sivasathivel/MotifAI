@@ -55,6 +55,7 @@ from motif_ai.core.agent_fifo import (AgentFifo, acquire_turn, acquire_turn_asyn
 from motif_ai.core.executor import offload, offload_model
 from motif_ai.core import memory as memory_module
 from motif_ai.core import guardrails as _guardrails
+from motif_ai.core import pauses as _pauses
 from motif_ai.core import tool_runtime
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.agent_memory import (
@@ -597,9 +598,11 @@ class Workflow:
 
     def _guard_list(self, state: "AgentState", phase: str):
         agent_declared = getattr(state.agent, "_guardrails", None)
-        if agent_declared is None and self._guardrails is None and not _guardrails.active():
+        if (agent_declared is None and self._guardrails is None and not _guardrails.active()
+                and not _pauses.active()):
             return ()
-        return _guardrails.chain(phase, self._guardrails, agent_declared)
+        return _guardrails.chain(phase, self._guardrails, agent_declared,
+                                 _pauses.for_agent(self.name, state.agent.name))
 
     def _streams(self, state: "AgentState") -> bool:
         """:func:`_streams`, and the agent has no output guardrail (a reply is released only after

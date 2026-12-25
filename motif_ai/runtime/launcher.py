@@ -8,6 +8,7 @@ M1.  The exit status is the application's: ``SystemExit`` code, 1 for an uncaugh
 
 from __future__ import annotations
 
+import dataclasses
 import faulthandler
 import hashlib
 import json
@@ -136,6 +137,10 @@ class Hitl:
     inputs: dict = None                           # --input KEY=JSON, parsed
     reject_rest: bool = False                     # resume: reject the interrupts left unanswered
     override_guardrails: bool = False             # --override-guardrails
+    approve: tuple = ()                           # --approve SELECTOR (repeatable)
+    pause_before: tuple = ()                      # --pause-before SELECTOR
+    pause_after: tuple = ()                       # --pause-after SELECTOR
+    pause_on: tuple = ()                          # --pause-on KIND
 
     def __post_init__(self) -> None:
         self.inputs = dict(self.inputs or {})
@@ -162,19 +167,41 @@ def _compile_guardrails(config: Config, env: Optional[Mapping[str, str]]):
     return guards, prompts
 
 
+def _with_points(config: Config, hitl: Hitl) -> Config:
+    """``config`` with the interrupt points of the command line added to those of the
+    configuration (FR-HITL-06); the run records the union, so a resume applies the same."""
+    def union(have, more):
+        return tuple(dict.fromkeys((*have, *more)))
+    return dataclasses.replace(
+        config, hitl_approve=union(config.hitl_approve, hitl.approve),
+        hitl_pause_before=union(config.hitl_pause_before, hitl.pause_before),
+        hitl_pause_after=union(config.hitl_pause_after, hitl.pause_after),
+        hitl_pause_on=union(config.hitl_pause_on, hitl.pause_on))
+
+
 def _check_hitl(config: Config, hitl: Hitl, env) -> None:
     """Refuse what cannot work before anything is recorded (exit status 2)."""
+    from motif_ai.core import pauses
     if (hitl.mode or config.hitl_mode) == "ui":
         raise LaunchError("--hitl ui needs the developer UI, which is not available yet; use "
                           "interactive or suspend", 2)
     _compile_guardrails(config, env)
+    try:
+        pauses.configure(config.hitl_approve, config.hitl_pause_before, config.hitl_pause_after,
+                         config.hitl_pause_on)
+    except ValueError as exc:
+        raise LaunchError(str(exc), 2) from None
+    finally:
+        pauses.configure()
 
 
 def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=()):
     """Install the application-wide guardrails and what answers interrupts for one run."""
-    from motif_ai.core import guardrails, interrupts
+    from motif_ai.core import guardrails, interrupts, pauses
     from motif_ai.runtime import hitl as hitl_module
     mode = hitl.mode or config.hitl_mode
+    pauses.configure(config.hitl_approve, config.hitl_pause_before, config.hitl_pause_after,
+                     config.hitl_pause_on)
     guards, prompts = _compile_guardrails(config, env)
     guardrails.configure(guards, prompts, hitl.override_guardrails, redactor.redact)
     guardrails.reset_counters()
@@ -187,9 +214,24 @@ def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=()):
 
 
 def _stop_hitl() -> None:
-    from motif_ai.core import guardrails, interrupts
+    from motif_ai.core import guardrails, interrupts, pauses
     guardrails.configure()
+    pauses.configure()
     interrupts.configure_controller(None)
+
+
+def _unmatched_points(status: str, code: int, error):
+    """A pause or approval that never happened in a run that completed is an error: it was asked
+    for and silently did not take place (call before :func:`_stop_hitl`)."""
+    from motif_ai.core import pauses
+    if status != "completed":
+        return status, code, error, None
+    missed = pauses.unmatched()
+    if not missed:
+        return status, code, error, None
+    message = ("declared but never reached in this run: " + ", ".join(repr(p) for p in missed)
+               + " (a selector names a workflow, agent, node or tool by name; check the spelling)")
+    return "failed", 1, {"type": "UnmatchedPausePoint", "message": message, "traceback": ""}, message
 
 
 def _suspended(controller, status: str, code: int, error):
@@ -501,9 +543,8 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
                                    env=env, overrides=overrides)
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
+    config = _with_points(config, hitl)
     _check_hitl(config, hitl, env)
-    if config.hitl_declared():
-        log.warning("[hitl] settings are not supported yet and are ignored")
 
     try:
         redactor = build_redactor(config.redact_patterns, env)     # Agent OS may supply it
@@ -582,8 +623,11 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         set_run_trace(None)
         _reset_limits()
         _stop_nondet(nd_state, store, identity.run_id)
-        _stop_hitl()
         status, code, error = _suspended(controller, status, code, error)
+        status, code, error, missed = _unmatched_points(status, code, error)
+        if missed:
+            log.error("%s", missed)
+        _stop_hitl()
         if recorder is not None:
             recorder.close()
             _note_code(store, identity.run_id, root, script)
@@ -681,6 +725,23 @@ class _Target:
     identity: Identity
 
 
+def _recorded_points(config: Config, source: dict) -> Config:
+    """A replay or resume applies the interrupt points the run was recorded with (those of its
+    command line included), not whatever the command line or the files say now: the ops of the
+    pauses are in the record, and a run without them would diverge."""
+    try:
+        recorded = (json.loads(source.get("config_json") or "{}").get("hitl")) or {}
+    except ValueError:
+        recorded = {}
+    if not recorded:
+        return config
+    return dataclasses.replace(
+        config, hitl_approve=tuple(recorded.get("approve", ())),
+        hitl_pause_before=tuple(recorded.get("pause_before", ())),
+        hitl_pause_after=tuple(recorded.get("pause_after", ())),
+        hitl_pause_on=tuple(recorded.get("pause_on", ())))
+
+
 def _target(source: dict, args: Optional[Sequence[str]], config_file: Optional[str],
             env: Optional[Mapping[str, str]], overrides: Mapping[str, Any]) -> _Target:
     """What a replay or a resume of ``source`` runs: its script and arguments, the configuration
@@ -707,6 +768,7 @@ def _target(source: dict, args: Optional[Sequence[str]], config_file: Optional[s
         redactor = build_redactor(config.redact_patterns, env)
     except ConfigError as exc:
         raise LaunchError(str(exc)) from None
+    config = _recorded_points(config, source)
     identity = make_identity(config.name, script, root, env)
     if identity.application_id != source["application_id"]:
         raise LaunchError(
@@ -800,6 +862,9 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         set_run_trace(None)
         _reset_limits()
         _stop_nondet(state, store, identity.run_id)
+        status, code, error, missed = _unmatched_points(*_suspended(controller, status, code, error))
+        if missed:
+            log.error("%s", missed)
         _stop_hitl()
         if recorder is not None:
             recorder.close()
@@ -809,7 +874,7 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         sys.stdout.flush()
         sys.stderr.flush()
         replayer.cleanup()
-    return _suspended(controller, status, code, error)
+    return status, code, error
 
 
 def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,

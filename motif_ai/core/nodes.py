@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from motif_ai.core.executor import offload
 from motif_ai.core import guardrails as _guardrails
+from motif_ai.core import pauses as _pauses
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
 from motif_ai.core.exceptions import GuardBlockedError, HumanRejectedError, ToolOutcomeUnknownError
@@ -404,7 +405,9 @@ class AgentNode(BaseNode):
         if self.workflow is None or (current_sink() is None and current_replayer() is None):
             return False
         return bool(self._guardrails or getattr(self.workflow, "_guardrails", None)
-                    or _guardrails.active() or self._has_approval())
+                    or _guardrails.active() or self._has_approval()
+                    or (_pauses.active() and _pauses.agent_durable(
+                        self.workflow.name, self.name, bool(self.toolset))))
 
     def _has_approval(self) -> bool:
         return any(entry.get("approval") for entry in self.toolset)
@@ -441,8 +444,17 @@ class AgentNode(BaseNode):
         for config in self.toolset:
             if config.get("name") == owner:
                 marked = config.get("approval", ())
-                return marked == "all" or tool_name in marked or original in marked
-        return False
+                if marked == "all" or tool_name in marked or original in marked:
+                    return True
+        return self._declared_point(tool_name) is not None
+
+    def _declared_point(self, tool_name: str):
+        """The ``--approve`` point (launch-declared) that asks before this tool, if any."""
+        if not _pauses.active() or self.workflow is None:
+            return None
+        return _pauses.approving(self.workflow.name, self.name, tool_name,
+                                 self._tool_original.get(tool_name, tool_name),
+                                 self.tool_has_effects(tool_name))
 
     def _tool_guards(self) -> List[Any]:
         return _guardrails.chain("tool", getattr(self.workflow, "_guardrails", None),
@@ -459,6 +471,9 @@ class AgentNode(BaseNode):
         original = self._tool_original.get(tool_name, tool_name)
         try:
             if self._needs_approval(tool_name):
+                point = self._declared_point(tool_name)
+                if point is not None:
+                    _pauses.hit(point)
                 with self._approval_lock:
                     n = self._approval_count[tool_name] = self._approval_count.get(tool_name, 0) + 1
                 wf = getattr(self.workflow, "workflow_id", "")
@@ -746,6 +761,11 @@ class ServiceNode(BaseNode):
         Under the runtime the call is an op of the run: its inputs, output or error and CPU
         time are recorded (FR-APP-05).  Otherwise this is just the call.
         """
+        if _pauses.active() and self.workflow is not None:
+            return self._paused(workflow, args, kwargs)
+        return self._call(workflow, args, kwargs)
+
+    def _call(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
         replayer = current_replayer()
         if replayer is not None:                # a replay: answered from the record, or live
             answer = replayer.service(workflow, "service", self, args, kwargs)
@@ -777,6 +797,11 @@ class ServiceNode(BaseNode):
     async def execute_async(self, workflow: "Workflow", *args: Any, **kwargs: Any) -> Any:
         """Async variant of :meth:`execute`: a coroutine function is awaited on the event loop,
         any other callable runs in the SDK's worker pool so that it does not block the loop."""
+        if _pauses.active() and self.workflow is not None:
+            return await self._paused_async(workflow, args, kwargs)
+        return await self._call_async(workflow, args, kwargs)
+
+    async def _call_async(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
         replayer = current_replayer()
         if replayer is not None:                # a replay: answered from the record, or live
             # recorded as an async call only when the function is a coroutine function
@@ -810,6 +835,53 @@ class ServiceNode(BaseNode):
             op_end(op, workflow, None, None, None, exc)
             raise
         op_end(op, workflow, result)
+        return result
+
+    # -- launch-declared pauses (--pause-before / --pause-after on a service node) ------------------
+
+    def _pause_ask(self, when: str, workflow: "Workflow", point, body: Dict[str, Any]):
+        from motif_ai.core import interrupts
+        _pauses.hit(point)
+        wf = getattr(self.workflow, "workflow_id", "")
+        n = _pauses.take(f"{when}:{wf}:{self.name}")
+        return interrupts.verdict(interrupts.interrupt(
+            {"pause": when, "selector": point.text, "node": self.name, **body},
+            key=f"pause:{when}:{wf}:{self.name}:{n}", workflow=workflow))
+
+    def _pause_before(self, workflow: "Workflow", args: tuple, kwargs: dict) -> tuple:
+        for point in _pauses.service_points(self.workflow.name, self.name, _pauses.BEFORE):
+            action, value, reason = self._pause_ask(
+                "before", workflow, point, {"arguments": {"args": list(args), "kwargs": kwargs}})
+            if action == "reject":
+                raise HumanRejectedError(reason or f"{self.name} was not allowed to run")
+            if action == "edit":
+                if not (isinstance(value, dict) and isinstance(value.get("args", []), list)
+                        and isinstance(value.get("kwargs", {}), dict)):
+                    raise HumanRejectedError("an edit of a service call needs "
+                                             '{"args": [...], "kwargs": {...}}')
+                args, kwargs = tuple(value.get("args", [])), dict(value.get("kwargs", {}))
+        return args, kwargs
+
+    def _pause_after(self, workflow: "Workflow", result: Any) -> Any:
+        for point in _pauses.service_points(self.workflow.name, self.name, _pauses.AFTER):
+            action, value, reason = self._pause_ask("after", workflow, point, {"result": result})
+            if action == "reject":
+                raise HumanRejectedError(reason or f"the result of {self.name} was rejected")
+            if action == "edit":
+                result = value
+        return result
+
+    def _paused(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
+        args, kwargs = self._pause_before(workflow, args, kwargs)
+        return self._pause_after(workflow, self._call(workflow, args, kwargs))
+
+    async def _paused_async(self, workflow: "Workflow", args: tuple, kwargs: dict) -> Any:
+        # an interrupt waits on a person: off the event loop, like the tool approval
+        if _pauses.service_points(self.workflow.name, self.name, _pauses.BEFORE):
+            args, kwargs = await offload(self._pause_before, workflow, args, kwargs)
+        result = await self._call_async(workflow, args, kwargs)
+        if _pauses.service_points(self.workflow.name, self.name, _pauses.AFTER):
+            result = await offload(self._pause_after, workflow, result)
         return result
 
     def _begin(self, kind: str, workflow: "Workflow", args: tuple, kwargs: dict):
