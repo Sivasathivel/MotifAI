@@ -262,35 +262,34 @@ class ApplicationHook:
                 pass
             self._installed = False
 
-    def run_script(self, script: str) -> None:
-        """Run the entry script as ``__main__``, as ``runpy.run_path`` does, but transformed."""
+    def run_script(self, script: str, run_name: str = "__main__") -> Dict[str, Any]:
+        """Run the entry script as ``run_name`` (``__main__``), as ``runpy.run_path`` does, but
+        transformed; returns the script's namespace."""
         try:
             with open(script, "rb") as handle:
                 data = handle.read()
         except OSError:
-            runpy.run_path(script, run_name="__main__")      # let Python report it
-            return
+            return runpy.run_path(script, run_name=run_name)    # let Python report it
         if not self.selection.matches(script):
-            runpy.run_path(script, run_name="__main__")
-            return
+            return runpy.run_path(script, run_name=run_name)
         try:
             compile(data, script, "exec", dont_inherit=True)  # a script that does not compile
         except (SyntaxError, ValueError):                     # is Python's to report, unchanged
-            runpy.run_path(script, run_name="__main__")
-            return
+            return runpy.run_path(script, run_name=run_name)
         code = self.compiler.code_for(script, data)
-        module = types.ModuleType("__main__")
+        module = types.ModuleType(run_name)
         module.__dict__.update(__file__=script, __cached__=None, __doc__=None, __loader__=None,
                                __package__="", __spec__=None)
-        saved = sys.modules.get("__main__")
-        sys.modules["__main__"] = module
+        saved = sys.modules.get(run_name)
+        sys.modules[run_name] = module
         try:
             exec(code, module.__dict__)
         finally:
             if saved is not None:
-                sys.modules["__main__"] = saved
+                sys.modules[run_name] = saved
             else:
-                sys.modules.pop("__main__", None)
+                sys.modules.pop(run_name, None)
+        return module.__dict__
 
     def summary(self) -> Dict[str, Any]:
         return {**self.compiler.counts, "failed_modules": list(self.compiler.failed),

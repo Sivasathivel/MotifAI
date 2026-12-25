@@ -9,6 +9,9 @@ recorded answer exists.  It returns, in order:
 4. otherwise it writes a ``P`` record (key and raw payload) to the run journal and raises
    ``RunSuspended``: the run ends ``suspended``, exit status 7, and ``resume`` supplies the answer.
 
+``refuse`` (used by ``serve``, which cannot suspend) raises ``InterruptRequired`` at once: the call
+that needed an answer fails and the server stays up.
+
 ``--hitl auto`` (the default) is ``interactive`` on a terminal and ``suspend`` otherwise.  ``ui``
 (answers from ``motif-ai ui``) needs the developer UI and is refused for now.
 """
@@ -24,7 +27,7 @@ from motif_ai.core.exceptions import HumanRejectedError, InterruptRequired
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.runtime import codec
 
-MODES = ("auto", "interactive", "suspend", "ui")
+MODES = ("auto", "interactive", "suspend", "ui", "refuse")
 
 
 def resolve_mode(mode: str) -> str:
@@ -55,6 +58,8 @@ class Controller:
             answered, value = self._ask(key, payload)
             if answered:
                 return value
+        if self.mode == "refuse":                       # `serve`: nobody can answer, nothing may hang
+            raise InterruptRequired(key, payload)
         return self._suspend(key, payload)
 
     def _ask(self, key: str, payload: Any):

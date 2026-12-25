@@ -33,7 +33,7 @@ def dispatch(ns, app_args: List[str]) -> int:
     if ns.command == "inspect":
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
-               "ps": _ps, "stop": _stop, "validate": _validate, "bench": _bench,
+               "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
                "export": _export}.get(ns.command)
     if handler:
         return handler(ns)
@@ -548,6 +548,28 @@ def _stop(ns) -> int:
     print(f"{PROG}: run {row['run_id']}: process {result['pid']} is still running after "
           f"{result['signal']}; use --force to kill it", file=sys.stderr)
     return 1
+
+
+def _serve(ns) -> int:
+    from motif_ai.runtime import serve
+    from motif_ai.runtime.launcher import LaunchError
+    token = None
+    if ns.token_env:
+        token = os.environ.get(ns.token_env)
+        if not token:
+            raise CliError(f"--token-env {ns.token_env}: the variable is not set or is empty")
+    options = serve.Options(attr=ns.workflow, transport=ns.transport, host=ns.host, port=ns.port,
+                            token=token, ready_file=ns.ready_file, max_sessions=ns.max_sessions,
+                            idle_s=ns.session_idle_s, max_message=ns.max_message_bytes,
+                            max_ops=ns.max_ops)
+    try:
+        serve.prepare(options)
+        return serve.serve_application(ns.path, options, config_file=ns.config,
+                                       print_level=ns.print_level)
+    except serve.ServeError as exc:
+        raise CliError(str(exc), exc.code) from None
+    except LaunchError as exc:
+        raise CliError(str(exc), exc.code) from None
 
 
 def _validate(ns) -> int:

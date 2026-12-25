@@ -208,6 +208,36 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="how long to wait for the process to end (default: the run's "
                           "shutdown_grace_s plus 5)")
 
+    srv = sub.add_parser("serve", help="serve a workflow as an MCP service, one conversation per "
+                         "client session",
+                         description="Loads PATH (it is not run as __main__) and serves what "
+                                     "--workflow names: a function make(session) that returns "
+                                     "Workflow(..., instance=session), or a Workflow (one "
+                                     "conversation for every client). The server is one run: "
+                                     "ops of every session are recorded in it. SSE on an address "
+                                     "other than loopback needs a token (--token-env). Exit 0 "
+                                     "stopped by signal after draining, 143 calls cancelled after "
+                                     "the grace period, 2 usage or configuration, 6 policy.")
+    srv.add_argument("path", metavar="PATH")
+    srv.add_argument("--workflow", required=True, metavar="ATTR",
+                     help="name defined by the script: make(session) -> Workflow, or a Workflow")
+    srv.add_argument("--transport", choices=("stdio", "sse"), default="sse")
+    srv.add_argument("--host", default="127.0.0.1")
+    srv.add_argument("--port", type=int, default=8000, help="0 picks a free port (see the ready line)")
+    srv.add_argument("--token-env", metavar="VAR", help="environment variable holding the access "
+                     "token (never on the command line); MOTIF_MCP_TOKEN is used when unset")
+    srv.add_argument("--ready-file", metavar="FILE", help="write the ready line here (atomically) "
+                     "once the server is listening")
+    srv.add_argument("--max-sessions", type=int, default=64, metavar="N")
+    srv.add_argument("--session-idle-s", type=float, default=900.0, metavar="SECONDS")
+    srv.add_argument("--max-message-bytes", type=int, default=1 << 20, metavar="BYTES")
+    srv.add_argument("--max-ops", type=int, metavar="N", help="stop cleanly (drain, exit 0) after N "
+                     "ops are recorded, so a supervisor restarts the server: bounds the run's "
+                     "rows and a policy budget (internal ops such as guards count)")
+    srv.add_argument("--config", metavar="FILE")
+    srv.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
+                     default="warn", metavar="{info,all,warn,error}")
+
     val = sub.add_parser("validate", help="static checks of an application and its configuration",
                          description="Imports and runs nothing. Exit 0 ok, 1 errors found (or "
                                      "warnings with --strict), 2 usage.")

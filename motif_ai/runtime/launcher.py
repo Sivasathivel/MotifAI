@@ -652,8 +652,12 @@ def run_application(script: str, args: Sequence[str] = (), *,
                     config_file: Optional[str] = None,
                     overrides: Optional[Mapping[str, Any]] = None,
                     env: Optional[Mapping[str, str]] = None,
-                    print_level: str = DEFAULT_PRINT, hitl: Optional[Hitl] = None) -> int:
-    """Run ``script`` under the runtime and return its exit status.
+                    print_level: str = DEFAULT_PRINT, hitl: Optional[Hitl] = None,
+                    entry: Any = None) -> int:
+    """Run ``script`` under the runtime and return its exit status.  ``entry`` (``serve``) replaces
+    running the script as ``__main__``: ``entry.check(config)`` may refuse a configuration and
+    ``entry(ctx, load)`` runs, where ``load(name)`` runs the script as module ``name`` and returns
+    its namespace.
 
     Raises ``LaunchError`` (status 2) when the script or configuration is unusable.
     ``print_level`` (error | warn | info | all) sets how much of the runtime's own diagnostics
@@ -661,10 +665,10 @@ def run_application(script: str, args: Sequence[str] = (), *,
     if print_level not in PRINT_LEVELS:
         raise LaunchError(f"--print must be one of {', '.join(PRINT_LEVELS)}")
     with _Printing(print_level):
-        return _run_application(script, args, config_file, overrides, env, hitl or Hitl())
+        return _run_application(script, args, config_file, overrides, env, hitl or Hitl(), entry)
 
 
-def _run_application(script, args, config_file, overrides, env, hitl) -> int:
+def _run_application(script, args, config_file, overrides, env, hitl, entry=None) -> int:
     global _current
     script = os.path.abspath(script)
     if not os.path.isfile(script):
@@ -681,6 +685,8 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         raise LaunchError(str(exc)) from None
     config = _with_points(config, hitl)
     _check_hitl(config, hitl, env)
+    if entry is not None:
+        entry.check(config)
     events_target = _open_events_target(hitl)
 
     try:
@@ -748,7 +754,10 @@ def _run_application(script, args, config_file, overrides, env, hitl) -> int:
         _link_gaps(hook, nd_state)
         store.set_status(identity.run_id, "inprogress")
         log.info("application started")
-        if hook is not None:
+        if entry is not None:
+            entry(ctx, (lambda name: hook.run_script(script, name)) if hook is not None
+                  else (lambda name: runpy.run_path(script, run_name=name)))
+        elif hook is not None:
             hook.run_script(script)
         else:
             runpy.run_path(script, run_name="__main__")
@@ -1028,8 +1037,21 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
     return status, code, error
 
 
+def _refuse_served(source: dict, what: str) -> None:
+    """A ``serve`` run took its inputs from clients, not from the script: there is nothing to
+    replay or resume (recorded, deferred: replaying client-driven runs needs recorded requests)."""
+    try:
+        served = (json.loads(source.get("config_json") or "{}")).get("served")
+    except ValueError:
+        served = None
+    if served:
+        raise LaunchError(f"run {source['run_id']} was a 'motif-ai serve' run: its inputs came from "
+                          f"clients, so it cannot be {what}", 4)
+
+
 def _replay_in(store, source, args, config_file, force, allow_network, keep_fork, env, plan,
                version, rp, uuid7) -> ReplayResult:
+    _refuse_served(source, "replayed")
     target = _target(source, args, config_file, env, {"runtime.parallelism": "off"})
     script, args, code_hash = target.script, target.args, target.code_hash
     config, root, redactor, identity = target.config, target.root, target.redactor, target.identity
@@ -1164,6 +1186,7 @@ def resume_application(run_prefix: str, args: Optional[Sequence[str]] = None, *,
 
 def _resume_in(store, source, args, config_file, force, from_divergence, retry_effects,
                parallelism, env, hitl) -> ReplayResult:
+    _refuse_served(source, "resumed")
     from motif_ai import __version__
     from motif_ai.runtime import replay as rp
     from motif_ai.runtime.identity import uuid7
