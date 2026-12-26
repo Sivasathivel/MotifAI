@@ -34,6 +34,7 @@ from motif_ai.core.exceptions import (
     GuardBlockedError, HumanRejectedError, InterruptRequired, PolicyViolationError,
     IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
+from motif_ai.core.providers.base import check_meta
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_add_cpu, op_begin, op_end, op_service_inputs, service_scope,
     mark_returned, tool_io)
@@ -72,19 +73,25 @@ def _model_payload(step: int, messages: List[Message], tools: Any) -> Dict[str, 
 
 
 def _encode_reply(reply: Any) -> Dict[str, Any]:
+    meta = check_meta(getattr(reply, "meta", None))      # which model answered (a backend may add its own)
     if isinstance(reply, ToolCallMessage):
-        return {"kind": "tools", "role": reply.role, "content": reply.content,
-                "calls": [[c.tool_call_id, c.tool_name, c.arguments] for c in reply.tool_calls]}
-    return {"kind": "message", "role": reply.role, "content": reply.content,
-            "tool_call_id": getattr(reply, "tool_call_id", None)}
+        out = {"kind": "tools", "role": reply.role, "content": reply.content,
+               "calls": [[c.tool_call_id, c.tool_name, c.arguments] for c in reply.tool_calls]}
+    else:
+        out = {"kind": "message", "role": reply.role, "content": reply.content,
+               "tool_call_id": getattr(reply, "tool_call_id", None)}
+    if meta:
+        out["meta"] = meta
+    return out
 
 
 def _decode_reply(data: Dict[str, Any]) -> Any:
     if data.get("kind") == "tools":
         from motif_ai.core.llm import ToolCallRequest
         return ToolCallMessage(role=data["role"], content=data["content"], tool_calls=[
-            ToolCallRequest(i, n, a) for i, n, a in data["calls"]])
-    return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"))
+            ToolCallRequest(i, n, a) for i, n, a in data["calls"]], meta=data.get("meta"))
+    return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"),
+                   meta=data.get("meta"))
 
 
 class BaseNode:

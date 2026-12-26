@@ -1,0 +1,116 @@
+"""OpenAI Chat Completions (and every server that speaks it: vLLM, Ollama, Azure's v1 route...).
+
+The default provider: it reproduces what ``LLM`` has always sent and read.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
+
+from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, current_structured)
+
+
+def _response_format() -> Optional[Dict[str, Any]]:
+    want = current_structured()
+    if want is None:
+        return None
+    return {"type": "json_schema",
+            "json_schema": {"name": want.name, "schema": want.schema, "strict": False}}
+
+
+class OpenAIChat(Provider):
+    name = "openai"
+
+    def url(self, llm: Any) -> str:
+        return f"{llm.endpoint}/v1/chat/completions"
+
+    def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
+                      kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
+        if stream:
+            payload: Dict[str, Any] = {"model": llm.model, "messages": messages, "stream": True,
+                                       **kwargs}
+            if llm._wants_stream_usage():
+                payload.setdefault("stream_options", {"include_usage": True})
+        else:
+            payload = {"model": llm.model, "messages": messages}
+            payload.update({k: v for k, v in kwargs.items() if not k.startswith("_")})
+            if tools:
+                payload["tools"] = llm._serialize_tools(tools)
+        fmt = _response_format()
+        if fmt is not None:
+            payload.setdefault("response_format", fmt)
+        return payload
+
+    def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
+        from motif_ai.core.llm import ToolCallRequest
+        choice = body["choices"][0]
+        msg = choice["message"]
+        usage = body.get("usage") or {}
+        reply = Reply(
+            text=msg.get("content") or "",
+            finish_reason=choice.get("finish_reason") or "",
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            meta=_meta(self.name, llm, body, headers))
+        if reply.finish_reason == "tool_calls":
+            reply.tool_calls = [
+                ToolCallRequest(tool_call_id=tc["id"], tool_name=tc["function"]["name"],
+                                arguments=json.loads(tc["function"]["arguments"]))
+                for tc in msg.get("tool_calls", [])]
+        elif msg.get("content") is None:
+            reply.text = None                                  # type: ignore[assignment]
+        return reply
+
+    def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
+                     ) -> Generator[str, None, StreamEnd]:
+        end = StreamEnd()
+        for raw_line in lines:
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:].strip()
+            if data_str == "[DONE]":
+                end.complete = True
+                break
+            try:
+                chunk = json.loads(data_str)
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    raise IncompleteReplyError(
+                        f"The server reported an error mid-stream: {chunk['error']}",
+                        endpoint=llm.endpoint, model=llm.model)
+                usage = chunk.get("usage") if isinstance(chunk, dict) else None
+                if usage:
+                    end.prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    end.completion_tokens = int(usage.get("completion_tokens") or 0)
+                if isinstance(chunk, dict) and chunk.get("model") and "model" not in end.meta:
+                    end.meta["model"] = chunk["model"]
+                choice = chunk["choices"][0]
+                text = choice.get("delta", {}).get("content")
+                if text:
+                    yield text
+                end.reason = choice.get("finish_reason") or end.reason
+                if end.reason in self.cut_reasons:
+                    return end
+                if end.reason:
+                    end.complete = True
+            except (json.JSONDecodeError, KeyError, IndexError):
+                continue
+        return end
+
+
+def _meta(provider: str, llm: Any, body: Mapping[str, Any], headers: Mapping[str, str]) -> Dict[str, Any]:
+    """Which model answered, as the server says (not only as asked), and the request id."""
+    meta: Dict[str, Any] = {"provider": provider}
+    if body.get("model"):
+        meta["model"] = body["model"]
+    elif llm.model:
+        meta["model"] = llm.model
+    if body.get("id"):
+        meta["id"] = body["id"]
+    request_id = headers.get("x-request-id") if headers else None
+    if isinstance(request_id, str) and request_id:
+        meta["request_id"] = request_id
+    return meta

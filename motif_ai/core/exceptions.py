@@ -257,6 +257,16 @@ class PoisonTurnError(WorkflowError):
     """
 
 
+class StructuredOutputError(LLMError):
+    """``send(..., schema=...)``: the reply was not an object of the schema, also after the one
+    repair attempt.  ``reply`` is the last reply and ``errors`` what was wrong with it."""
+
+    def __init__(self, message: str, reply: str = "", errors: str = "") -> None:
+        super().__init__(message)
+        self.reply = reply
+        self.errors = errors
+
+
 class WorkerCrashedError(WorkflowError):
     """The worker process running a ``cpu_bound`` service call died before it answered.
 

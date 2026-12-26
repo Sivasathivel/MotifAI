@@ -1,0 +1,13 @@
+"""Model providers (FR-PRV-01) and the contracts for bringing your own (see ``base``)."""
+from motif_ai.core.providers.base import (LLMBackend, Provider, Reply, StreamEnd, StructuredRequest,
+                                          check_meta, current_structured, get_provider,
+                                          provider_names, register_provider, structured_scope)
+from motif_ai.core.providers.openai_chat import OpenAIChat
+from motif_ai.core.providers.openai_responses import OpenAIResponses
+
+register_provider("openai", OpenAIChat)
+register_provider("openai-responses", OpenAIResponses)
+
+__all__ = ["LLMBackend", "Provider", "Reply", "StreamEnd", "StructuredRequest", "check_meta",
+           "current_structured", "get_provider", "provider_names", "register_provider",
+           "structured_scope", "OpenAIChat", "OpenAIResponses"]

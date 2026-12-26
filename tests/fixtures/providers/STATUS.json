@@ -1,0 +1,11 @@
+{
+ "openai_chat_incomplete.json": "recorded",
+ "openai_chat_stream.sse": "recorded",
+ "openai_chat_text.json": "recorded",
+ "openai_chat_tools.json": "recorded",
+ "openai_responses_incomplete.json": "recorded",
+ "openai_responses_stream.sse": "recorded",
+ "openai_responses_stream_incomplete.sse": "recorded",
+ "openai_responses_text.json": "recorded",
+ "openai_responses_tools.json": "recorded"
+}

@@ -1,0 +1,184 @@
+"""The contracts behind a model call (FR-PRV-01, M7b): what a backend is, and what an HTTP provider
+adapter has to say.
+
+Two ways to bring a model:
+
+* ``Provider`` -- an HTTP-shaped endpoint.  The adapter only says how a request looks and how a reply
+  is read; ``LLM`` keeps everything else (retries, 429 / ``Retry-After``, provider permits and
+  adaptive limits, observability events, ``IncompleteReplyError``), so every adapter gets the same
+  hardening.  Register it with :func:`register_provider` and use ``LLM(provider="name", ...)``.
+* ``LLMBackend`` -- anything else (an in-process model, gRPC, a local runtime): implement this surface
+  directly.  ``CustomLLM`` is a minimal text-only one.
+
+Registration is explicit.  There is no discovery of installed packages: a package that is merely
+installed must not change which code receives prompts and API keys.
+
+``Reply.meta`` is a free-form dict about the answer (provider, model, request id and, for a trained
+model, ``model_version`` / a checkpoint id / an opaque ``attestation``).  It is recorded with the op
+(capped at ``META_LIMIT_BYTES``: a larger one is an error naming the key, never a silent drop).
+"""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import json
+from dataclasses import dataclass, field
+from typing import (Any, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Type, Union,
+                    runtime_checkable)
+
+from motif_ai.core.exceptions import LLMError
+
+META_LIMIT_BYTES = 64 * 1024
+
+
+def check_meta(meta: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """``meta`` as a dict, or ``LLMError`` naming the key that is not JSON or makes it too large."""
+    if not meta:
+        return {}
+    total = 0
+    for key, value in meta.items():
+        try:
+            size = len(json.dumps(value))
+        except (TypeError, ValueError) as exc:
+            raise LLMError(f"reply meta[{key!r}] is not JSON-serialisable: {exc}") from exc
+        total += size + len(str(key))
+        if total > META_LIMIT_BYTES:
+            raise LLMError(f"reply meta is over {META_LIMIT_BYTES} bytes at key {key!r}; "
+                           "keep large data out of meta")
+    return dict(meta)
+
+
+@dataclass
+class Reply:
+    """A reply as a provider adapter read it."""
+
+    text: str = ""
+    tool_calls: List[Any] = field(default_factory=list)       # ToolCallRequest
+    finish_reason: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class StreamEnd:
+    """What a stream said at its end (the return value of ``Provider.parse_stream``)."""
+
+    reason: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    complete: bool = False
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+
+class Provider:
+    """An HTTP provider adapter.  Subclass, set ``name``, override what differs, register."""
+
+    name = ""
+    #: finish reasons that mean the server cut the reply short (``IncompleteReplyError``)
+    cut_reasons = ("length", "content_filter")
+
+    def url(self, llm: Any) -> str:
+        raise NotImplementedError
+
+    def headers(self, llm: Any) -> Dict[str, str]:
+        """Content type, authentication and the extra headers of the LLM."""
+        hdrs: Dict[str, str] = {"Content-Type": "application/json"}
+        if llm.api_key:
+            hdrs["Authorization"] = f"Bearer {llm.api_key}"
+        hdrs.update(llm._extra_headers)
+        return hdrs
+
+    def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
+                      kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
+        """The JSON body.  ``messages`` are in the SDK's canonical (OpenAI-style) wire form."""
+        raise NotImplementedError
+
+    def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
+        raise NotImplementedError
+
+    def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
+                     ) -> Generator[str, None, StreamEnd]:
+        """Yield text deltas; return a :class:`StreamEnd`.  Raise ``IncompleteReplyError`` for an
+        error the server reported inside the stream."""
+        raise NotImplementedError
+        yield ""                                                         # pragma: no cover
+
+
+@runtime_checkable
+class LLMBackend(Protocol):
+    """The surface the SDK calls a model through (any object with it can be an agent's ``llm``)."""
+
+    supports_streaming: bool
+
+    def chat(self, messages: List[Any], tools: Optional[list] = None, **kwargs: Any) -> Any: ...
+
+    async def chat_async(self, messages: List[Any], tools: Optional[list] = None,
+                         **kwargs: Any) -> Any: ...
+
+    def generate(self, prompt: str, context: Optional[List[Any]] = None, **kwargs: Any) -> str: ...
+
+    def stream(self, prompt: str, context: Optional[List[Any]] = None,
+               **kwargs: Any) -> Generator[str, None, None]: ...
+
+    def stream_chat(self, messages: List[Any], **kwargs: Any) -> Generator[str, None, None]: ...
+
+
+_registry: Dict[str, Provider] = {}
+
+
+def register_provider(name: str, provider: Union[Provider, Type[Provider]], *,
+                      replace: bool = False) -> None:
+    """Make ``LLM(provider=name)`` use ``provider`` (an instance, or a class that is built without
+    arguments).  Registering a name twice is an error unless ``replace=True``."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("a provider needs a name")
+    instance = provider() if isinstance(provider, type) else provider
+    if not isinstance(instance, Provider):
+        raise TypeError(f"{name!r}: a provider must be a motif_ai Provider, got {type(instance).__name__}")
+    if name in _registry and not replace:
+        raise ValueError(f"provider {name!r} is already registered (replace=True to replace it)")
+    _registry[name] = instance
+
+
+def get_provider(name: str) -> Provider:
+    try:
+        return _registry[name]
+    except KeyError:
+        raise ValueError(f"unknown provider {name!r}; known: {', '.join(sorted(_registry))}") from None
+
+
+def provider_names() -> List[str]:
+    return sorted(_registry)
+
+
+# -- structured output (FR-PRV-02): what the turn in progress asks of the model ---------------------
+
+@dataclass(frozen=True)
+class StructuredRequest:
+    """``name`` and ``schema`` (JSON Schema) of the object the reply must be; ``with_state`` when the
+    agent has memory, so the state block goes in the reserved ``_motif_state`` key."""
+
+    name: str
+    schema: Dict[str, Any]
+    with_state: bool = False
+
+
+STATE_KEY = "_motif_state"
+
+_structured: "contextvars.ContextVar[Optional[StructuredRequest]]" = contextvars.ContextVar(
+    "motif_structured_request", default=None)
+
+
+def current_structured() -> Optional[StructuredRequest]:
+    """The structured-output request of the turn this code runs in, or ``None``."""
+    return _structured.get()
+
+
+@contextlib.contextmanager
+def structured_scope(request: Optional[StructuredRequest]):
+    token = _structured.set(request)
+    try:
+        yield
+    finally:
+        _structured.reset(token)

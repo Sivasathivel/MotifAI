@@ -23,6 +23,7 @@ import requests
 from motif_ai.core.executor import offload_model
 from motif_ai.core.permits import provider_feedback, provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.providers.base import Provider, check_meta, get_provider, current_structured
 
 # Observability is imported lazily-ish to avoid a circular import:
 # observability.py does not import llm.py, so this is safe.
@@ -59,6 +60,32 @@ class Message:
     call_id: Optional[str] = None
     #: On an assistant message that asked for tools: what it asked for.
     tool_calls: Optional[List["ToolCallRequest"]] = None
+    #: About the answer (provider, model, request id; a trained model's version): free-form, recorded
+    #: with the op.  Not part of equality.
+    meta: Optional[Dict[str, Any]] = field(default=None, compare=False)
+    #: ``send(..., schema=...)``: the validated object.  Not part of equality.
+    parsed: Any = field(default=None, compare=False)
+
+
+def _with_state_block(text: str) -> str:
+    """A structured reply of an agent with memory carries its state in the reserved key; hand the
+    memory what it reads (a ``<motif_state>`` block) and leave the object without the key."""
+    want = current_structured()
+    if want is None or not want.with_state or not text:
+        return text
+    from motif_ai.core.providers.structured import move_state_to_block
+    return move_state_to_block(text)
+
+
+class ReplyText(str):
+    """The text of a reply, with the ``meta`` of the answer.  A plain ``str`` in every other way."""
+
+    meta: Dict[str, Any]
+
+    def __new__(cls, text: str, meta: Optional[Dict[str, Any]] = None) -> "ReplyText":
+        obj = super().__new__(cls, text)
+        obj.meta = meta or {}
+        return obj
 
 
 def _wire(message: Message) -> Dict[str, Any]:
@@ -99,6 +126,7 @@ class ToolCallMessage:
     role: str
     tool_calls: List[ToolCallRequest] = field(default_factory=list)
     content: str = ""
+    meta: Optional[Dict[str, Any]] = field(default=None, compare=False)
 
 
 class LLM:
@@ -129,14 +157,17 @@ class LLM:
         retry_base_delay: float = 1.0,
         observability: Optional[ObservabilityHook] = None,
         stream_usage: Optional[bool] = None,
+        provider: Union[str, Provider, None] = None,
         **kwargs: Any,
     ) -> None:
+        #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
+        self.provider: Provider = provider if isinstance(provider, Provider) else get_provider(provider or "openai")
         self.api_key = api_key
         # Normalise: strip any /v1 or /v1/chat/completions suffix that users
         # may accidentally include so _post() never produces a double /v1 path.
         if endpoint:
             endpoint = endpoint.rstrip("/")
-            for suffix in ("/v1/chat/completions", "/v1"):
+            for suffix in ("/v1/chat/completions", "/v1/responses", "/v1"):
                 if endpoint.endswith(suffix):
                     endpoint = endpoint[: -len(suffix)]
                     break
@@ -272,18 +303,9 @@ class LLM:
         when the model's ``finish_reason`` is ``"tool_calls"``.
         """
         hooks, _trace_id, _span_id, call = self._hooks(_trace_id, _span_id)
-        payload: Dict[str, Any] = {"model": self.model, "messages": messages}
-        # strip internal kwargs before forwarding to API
-        payload.update({k: v for k, v in kwargs.items()
-                        if not k.startswith("_")})
-        if tools:
-            payload["tools"] = self._serialize_tools(tools)
-        hdrs: Dict[str, str] = {"Content-Type": "application/json"}
-        if self.api_key:
-            hdrs["Authorization"] = f"Bearer {self.api_key}"
-        hdrs.update(self._extra_headers)
-
-        url = f"{self.endpoint}/v1/chat/completions"
+        payload = self.provider.build_request(self, messages, tools, kwargs)
+        hdrs = self.provider.headers(self)
+        url = self.provider.url(self)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
 
@@ -360,13 +382,9 @@ class LLM:
             # Exhausted all retries on a retryable error.
             raise last_exc
 
-        body = resp.json()
-        choice = body["choices"][0]
-        msg = choice["message"]
-        reason = choice.get("finish_reason")
-        usage = body.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
+        reply = self.provider.parse_reply(self, resp.json(), getattr(resp, "headers", None) or {})
+        reason = reply.finish_reason
+        prompt_tokens, completion_tokens = reply.prompt_tokens, reply.completion_tokens
         if call is not None:
             call.add_usage(prompt_tokens, completion_tokens)
         if hooks:
@@ -375,25 +393,17 @@ class LLM:
                 attempt=attempt, status_code=resp.status_code, latency_s=req_latency,
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                 finish_reason=reason or ""))
-        if reason in ("length", "content_filter"):
+        if reason in self.provider.cut_reasons:
             raise IncompleteReplyError(
-                f"The server cut the reply short ({reason})", partial=msg.get("content") or "",
+                f"The server cut the reply short ({reason})", partial=reply.text or "",
                 reason=reason, endpoint=url, model=model_name)
-        if choice.get("finish_reason") == "tool_calls":
-            tool_calls = [
-                ToolCallRequest(
-                    tool_call_id=tc["id"],
-                    tool_name=tc["function"]["name"],
-                    arguments=json.loads(tc["function"]["arguments"]),
-                )
-                for tc in msg.get("tool_calls", [])
-            ]
-            return ToolCallMessage(
-                role="assistant",
-                tool_calls=tool_calls,
-                content=msg.get("content") or "",
-            )
-        return msg["content"]
+        meta = check_meta(reply.meta)
+        if reply.tool_calls:
+            return ToolCallMessage(role="assistant", tool_calls=reply.tool_calls,
+                                   content=reply.text or "", meta=meta)
+        if reply.text is None:
+            return None                                   # type: ignore[return-value]
+        return ReplyText(_with_state_block(reply.text), meta)
 
     def generate(
         self,
@@ -468,20 +478,9 @@ class LLM:
         self, messages: List[Dict[str, Any]], **kwargs: Any
     ) -> Generator[str, None, None]:
         hooks, trace_id, span_id, call = self._hooks("", "")
-        payload: Dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-            **kwargs,
-        }
-        if self._wants_stream_usage():
-            payload.setdefault("stream_options", {"include_usage": True})
-        hdrs: Dict[str, str] = {"Content-Type": "application/json"}
-        if self.api_key:
-            hdrs["Authorization"] = f"Bearer {self.api_key}"
-        hdrs.update(self._extra_headers)
-
-        url = f"{self.endpoint}/v1/chat/completions"
+        payload = self.provider.build_request(self, messages, None, kwargs, stream=True)
+        hdrs = self.provider.headers(self)
+        url = self.provider.url(self)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
         resp = None
@@ -529,7 +528,6 @@ class LLM:
         else:
             raise last_exc
 
-        complete = False
         first_text: Optional[float] = None
         reason = ""
         prompt_tokens = completion_tokens = 0
@@ -545,43 +543,26 @@ class LLM:
                     finish_reason=reason, stream=True,
                     ttft_s=(first_text - started) if first_text else 0.0))
 
+        end = None
         with resp:
-            for raw_line in resp.iter_lines():
-                if not raw_line:
-                    continue
-                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-                if line.startswith("data: "):
-                    data_str = line[6:].strip()
-                    if data_str == "[DONE]":
-                        complete = True
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                        if isinstance(chunk, dict) and chunk.get("error"):
-                            raise IncompleteReplyError(
-                                f"The server reported an error mid-stream: {chunk['error']}",
-                                endpoint=url, model=self.model)
-                        usage = chunk.get("usage") if isinstance(chunk, dict) else None
-                        if usage:
-                            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                            completion_tokens = int(usage.get("completion_tokens") or 0)
-                        choice = chunk["choices"][0]
-                        text = choice.get("delta", {}).get("content")
-                        if text:
-                            if first_text is None:
-                                first_text = time.time()
-                            yield text
-                        reason = choice.get("finish_reason") or reason
-                        if reason in ("length", "content_filter"):
-                            finished()
-                            raise IncompleteReplyError(
-                                f"The server cut the reply short ({reason})", reason=reason,
-                                endpoint=url, model=self.model)
-                        if reason:
-                            complete = True
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
-        if not complete:
+            parsed = self.provider.parse_stream(self, resp.iter_lines())
+            while True:
+                try:
+                    text = next(parsed)
+                except StopIteration as stop:
+                    end = stop.value
+                    break
+                if first_text is None:
+                    first_text = time.time()
+                yield text
+        reason = end.reason
+        prompt_tokens, completion_tokens = end.prompt_tokens, end.completion_tokens
+        if reason in self.provider.cut_reasons:
+            finished()
+            raise IncompleteReplyError(
+                f"The server cut the reply short ({reason})", reason=reason,
+                endpoint=url, model=self.model)
+        if not end.complete:
             raise IncompleteReplyError(
                 "The stream closed before the reply was finished", endpoint=url, model=self.model)
         finished()
@@ -610,7 +591,7 @@ class LLM:
         result = self._post(payload_messages, tools=tools, **kwargs)
         if isinstance(result, ToolCallMessage):
             return result
-        return Message(role="assistant", content=result)
+        return Message(role="assistant", content=result, meta=getattr(result, "meta", None) or None)
 
     async def chat_async(
         self,

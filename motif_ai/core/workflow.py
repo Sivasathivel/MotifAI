@@ -69,6 +69,9 @@ from motif_ai.core.agent_memory import (
 )
 from motif_ai.core.context import next_episode_tag
 from motif_ai.core import instances as _instances
+from motif_ai.core.providers import structured as _structured
+from motif_ai.core.providers.base import current_structured, structured_scope as _structured_scope
+from motif_ai.core.exceptions import StructuredOutputError as _StructuredOutputError
 from motif_ai.core.replay_hook import Live, current_replayer
 from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
@@ -657,6 +660,7 @@ class Workflow:
         _parent_span_id: str = "",
         *,
         refs: Optional[Sequence[Any]] = None,
+        schema: Any = None,
     ) -> Message:
         """Send a message to a named agent and return the reply.
 
@@ -673,7 +677,15 @@ class Workflow:
             an agent's name (its newest note), a node from :meth:`latest_node`, or a
             ``StateNode``.  They are shown in their own section, always, and count against the
             memory budget.  Only within one workflow.
+        schema:
+            A Pydantic model class or a JSON Schema dict: the reply is then an object of it,
+            validated and returned as ``Message.parsed`` (``content`` holds the JSON text).  One
+            repair attempt on a bad reply, then :class:`~motif_ai.core.exceptions.StructuredOutputError`.
+            The repair is a second turn of the conversation.  See
+            ``motif_ai.core.providers.structured``.
         """
+        if schema is not None:
+            return self._send_structured(agent_name, user_input, _parent_span_id, refs, schema)
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
         response = contextvars.copy_context().run(
@@ -747,6 +759,7 @@ class Workflow:
         tool_journal = None
         try:
             if prepared is not None and state.memory.config.early_return and state.agent.can_stream \
+                    and current_structured() is None \
                     and not out_guards:
                 response = self._stream_turn(state, agent_name, prepared, span_id, _parent_span_id, start,
                                              call)
@@ -846,6 +859,53 @@ class Workflow:
         runs in a worker thread, so the event loop is not blocked."""
         return await self._service(service_name).execute_async(self, *args, **kwargs)
 
+    # -- structured output (FR-PRV-02) ----------------------------------------------------------
+
+    _REPAIR = ("Your last reply was not accepted: {problem}.  Reply again with only a JSON object "
+               "that matches the schema.")
+
+    def _structured_plan(self, agent_name: str, schema: Any):
+        compiled = _structured.compile_schema(schema)
+        with_state = self._get_agent_state(agent_name).memory is not None
+        return compiled, compiled.request(with_state)
+
+    def _structured_result(self, compiled, reply: Message, tries: int) -> Optional[Message]:
+        value, problem = _structured.parse_reply(compiled, reply.content or "")
+        if not problem:
+            reply.parsed = value
+            return reply
+        if tries:
+            raise _StructuredOutputError(
+                f"the reply is not an object of the schema after one repair attempt: {problem}",
+                reply=reply.content or "", errors=problem)
+        return None
+
+    def _send_structured(self, agent_name: str, user_input: str, parent: str, refs: Any,
+                         schema: Any) -> Message:
+        compiled, request = self._structured_plan(agent_name, schema)
+        text, tries = user_input, 0
+        while True:
+            with _structured_scope(request):
+                reply = self.send(agent_name, text, parent, refs=refs)
+            done = self._structured_result(compiled, reply, tries)
+            if done is not None:
+                return done
+            problem = _structured.parse_reply(compiled, reply.content or "")[1]
+            text, tries, refs = self._REPAIR.format(problem=problem), tries + 1, None
+
+    async def _send_structured_async(self, agent_name: str, user_input: str, parent: str, refs: Any,
+                                     schema: Any) -> Message:
+        compiled, request = self._structured_plan(agent_name, schema)
+        text, tries = user_input, 0
+        while True:
+            with _structured_scope(request):
+                reply = await self.send_async(agent_name, text, parent, refs=refs)
+            done = self._structured_result(compiled, reply, tries)
+            if done is not None:
+                return done
+            problem = _structured.parse_reply(compiled, reply.content or "")[1]
+            text, tries, refs = self._REPAIR.format(problem=problem), tries + 1, None
+
     async def send_async(
         self,
         agent_name: str,
@@ -853,14 +913,17 @@ class Workflow:
         _parent_span_id: str = "",
         *,
         refs: Optional[Sequence[Any]] = None,
+        schema: Any = None,
     ) -> Message:
         """Async variant of :meth:`send` with full tool-use loop support.
 
         Identical to :meth:`send` except that
         :meth:`~motif_ai.core.nodes.AgentNode.execute_async` is called,
         which resolves tool calls when the agent has a ``toolset`` configured.  ``refs`` as for
-        :meth:`send`.
+        :meth:`send`; ``schema`` as for :meth:`send`.
         """
+        if schema is not None:
+            return await self._send_structured_async(agent_name, user_input, _parent_span_id, refs, schema)
         # A task copies the context: what is bound for this call does not leak into the caller's.
         turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
         if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
@@ -934,6 +997,7 @@ class Workflow:
         early = False
         try:
             if prepared is not None and state.memory.config.early_return and state.agent.can_stream \
+                    and current_structured() is None \
                     and not out_guards:
                 response = await self._stream_turn_async(
                     state, agent_name, prepared, span_id, _parent_span_id, start, call)

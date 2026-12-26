@@ -1,0 +1,135 @@
+"""OpenAI Responses API (``POST /v1/responses``), ``LLM(provider="openai-responses")``.
+
+Differences from Chat Completions that this adapter takes care of:
+
+* the conversation goes in ``input`` (tool calls and their results are items of their own);
+* tools are declared flat, ``max_tokens`` is ``max_output_tokens``;
+* structured output is ``text.format``;
+* ``store`` is sent as ``false`` unless the caller says otherwise: the SDK keeps the conversation
+  itself, so the provider is not asked to keep a copy.
+
+Written from the public API reference; the contract tests use fixtures in that shape and the live
+check is recorded in the spec (T-PRV-01).
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
+
+from motif_ai.core.exceptions import IncompleteReplyError, LLMError
+from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured
+from motif_ai.core.providers.openai_chat import _meta
+
+_REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
+
+
+def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for m in messages:
+        role, content = m.get("role"), m.get("content")
+        if role == "tool":
+            out.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
+                        "output": content if isinstance(content, str) else json.dumps(content)})
+            continue
+        if content:
+            out.append({"role": role, "content": content})
+        for call in m.get("tool_calls") or []:
+            out.append({"type": "function_call", "call_id": call["id"],
+                        "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
+    return out
+
+
+class OpenAIResponses(Provider):
+    name = "openai-responses"
+
+    def url(self, llm: Any) -> str:
+        return f"{llm.endpoint}/v1/responses"
+
+    def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
+                      kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"model": llm.model, "input": _items(messages)}
+        extra = {k: v for k, v in kwargs.items() if not k.startswith("_")}
+        for chat_name in ("max_tokens", "max_completion_tokens"):
+            if chat_name in extra:
+                extra.setdefault("max_output_tokens", extra.pop(chat_name))
+        payload.update(extra)
+        payload.setdefault("store", False)
+        if tools:
+            payload["tools"] = [{"type": "function", "name": t.name, "description": t.description,
+                                 "parameters": t.input_schema} for t in tools]
+        want = current_structured()
+        if want is not None:
+            text = dict(payload.get("text") or {})
+            text.setdefault("format", {"type": "json_schema", "name": want.name,
+                                       "schema": want.schema, "strict": False})
+            payload["text"] = text
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
+        from motif_ai.core.llm import ToolCallRequest
+        if body.get("status") == "failed" or body.get("error"):
+            error = body.get("error") or {}
+            raise LLMError(f"the server reported a failure: {error.get('message') or error or body}",
+                           endpoint=llm.endpoint, model=llm.model)
+        text: List[str] = []
+        calls: List[Any] = []
+        for item in body.get("output") or []:
+            kind = item.get("type")
+            if kind == "message":
+                for part in item.get("content") or []:
+                    if part.get("type") == "output_text":
+                        text.append(part.get("text") or "")
+                    elif part.get("type") == "refusal":
+                        text.append(part.get("refusal") or "")
+            elif kind == "function_call":
+                calls.append(ToolCallRequest(tool_call_id=item["call_id"], tool_name=item["name"],
+                                             arguments=json.loads(item.get("arguments") or "{}")))
+        usage = body.get("usage") or {}
+        reason = "stop"
+        if body.get("status") == "incomplete":
+            raw = (body.get("incomplete_details") or {}).get("reason") or "incomplete"
+            reason = _REASON.get(raw, raw)
+        elif calls:
+            reason = "tool_calls"
+        return Reply(text="".join(text), tool_calls=calls, finish_reason=reason,
+                     prompt_tokens=int(usage.get("input_tokens") or 0),
+                     completion_tokens=int(usage.get("output_tokens") or 0),
+                     meta=_meta(self.name, llm, body, headers))
+
+    def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
+                     ) -> Generator[str, None, StreamEnd]:
+        end = StreamEnd()
+        for raw_line in lines:
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if not line.startswith("data: "):
+                continue                                   # the ``event:`` line repeats ``type`` below
+            try:
+                event = json.loads(line[6:].strip())
+            except json.JSONDecodeError:
+                continue
+            kind = event.get("type") if isinstance(event, dict) else None
+            if kind == "response.output_text.delta":
+                if event.get("delta"):
+                    yield event["delta"]
+            elif kind in ("response.completed", "response.incomplete"):
+                response = event.get("response") or {}
+                usage = response.get("usage") or {}
+                end.prompt_tokens = int(usage.get("input_tokens") or 0)
+                end.completion_tokens = int(usage.get("output_tokens") or 0)
+                if response.get("model"):
+                    end.meta["model"] = response["model"]
+                if kind == "response.incomplete":
+                    raw = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
+                    end.reason = _REASON.get(raw, raw)
+                    return end
+                end.reason, end.complete = "stop", True
+                return end
+            elif kind in ("response.failed", "error"):
+                detail = event.get("error") or (event.get("response") or {}).get("error") or event
+                raise IncompleteReplyError(f"The server reported an error mid-stream: {detail}",
+                                           endpoint=llm.endpoint, model=llm.model)
+        return end

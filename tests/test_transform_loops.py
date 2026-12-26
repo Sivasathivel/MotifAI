@@ -41,7 +41,7 @@ def test_an_eligible_loop_becomes_a_generated_function_and_a_call_of_rt_loop():
     text = result.text()
     assert result.loops == 1 and result.changed and result.functions == 0
     assert "def __motif_loop_3(__motif_item__, __motif_ctx__):" in text
-    assert "i, item = __motif_item__" in text
+    assert "i, item = __motif_item__" in text.replace("(i, item) =", "i, item =")   # 3.10 parenthesises
     assert "__motif_ctx__.issue(1, wf, 'send', None, ('A', item), {}).content" in text
     assert "__motif_ctx__.reduce(results.append, r)" in text
     assert "__motif_rt__.loop(enumerate(items), __motif_loop_3, ((1, 'agent', 'A', 'send', False, False),))" in text
@@ -122,7 +122,8 @@ def test_a_loop_the_rewrite_cannot_handle_is_left_as_written(monkeypatch):
     assert result.loops == 0 and not result.changed
     assert result.loop_errors and "unexpected shape" in result.loop_errors[0]
     text = result.text()
-    assert "for i, item in enumerate(items):" in text and "__motif_ctx__" not in text
+    assert "for i, item in enumerate(items):" in text.replace("for (i, item) in", "for i, item in")   # 3.10
+    assert "__motif_ctx__" not in text
     assert "wf.send('A', item).content" in text            # the body is the original one
 
 
