@@ -17,7 +17,7 @@ import json
 from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured
+from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured, sse_events
 from motif_ai.core.providers.openai_chat import _meta
 
 _REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
@@ -101,17 +101,8 @@ class OpenAIResponses(Provider):
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[str, None, StreamEnd]:
         end = StreamEnd()
-        for raw_line in lines:
-            if not raw_line:
-                continue
-            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-            if not line.startswith("data: "):
-                continue                                   # the ``event:`` line repeats ``type`` below
-            try:
-                event = json.loads(line[6:].strip())
-            except json.JSONDecodeError:
-                continue
-            kind = event.get("type") if isinstance(event, dict) else None
+        for event in sse_events(lines):
+            kind = event.get("type")
             if kind == "response.output_text.delta":
                 if event.get("delta"):
                     yield event["delta"]

@@ -1,0 +1,18 @@
+{
+ "type": "message",
+ "role": "assistant",
+ "model": "claude-haiku-5-5",
+ "stop_sequence": null,
+ "id": "msg_01Cut",
+ "content": [
+  {
+   "type": "text",
+   "text": "On the jagged coast of a small island"
+  }
+ ],
+ "stop_reason": "max_tokens",
+ "usage": {
+  "input_tokens": 14,
+  "output_tokens": 16
+ }
+}

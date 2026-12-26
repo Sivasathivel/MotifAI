@@ -71,12 +71,31 @@ class StreamEnd:
     meta: Dict[str, Any] = field(default_factory=dict)
 
 
+def sse_events(lines: Iterable[Union[str, bytes]]) -> Generator[Dict[str, Any], None, None]:
+    """The JSON objects of the ``data:`` lines of an SSE stream (``event:`` lines repeat the ``type``
+    inside the data; lines that are not JSON objects are skipped)."""
+    for raw_line in lines:
+        if not raw_line:
+            continue
+        line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:].strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
 class Provider:
     """An HTTP provider adapter.  Subclass, set ``name``, override what differs, register."""
 
     name = ""
     #: finish reasons that mean the server cut the reply short (``IncompleteReplyError``)
     cut_reasons = ("length", "content_filter")
+    #: HTTP statuses, besides the shared 429/500/502/503/504, that this provider says are transient
+    retry_statuses: tuple = ()
 
     def url(self, llm: Any) -> str:
         raise NotImplementedError

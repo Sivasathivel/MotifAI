@@ -2,12 +2,14 @@
 from motif_ai.core.providers.base import (LLMBackend, Provider, Reply, StreamEnd, StructuredRequest,
                                           check_meta, current_structured, get_provider,
                                           provider_names, register_provider, structured_scope)
+from motif_ai.core.providers.anthropic import AnthropicMessages
 from motif_ai.core.providers.openai_chat import OpenAIChat
 from motif_ai.core.providers.openai_responses import OpenAIResponses
 
 register_provider("openai", OpenAIChat)
 register_provider("openai-responses", OpenAIResponses)
+register_provider("anthropic", AnthropicMessages)
 
 __all__ = ["LLMBackend", "Provider", "Reply", "StreamEnd", "StructuredRequest", "check_meta",
            "current_structured", "get_provider", "provider_names", "register_provider",
-           "structured_scope", "OpenAIChat", "OpenAIResponses"]
+           "structured_scope", "OpenAIChat", "OpenAIResponses", "AnthropicMessages"]

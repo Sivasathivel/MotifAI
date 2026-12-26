@@ -1,4 +1,12 @@
 {
+ "anthropic_incomplete.json": "documented",
+ "anthropic_refusal.json": "documented",
+ "anthropic_stream.sse": "documented",
+ "anthropic_stream_error.sse": "documented",
+ "anthropic_stream_incomplete.sse": "documented",
+ "anthropic_text.json": "documented",
+ "anthropic_thinking.json": "documented",
+ "anthropic_tools.json": "documented",
  "openai_chat_incomplete.json": "recorded",
  "openai_chat_stream.sse": "recorded",
  "openai_chat_text.json": "recorded",

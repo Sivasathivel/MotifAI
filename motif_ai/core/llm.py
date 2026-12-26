@@ -167,7 +167,7 @@ class LLM:
         # may accidentally include so _post() never produces a double /v1 path.
         if endpoint:
             endpoint = endpoint.rstrip("/")
-            for suffix in ("/v1/chat/completions", "/v1/responses", "/v1"):
+            for suffix in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1"):
                 if endpoint.endswith(suffix):
                     endpoint = endpoint[: -len(suffix)]
                     break
@@ -249,6 +249,10 @@ class LLM:
     def _is_retryable(status_code: int) -> bool:
         """Return True for transient server-side errors worth retrying."""
         return status_code in (429, 500, 502, 503, 504)
+
+    def _retryable(self, status_code: int) -> bool:
+        """Transient for everyone, or by the provider's own account (e.g. Anthropic's 529)."""
+        return self._is_retryable(status_code) or status_code in self.provider.retry_statuses
 
     def _retry_delay(self, attempt: int, resp: Optional[requests.Response]) -> float:
         """Compute how long to wait before the next attempt.
@@ -359,7 +363,7 @@ class LLM:
                 break
 
             detail = self._extract_error_detail(resp)
-            if self._is_retryable(resp.status_code) and attempt < self.max_retries:
+            if self._retryable(resp.status_code) and attempt < self.max_retries:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
                 )
@@ -510,7 +514,7 @@ class LLM:
             if resp.ok:
                 break
             detail = self._extract_error_detail(resp)
-            if self._is_retryable(resp.status_code) and attempt < self.max_retries:
+            if self._retryable(resp.status_code) and attempt < self.max_retries:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
                 )

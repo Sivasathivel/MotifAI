@@ -4,7 +4,9 @@ A local server (the same for every variant) answers instantly; each variant make
 
 * ``raw``: ``requests.post`` of the provider's JSON, parsed with ``json`` (the floor);
 * ``openai``: ``LLM(provider="openai").chat`` (Chat Completions);
-* ``openai-responses``: ``LLM(provider="openai-responses").chat``.
+* ``openai-responses``: ``LLM(provider="openai-responses").chat``;
+* ``anthropic``: ``LLM(provider="anthropic").chat`` (Messages API; includes merging turns and the
+  system prompt).
 
 Reported: warm p50 of each, the cost over raw (the adapter and the shared loop: permits, retries
 bookkeeping, observability, meta), and, for a stream whose server waits ``FIRST_S`` before the first
@@ -29,6 +31,8 @@ CHAT = {"id": "c", "model": "m", "choices": [{"message": {"content": "ok"}, "fin
         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
 RESPONSES = {"id": "r", "model": "m", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 1},
              "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+MESSAGES = {"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 1}}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -37,6 +41,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         responses = self.path.endswith("/responses")
+        messages = self.path.endswith("/messages")
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -44,20 +49,27 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             time.sleep(FIRST_S)
             for i in range(PIECES):
-                if responses:
+                if messages:
+                    event = {"type": "content_block_delta", "index": 0,
+                             "delta": {"type": "text_delta", "text": f"t{i}"}}
+                elif responses:
                     event = {"type": "response.output_text.delta", "delta": f"t{i}"}
                 else:
                     event = {"choices": [{"delta": {"content": f"t{i}"}}]}
                 self._chunk(f"data: {json.dumps(event)}\n\n")
                 time.sleep(GAP_S)
-            if responses:
+            if messages:
+                self._chunk('data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, '
+                            '"usage": {"output_tokens": 5}}\n\n')
+                self._chunk('data: {"type": "message_stop"}\n\n')
+            elif responses:
                 self._chunk('data: {"type": "response.completed", "response": {"usage": {}}}\n\n')
             else:
                 self._chunk('data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n')
                 self._chunk("data: [DONE]\n\n")
             self.wfile.write(b"0\r\n\r\n")
             return
-        data = json.dumps(RESPONSES if responses else CHAT).encode()
+        data = json.dumps(MESSAGES if messages else RESPONSES if responses else CHAT).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -78,6 +90,7 @@ def _calls(url: str, count: int) -> Dict[str, Any]:
     messages = [Message("user", "hi")]
     chat = LLM(endpoint=url, model="m")
     resp = LLM(endpoint=url, model="m", provider="openai-responses")
+    claude = LLM(endpoint=url, model="m", provider="anthropic", api_key="k")
 
     def raw(i):
         session.post(f"{url}/v1/chat/completions", json={"model": "m", "messages": [
@@ -100,9 +113,11 @@ def _calls(url: str, count: int) -> Dict[str, Any]:
     out = {"raw": h.time_ops(raw, count),
            "openai": h.time_ops(lambda i: chat.chat(messages), count),
            "openai-responses": h.time_ops(lambda i: resp.chat(messages), count),
+           "anthropic": h.time_ops(lambda i: claude.chat(messages), count),
            "ttft": {"raw": [raw_stream() for _ in range(10)],
                     "openai": [ttft(chat) for _ in range(10)],
-                    "openai-responses": [ttft(resp) for _ in range(10)]}}
+                    "openai-responses": [ttft(resp) for _ in range(10)],
+                    "anthropic": [ttft(claude) for _ in range(10)]}}
     return out
 
 
@@ -118,9 +133,9 @@ def run(reps: int = 5, quick: bool = False) -> Dict[str, Any]:
     warm = lambda k: h.median([h.percentile([x * 1000 for x in r[k][20:]], 50) for r in runs])      # noqa: E731
     first = lambda k: h.median([h.percentile([x * 1000 for x in r["ttft"][k]], 50) for r in runs])  # noqa: E731
     summary: Dict[str, Dict[str, Any]] = {}
-    for name in ("raw", "openai", "openai-responses"):
+    for name in ("raw", "openai", "openai-responses", "anthropic"):
         summary[f"BM-16 call p50, {name}"] = {"value": warm(name), "unit": "ms", "gate": None}
-    for name in ("openai", "openai-responses"):
+    for name in ("openai", "openai-responses", "anthropic"):
         summary[f"BM-16 adapter cost over raw, {name}"] = {
             "value": warm(name) - warm("raw"), "unit": "ms", "gate": None}
         summary[f"BM-16 time to first token over raw, {name}"] = {
@@ -129,4 +144,4 @@ def run(reps: int = 5, quick: bool = False) -> Dict[str, Any]:
     return h.make_result("BM-16", "Providers: adapter cost over raw HTTP and time to first token",
                          {"calls": count, "reps": reps, "first_s": FIRST_S, "gap_s": GAP_S}, {
                              k: {"warm_p50_ms_per_rep": [h.percentile([x * 1000 for x in r[k][20:]], 50) for r in runs]}
-                             for k in ("raw", "openai", "openai-responses")}, summary)
+                             for k in ("raw", "openai", "openai-responses", "anthropic")}, summary)
