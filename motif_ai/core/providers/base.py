@@ -58,6 +58,9 @@ class Reply:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     meta: Dict[str, Any] = field(default_factory=dict)
+    #: What the provider wants sent back unchanged with the next request of the same tool loop
+    #: (signed thinking blocks, encrypted reasoning items).  Opaque: carried, never read.
+    state: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +99,8 @@ class Provider:
     cut_reasons = ("length", "content_filter")
     #: HTTP statuses, besides the shared 429/500/502/503/504, that this provider says are transient
     retry_statuses: tuple = ()
+    #: ``True`` when the adapter sends ``provider_state`` of an assistant message back (others never see it)
+    carries_state = False
 
     def url(self, llm: Any) -> str:
         raise NotImplementedError

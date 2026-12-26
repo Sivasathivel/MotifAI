@@ -65,6 +65,10 @@ class Message:
     meta: Optional[Dict[str, Any]] = field(default=None, compare=False)
     #: ``send(..., schema=...)``: the validated object.  Not part of equality.
     parsed: Any = field(default=None, compare=False)
+    #: On an assistant message that asked for tools: what the provider wants sent back unchanged with the
+    #: results (signed thinking blocks, encrypted reasoning).  Opaque; only a provider that carries it
+    #: sends it.  Not part of equality.
+    provider_state: Optional[List[Any]] = field(default=None, compare=False)
 
 
 def _with_state_block(text: str) -> str:
@@ -88,9 +92,11 @@ class ReplyText(str):
         return obj
 
 
-def _wire(message: Message) -> Dict[str, Any]:
-    """A message as an OpenAI-compatible API takes it."""
+def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
+    """A message as an OpenAI-compatible API takes it (``provider_state`` only for a provider that carries it)."""
     sent: Dict[str, Any] = {"role": message.role, "content": message.content}
+    if keep_state and message.provider_state:
+        sent["provider_state"] = message.provider_state
     if message.tool_calls:
         sent["tool_calls"] = [
             {"id": c.tool_call_id, "type": "function",
@@ -127,6 +133,7 @@ class ToolCallMessage:
     tool_calls: List[ToolCallRequest] = field(default_factory=list)
     content: str = ""
     meta: Optional[Dict[str, Any]] = field(default=None, compare=False)
+    provider_state: Optional[List[Any]] = field(default=None, compare=False)
 
 
 class LLM:
@@ -404,7 +411,8 @@ class LLM:
         meta = check_meta(reply.meta)
         if reply.tool_calls:
             return ToolCallMessage(role="assistant", tool_calls=reply.tool_calls,
-                                   content=reply.text or "", meta=meta)
+                                   content=reply.text or "", meta=meta,
+                                   provider_state=reply.state or None)
         if reply.text is None:
             return None                                   # type: ignore[return-value]
         return ReplyText(_with_state_block(reply.text), meta)
@@ -428,7 +436,7 @@ class LLM:
                 "LLM.generate() requires 'endpoint' to be set. "
                 "Use CustomLLM for callable-based models with no HTTP endpoint."
             )
-        messages = [_wire(m) for m in (context or [])]
+        messages = [_wire(m, self.provider.carries_state) for m in (context or [])]
         messages.append({"role": "user", "content": prompt})
         return self._post(messages, **kwargs)
 
@@ -448,7 +456,7 @@ class LLM:
             yield self.generate(prompt, context=context, **kwargs)
             return
 
-        messages = [_wire(m) for m in (context or [])]
+        messages = [_wire(m, self.provider.carries_state) for m in (context or [])]
         messages.append({"role": "user", "content": prompt})
         yield from self._stream_messages(messages, **kwargs)
 
@@ -468,7 +476,7 @@ class LLM:
             yield self.chat(messages, **kwargs).content or ""
             return
         yield from self._stream_messages(
-            [_wire(m) for m in messages], **kwargs)
+            [_wire(m, self.provider.carries_state) for m in messages], **kwargs)
 
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
@@ -591,7 +599,7 @@ class LLM:
             prompt_parts = [m.content for m in messages if m.role in ("system", "user") and m.content]
             prompt = "\n".join(prompt_parts)
             return Message(role="assistant", content=self.generate(prompt, context=messages, **kwargs))
-        payload_messages = [_wire(m) for m in messages]
+        payload_messages = [_wire(m, self.provider.carries_state) for m in messages]
         result = self._post(payload_messages, tools=tools, **kwargs)
         if isinstance(result, ToolCallMessage):
             return result

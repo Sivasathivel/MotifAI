@@ -12,7 +12,8 @@ from pydantic import BaseModel
 from motif_ai import AgentNode, IncompleteReplyError, Workflow
 from motif_ai.core.exceptions import LLMError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
-from motif_ai.core.providers.anthropic import AnthropicMessages, convert_messages, native_schema
+from motif_ai.core.providers.anthropic import AnthropicMessages, native_schema
+from motif_ai.core.providers.conversation import conversation_from_wire
 from test_providers import JSON, SSE, fixture, server  # noqa: F401  (the local-server fixture)
 
 
@@ -86,9 +87,9 @@ def test_token_limit_stop_and_sampling_arguments_are_mapped_or_passed_through(se
 
 def test_conversation_rules_are_errors_not_guesses():
     with pytest.raises(LLMError, match="begin with a user"):
-        convert_messages([{"role": "assistant", "content": "hi"}, {"role": "user", "content": "x"}])
-    with pytest.raises(LLMError, match="at least one user"):
-        convert_messages([{"role": "system", "content": "only"}])
+        conversation_from_wire([{"role": "assistant", "content": "hi"}, {"role": "user", "content": "x"}])
+    with pytest.raises(LLMError, match="no user message"):
+        conversation_from_wire([{"role": "system", "content": "only"}])
 
 
 def test_endpoint_suffix_is_not_doubled():
@@ -241,5 +242,5 @@ def test_a_map_schema_with_the_calls_own_tools_is_an_error_not_a_guess(server):
     tool = ToolSchema("lookup", "x", {"type": "object", "properties": {}})
     from motif_ai.core.providers.base import StructuredRequest, structured_scope
     with structured_scope(StructuredRequest("Tally", Tally.model_json_schema())):
-        with pytest.raises(LLMError, match="cannot be sent to Anthropic"):
+        with pytest.raises(LLMError, match="cannot be sent to .anthropic."):
             AnthropicMessages().build_request(llm_for(server), [{"role": "user", "content": "x"}], [tool], {})

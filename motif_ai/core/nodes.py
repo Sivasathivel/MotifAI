@@ -77,6 +77,8 @@ def _encode_reply(reply: Any) -> Dict[str, Any]:
     if isinstance(reply, ToolCallMessage):
         out = {"kind": "tools", "role": reply.role, "content": reply.content,
                "calls": [[c.tool_call_id, c.tool_name, c.arguments] for c in reply.tool_calls]}
+        if getattr(reply, "provider_state", None):
+            out["provider_state"] = reply.provider_state
     else:
         out = {"kind": "message", "role": reply.role, "content": reply.content,
                "tool_call_id": getattr(reply, "tool_call_id", None)}
@@ -89,7 +91,8 @@ def _decode_reply(data: Dict[str, Any]) -> Any:
     if data.get("kind") == "tools":
         from motif_ai.core.llm import ToolCallRequest
         return ToolCallMessage(role=data["role"], content=data["content"], tool_calls=[
-            ToolCallRequest(i, n, a) for i, n, a in data["calls"]], meta=data.get("meta"))
+            ToolCallRequest(i, n, a) for i, n, a in data["calls"]], meta=data.get("meta"),
+            provider_state=data.get("provider_state"))
     return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"),
                    meta=data.get("meta"))
 
@@ -761,7 +764,7 @@ class AgentNode(BaseNode):
                 return response
 
             requested = Message(role="assistant", content=response.content,
-                                tool_calls=response.tool_calls)
+                                tool_calls=response.tool_calls, provider_state=response.provider_state)
             messages.append(requested)
             if transcript is not None:
                 transcript.append(requested)

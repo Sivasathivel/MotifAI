@@ -1,41 +1,46 @@
-"""Anthropic Messages API (``POST /v1/messages``), ``LLM(provider="anthropic")``.
+"""Anthropic Messages API (``POST /v1/messages``), ``LLM(provider="anthropic")``: a :class:`WireFormat`.
 
-What this adapter takes care of (written from Anthropic's published API reference):
+What this format says (from Anthropic's published API reference); the base class does the rest
+(conversation, parameter naming, structured-output choice, stream loop):
 
-* the system prompt is the top-level ``system``; all system messages are joined in order;
-* a conversation must alternate ``user`` / ``assistant``: consecutive messages of one role are
-  merged into one message with several content blocks; it must begin with a user turn (an
-  assistant first message is an ``LLMError``, never silently reordered);
-* a tool call is a ``tool_use`` block (``input`` is an object, not a JSON string) and its result a
-  ``tool_result`` block of a user message; parallel results share one user message;
-* ``max_tokens`` is *required* by the API.  A per-call ``max_tokens`` (or ``max_completion_tokens`` /
-  ``max_output_tokens``) is used; without one the provider's ``default_max_tokens`` is sent (4096;
-  ``LLM(provider=AnthropicMessages(default_max_tokens=N))`` changes it).  The value sent is part of
-  the recorded request.  ``stop`` becomes ``stop_sequences``; ``temperature``, ``top_p``, ``top_k``,
-  ``thinking`` and every other keyword go through unchanged (an unsupported one is the API's error);
-* stop reasons: ``end_turn`` / ``stop_sequence`` are a normal stop, ``tool_use`` a tool call,
-  ``max_tokens`` / ``model_context_window_exceeded`` a cut (``length``), ``refusal`` a
-  ``content_filter`` cut, and ``pause_turn`` / ``server_timeout`` / ``schema_enforcement_failed`` a
-  cut under their own name: every one of them raises ``IncompleteReplyError``;
-* structured output uses the native ``output_config.format`` (JSON Schema, no beta header).  The
-  native mode accepts a subset of JSON Schema (``additionalProperties: false`` on every object, no
-  numeric bounds, no ``oneOf``, no recursion), so the schema sent is a *sanitised copy*; the reply is
-  always validated against the original here.  A schema that cannot be expressed (a map type such as
-  ``dict[str, int]``, recursion) is sent as a forced tool call instead (``tool_choice``), which takes
-  any schema; that needs a request without tools of its own, otherwise ``LLMError``;
+* the system prompt is the top-level ``system``; turns alternate ``user`` / ``assistant`` (the base
+  merges consecutive ones); a tool call is a ``tool_use`` block (``input`` an object) and its result a
+  ``tool_result`` block of a user message;
+* ``max_tokens`` is *required* by the API: a per-call ``max_tokens`` (or ``max_completion_tokens`` /
+  ``max_output_tokens``) is used, else ``default_max_tokens`` (4096; ``AnthropicMessages(default_max_tokens=N)``).
+  ``stop`` is ``stop_sequences``; ``temperature``, ``top_p``, ``top_k``, ``thinking`` and any other keyword
+  pass through unchanged;
+* stop reasons: ``end_turn``/``stop_sequence`` normal, ``tool_use`` a tool call, ``max_tokens`` /
+  ``model_context_window_exceeded`` ``length``, ``refusal`` ``content_filter``, and ``pause_turn`` /
+  ``server_timeout`` / ``schema_enforcement_failed`` cuts under their own name: all raise
+  ``IncompleteReplyError``;
+* **thinking** (``thinking=...`` per call): the ``thinking`` and ``redacted_thinking`` blocks of a reply are
+  kept as ``provider_state`` and sent back unchanged, first in the assistant turn, with the tool results
+  of the same tool loop (the API answers 400 without them).  The ``enabled`` form is checked before
+  sending (``budget_tokens`` at least 1024 and below ``max_tokens``; no forced ``tool_choice``);
+  ``adaptive`` and anything newer pass through to the API;
+* **prompt caching**: ``AnthropicMessages(cache="auto", cache_ttl="5m"|"1h")`` puts the top-level automatic
+  ``cache_control`` on every request (default ``None``: nothing is added).  Cache reads and writes count in
+  the usage and are in ``meta``; a prompt under the model's minimum is simply not cached (no error);
+* **structured output**: native ``output_config.format`` with a sanitised copy of the schema (the reply is
+  validated against the original); a schema it cannot say (a map, recursion) is a forced tool call
+  instead.  The memory state of an agent (``_motif_state``, a free-form object) travels as JSON *text*
+  in native mode and is turned back into an object here;
 * the 529 ``overloaded_error`` is retried like a 503; usage counts include cache reads and writes.
 
-Not in this version (spec §22A, M7b-2b): signed thinking blocks sent back in tool loops, prompt-cache
-control beyond passing ``cache_control`` through; images and documents (M7b-6).
+Not here (spec §22A): images and documents (M7b-6), streaming tool calls.
 """
 from __future__ import annotations
 
 import copy
 import json
-from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Set, Union
+from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured, sse_events
+from motif_ai.core.providers.base import STATE_KEY, Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
+                                                  ToolUsePart, Turn)
+from motif_ai.core.providers.wireformat import StreamState, WireFormat
 
 API_VERSION = "2023-06-01"
 FORCED_TOOL = "motif_structured_output"
@@ -115,51 +120,6 @@ def _has_cycle(defs: Mapping[str, Any]) -> bool:
     return any(visit(n) for n in graph)
 
 
-def _blocks(content: Any) -> List[Dict[str, Any]]:
-    if isinstance(content, list):
-        return list(content)                    # already blocks
-    if content is None or content == "":
-        return []
-    return [{"type": "text", "text": content if isinstance(content, str) else json.dumps(content)}]
-
-
-def convert_messages(messages: List[Dict[str, Any]]) -> "tuple[str, List[Dict[str, Any]]]":
-    """``(system, messages)`` in Anthropic's shape from the SDK's canonical wire messages."""
-    system: List[str] = []
-    out: List[Dict[str, Any]] = []
-
-    def add(role: str, blocks: List[Dict[str, Any]]) -> None:
-        if not blocks:
-            return
-        if out and out[-1]["role"] == role:
-            out[-1]["content"].extend(blocks)
-        else:
-            out.append({"role": role, "content": list(blocks)})
-
-    for m in messages:
-        role, content = m.get("role"), m.get("content")
-        if role == "system":
-            if content:
-                system.append(content if isinstance(content, str) else json.dumps(content))
-        elif role == "tool":
-            add("user", [{"type": "tool_result", "tool_use_id": m.get("tool_call_id", ""),
-                          "content": content if isinstance(content, str) else json.dumps(content)}])
-        elif role == "assistant":
-            blocks = _blocks(content)
-            for call in m.get("tool_calls") or []:
-                blocks.append({"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
-                               "input": json.loads(call["function"]["arguments"] or "{}")})
-            add("assistant", blocks)
-        else:
-            add("user", _blocks(content))
-    if not out:
-        raise LLMError("Anthropic needs at least one user message; the conversation has none")
-    if out[0]["role"] != "user":
-        raise LLMError("an Anthropic conversation must begin with a user message; it begins with "
-                       f"{out[0]['role']!r}")
-    return "\n\n".join(system), out
-
-
 def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     extra = {k: int(usage[k]) for k in ("cache_creation_input_tokens", "cache_read_input_tokens")
              if usage.get(k)}
@@ -167,78 +127,130 @@ def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     return prompt, int(usage.get("output_tokens") or 0), extra
 
 
-class AnthropicMessages(Provider):
+def _state_as_text(schema: Mapping[str, Any]) -> Dict[str, Any]:
+    """The schema with the memory-state property (a free-form object, which the native mode cannot say)
+    asked for as JSON text."""
+    out = copy.deepcopy(dict(schema))
+    props = out.get("properties")
+    if isinstance(props, dict) and STATE_KEY in props:
+        props[STATE_KEY] = {"type": "string", "description":
+                            "the agent's state object, written as JSON text"}
+    return out
+
+
+def _state_as_object(text: str) -> str:
+    """The reply text with a ``_motif_state`` that arrived as JSON text turned back into an object."""
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict) and isinstance(obj.get(STATE_KEY), str):
+            obj[STATE_KEY] = json.loads(obj[STATE_KEY])
+            return json.dumps(obj)
+    except ValueError:
+        pass
+    return text
+
+
+class AnthropicMessages(WireFormat):
     name = "anthropic"
+    path = "/v1/messages"
+    param_map = {"stop": "stop_sequences"}
+    stop_map = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls",
+                "max_tokens": "length", "model_context_window_exceeded": "length",
+                "refusal": "content_filter"}
     cut_reasons = ("length", "content_filter", "pause_turn", "server_timeout",
                    "schema_enforcement_failed")
     #: 529 ``overloaded_error`` is transient (Anthropic's own SDKs retry it)
     retry_statuses = (529,)
+    carries_state = True
 
-    def __init__(self, default_max_tokens: int = 4096, version: str = API_VERSION) -> None:
+    def __init__(self, default_max_tokens: int = 4096, version: str = API_VERSION,
+                 cache: Optional[str] = None, cache_ttl: str = "5m") -> None:
         if not isinstance(default_max_tokens, int) or default_max_tokens < 1:
             raise ValueError("default_max_tokens must be a positive integer")
+        if cache not in (None, "auto"):
+            raise ValueError("cache must be None or 'auto'")
+        if cache_ttl not in ("5m", "1h"):
+            raise ValueError("cache_ttl must be '5m' or '1h'")
         self.default_max_tokens = default_max_tokens
         self.version = version
+        self.cache, self.cache_ttl = cache, cache_ttl
 
-    def url(self, llm: Any) -> str:
-        return f"{llm.endpoint}/v1/messages"
-
-    def headers(self, llm: Any) -> Dict[str, str]:
-        hdrs = {"Content-Type": "application/json", "anthropic-version": self.version}
+    def auth_headers(self, llm: Any) -> Dict[str, str]:
+        hdrs = {"anthropic-version": self.version}
         if llm.api_key:
             hdrs["x-api-key"] = llm.api_key
-        hdrs.update(llm._extra_headers)                    # may override anthropic-version
         return hdrs
 
-    def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
-                      kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
-        system, turns = convert_messages(messages)
-        extra = {k: v for k, v in kwargs.items() if not k.startswith("_")}
-        limit = None
-        for name in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
-            if name in extra:
-                value = extra.pop(name)
-                limit = value if limit is None else limit
-        if "stop" in extra:
-            stop = extra.pop("stop")
-            extra.setdefault("stop_sequences", [stop] if isinstance(stop, str) else list(stop))
-        payload: Dict[str, Any] = {"model": llm.model, "messages": turns,
-                                   "max_tokens": limit if limit is not None else self.default_max_tokens}
-        if system:
-            payload["system"] = system
-        payload.update(extra)
+    def encode_turn(self, turn: Turn) -> Dict[str, Any]:
+        blocks: List[Dict[str, Any]] = list(turn.state)             # thinking blocks come first, unchanged
+        for part in turn.parts:
+            if isinstance(part, TextPart):
+                blocks.append({"type": "text", "text": part.text})
+            elif isinstance(part, ToolUsePart):
+                blocks.append({"type": "tool_use", "id": part.id, "name": part.name, "input": part.input})
+            elif isinstance(part, ToolResultPart):
+                blocks.append({"type": "tool_result", "tool_use_id": part.id, "content": part.content})
+        return {"role": turn.role, "content": blocks}
+
+    def encode_tool(self, tool: Any) -> Dict[str, Any]:
+        return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+
+    def assemble(self, llm: Any, conversation: Conversation, tools: Optional[List[Dict[str, Any]]],
+                 params: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"model": llm.model,
+                                   "messages": [self.encode_turn(t) for t in conversation.turns]}
+        if conversation.system:
+            payload["system"] = conversation.system
+        payload.update(params)
+        if isinstance(payload.get("stop_sequences"), str):
+            payload["stop_sequences"] = [payload["stop_sequences"]]
         if tools:
-            payload["tools"] = [{"name": t.name, "description": t.description,
-                                 "input_schema": t.input_schema} for t in tools]
-        want = current_structured()
-        if want is not None:
-            sent = native_schema(want.schema)
-            if sent is not None:
-                config = dict(payload.get("output_config") or {})
-                config.setdefault("format", {"type": "json_schema", "schema": sent})
-                payload["output_config"] = config
-            elif tools:
-                raise LLMError("this schema (a map or a recursive type) cannot be sent to Anthropic's "
-                               "native structured output, and the fallback (a forced tool call) cannot "
-                               "be combined with the request's own tools; simplify the schema or "
-                               "drop the tools for this call")
-            else:
-                payload["tools"] = [{"name": FORCED_TOOL, "description": "Reply with this object.",
-                                     "input_schema": want.schema}]
-                payload.setdefault("tool_choice", {"type": "tool", "name": FORCED_TOOL})
-        if stream:
-            payload["stream"] = True
+            payload["tools"] = tools
+        if self.cache == "auto":
+            payload.setdefault("cache_control", {"type": "ephemeral", **(
+                {"ttl": self.cache_ttl} if self.cache_ttl != "5m" else {})})
         return payload
 
-    def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
+    def check_request(self, payload: Dict[str, Any]) -> None:
+        thinking = payload.get("thinking")
+        if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+            return                                   # adaptive and newer forms: the API decides
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, int):
+            if budget < 1024:
+                raise LLMError(f"thinking budget_tokens is {budget}; Anthropic needs at least 1024")
+            if budget >= payload.get("max_tokens", 0):
+                raise LLMError(f"thinking budget_tokens ({budget}) must be below max_tokens "
+                               f"({payload.get('max_tokens')}); raise max_tokens")
+        choice = payload.get("tool_choice")
+        if isinstance(choice, dict) and choice.get("type") in ("any", "tool"):
+            raise LLMError("a forced tool_choice cannot be combined with thinking enabled (the API "
+                           "refuses it); use tool_choice auto, or turn thinking off for this call")
+
+    def native_structured(self, payload: Dict[str, Any], want: StructuredRequest) -> bool:
+        sent = native_schema(_state_as_text(want.schema))
+        if sent is None:
+            return False
+        config = dict(payload.get("output_config") or {})
+        config.setdefault("format", {"type": "json_schema", "schema": sent})
+        payload["output_config"] = config
+        return True
+
+    def force_tool(self, payload: Dict[str, Any], name: str, description: str,
+                   schema: Dict[str, Any]) -> None:
+        payload["tools"] = [{"name": FORCED_TOOL, "description": description, "input_schema": schema}]
+        payload.setdefault("tool_choice", {"type": "tool", "name": FORCED_TOOL})
+
+    def decode(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         from motif_ai.core.llm import ToolCallRequest
         if body.get("type") == "error" or body.get("error"):
             error = body.get("error") or {}
             raise LLMError(f"the server reported an error: {error.get('message') or error or body}",
                            endpoint=llm.endpoint, model=llm.model)
+        want = current_structured()
         text: List[str] = []
         calls: List[Any] = []
-        thinking = 0
+        state: List[Any] = []
         other: Dict[str, int] = {}
         forced: Optional[Dict[str, Any]] = None
         for block in body.get("content") or []:
@@ -246,20 +258,23 @@ class AnthropicMessages(Provider):
             if kind == "text":
                 text.append(block.get("text") or "")
             elif kind == "tool_use":
-                if block.get("name") == FORCED_TOOL and current_structured() is not None:
+                if block.get("name") == FORCED_TOOL and want is not None:
                     forced = block.get("input") or {}
                 else:
                     calls.append(ToolCallRequest(tool_call_id=block["id"], tool_name=block["name"],
                                                  arguments=block.get("input") or {}))
             elif kind in ("thinking", "redacted_thinking"):
-                thinking += 1
+                state.append(block)                         # whole, in order: the API checks the signature
             else:
                 other[kind or "unknown"] = other.get(kind or "unknown", 0) + 1
         raw = body.get("stop_reason") or ""
-        reason = _STOP.get(raw, raw)
+        reason = self.stop_reason(raw)
+        joined = "".join(text)
         if forced is not None:
-            text = [json.dumps(forced)]
+            joined = json.dumps(forced)
             reason = "stop" if raw == "tool_use" else reason
+        elif want is not None and want.with_state and joined:
+            joined = _state_as_object(joined)
         prompt, completion, cache = _usage(body.get("usage") or {})
         meta: Dict[str, Any] = {"provider": self.name, "model": body.get("model") or llm.model,
                                 "stop_reason": raw}
@@ -269,51 +284,47 @@ class AnthropicMessages(Provider):
         if isinstance(request_id, str) and request_id:
             meta["request_id"] = request_id
         meta.update(cache)
-        if thinking:
-            meta["thinking_blocks"] = thinking
+        if state:
+            meta["thinking_blocks"] = len(state)
         if other:
             meta["ignored_blocks"] = other
-        return Reply(text="".join(text), tool_calls=calls, finish_reason=reason,
-                     prompt_tokens=prompt, completion_tokens=completion, meta=meta)
+        return Reply(text=joined, tool_calls=calls, finish_reason=reason, prompt_tokens=prompt,
+                     completion_tokens=completion, meta=meta, state=state)
 
-    def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
-                     ) -> Generator[str, None, StreamEnd]:
-        end = StreamEnd()
-        forced_blocks: Set[int] = set()
-        for event in sse_events(lines):
-            kind = event.get("type")
-            if kind == "message_start":
-                message = event.get("message") or {}
-                end.prompt_tokens = _usage(message.get("usage") or {})[0]
-                if message.get("model"):
-                    end.meta["model"] = message["model"]
-            elif kind == "content_block_start":
-                block = event.get("content_block") or {}
-                if block.get("type") == "tool_use" and block.get("name") == FORCED_TOOL:
-                    forced_blocks.add(event.get("index", -1))
-            elif kind == "content_block_delta":
-                delta = event.get("delta") or {}
-                if delta.get("type") == "text_delta" and delta.get("text"):
-                    yield delta["text"]
-                elif (delta.get("type") == "input_json_delta" and event.get("index") in forced_blocks
-                      and delta.get("partial_json")):
-                    yield delta["partial_json"]             # the forced tool's input is the object
-            elif kind == "message_delta":
-                raw = (event.get("delta") or {}).get("stop_reason")
-                if raw:
-                    end.reason = _STOP.get(raw, raw)
-                    if raw == "tool_use" and forced_blocks:
-                        end.reason = "stop"
-                usage = event.get("usage") or {}
-                if usage.get("output_tokens") is not None:
-                    end.completion_tokens = int(usage["output_tokens"])    # cumulative
-                if usage.get("input_tokens"):
-                    end.prompt_tokens = _usage(usage)[0]
-            elif kind == "message_stop":
-                end.complete = bool(end.reason) and end.reason not in self.cut_reasons
-                return end
-            elif kind == "error":
-                raise IncompleteReplyError(
-                    f"The server reported an error mid-stream: {event.get('error') or event}",
-                    endpoint=llm.endpoint, model=llm.model)
-        return end
+    def decode_event(self, llm: Any, event: Dict[str, Any], state: StreamState) -> Optional[str]:
+        end = state.end
+        forced_blocks: Set[int] = state.scratch.setdefault("forced", set())
+        kind = event.get("type")
+        if kind == "message_start":
+            message = event.get("message") or {}
+            end.prompt_tokens = _usage(message.get("usage") or {})[0]
+            if message.get("model"):
+                end.meta["model"] = message["model"]
+        elif kind == "content_block_start":
+            block = event.get("content_block") or {}
+            if block.get("type") == "tool_use" and block.get("name") == FORCED_TOOL:
+                forced_blocks.add(event.get("index", -1))
+        elif kind == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                return delta["text"]
+            if (delta.get("type") == "input_json_delta" and event.get("index") in forced_blocks
+                    and delta.get("partial_json")):
+                return delta["partial_json"]                # the forced tool's input is the object
+        elif kind == "message_delta":
+            raw = (event.get("delta") or {}).get("stop_reason")
+            if raw:
+                end.reason = "stop" if raw == "tool_use" and forced_blocks else self.stop_reason(raw)
+            usage = event.get("usage") or {}
+            if usage.get("output_tokens") is not None:
+                end.completion_tokens = int(usage["output_tokens"])        # cumulative
+            if usage.get("input_tokens"):
+                end.prompt_tokens = _usage(usage)[0]
+        elif kind == "message_stop":
+            end.complete = bool(end.reason) and end.reason not in self.cut_reasons
+            state.done = True
+        elif kind == "error":
+            raise IncompleteReplyError(
+                f"The server reported an error mid-stream: {event.get('error') or event}",
+                endpoint=llm.endpoint, model=llm.model)
+        return None

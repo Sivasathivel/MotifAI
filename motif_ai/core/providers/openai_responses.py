@@ -5,6 +5,9 @@ Differences from Chat Completions that this adapter takes care of:
 * the conversation goes in ``input`` (tool calls and their results are items of their own);
 * tools are declared flat, ``max_tokens`` is ``max_output_tokens``;
 * structured output is ``text.format``;
+* a reasoning model's ``reasoning`` items (encrypted when ``store`` is false, which the API does by default)
+  are kept as ``provider_state`` and sent back, in order, ahead of the assistant's call items and the
+  tool outputs of the same tool loop, so the model can continue its reasoning after a tool call;
 * ``store`` is sent as ``false`` unless the caller says otherwise: the SDK keeps the conversation
   itself, so the provider is not asked to keep a copy.
 
@@ -31,6 +34,7 @@ def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             out.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
                         "output": content if isinstance(content, str) else json.dumps(content)})
             continue
+        out.extend(m.get("provider_state") or [])           # reasoning items first, unchanged
         if content:
             out.append({"role": role, "content": content})
         for call in m.get("tool_calls") or []:
@@ -41,6 +45,7 @@ def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 class OpenAIResponses(Provider):
     name = "openai-responses"
+    carries_state = True
 
     def url(self, llm: Any) -> str:
         return f"{llm.endpoint}/v1/responses"
@@ -75,9 +80,12 @@ class OpenAIResponses(Provider):
                            endpoint=llm.endpoint, model=llm.model)
         text: List[str] = []
         calls: List[Any] = []
+        state: List[Any] = []
         for item in body.get("output") or []:
             kind = item.get("type")
-            if kind == "message":
+            if kind == "reasoning":
+                state.append(item)
+            elif kind == "message":
                 for part in item.get("content") or []:
                     if part.get("type") == "output_text":
                         text.append(part.get("text") or "")
@@ -96,7 +104,7 @@ class OpenAIResponses(Provider):
         return Reply(text="".join(text), tool_calls=calls, finish_reason=reason,
                      prompt_tokens=int(usage.get("input_tokens") or 0),
                      completion_tokens=int(usage.get("output_tokens") or 0),
-                     meta=_meta(self.name, llm, body, headers))
+                     meta=_meta(self.name, llm, body, headers), state=state)
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[str, None, StreamEnd]:

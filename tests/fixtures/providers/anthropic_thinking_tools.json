@@ -1,0 +1,35 @@
+{
+ "type": "message",
+ "role": "assistant",
+ "model": "claude-haiku-5-5",
+ "stop_sequence": null,
+ "id": "msg_01TT",
+ "content": [
+  {
+   "type": "thinking",
+   "thinking": "I should look the city up.",
+   "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds"
+  },
+  {
+   "type": "redacted_thinking",
+   "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3"
+  },
+  {
+   "type": "text",
+   "text": "Let me check."
+  },
+  {
+   "type": "tool_use",
+   "id": "toolu_01A",
+   "name": "lookup",
+   "input": {
+    "city": "Oslo"
+   }
+  }
+ ],
+ "stop_reason": "tool_use",
+ "usage": {
+  "input_tokens": 40,
+  "output_tokens": 90
+ }
+}

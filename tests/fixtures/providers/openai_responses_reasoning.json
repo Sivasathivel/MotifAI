@@ -1,0 +1,26 @@
+{
+ "id": "resp_01R",
+ "object": "response",
+ "status": "completed",
+ "model": "gpt-5.4",
+ "output": [
+  {
+   "id": "rs_01",
+   "type": "reasoning",
+   "summary": [],
+   "encrypted_content": "gAAAAABo-opaque"
+  },
+  {
+   "id": "fc_01",
+   "type": "function_call",
+   "status": "completed",
+   "arguments": "{\"city\":\"Oslo\"}",
+   "call_id": "call_R1",
+   "name": "lookup"
+  }
+ ],
+ "usage": {
+  "input_tokens": 30,
+  "output_tokens": 40
+ }
+}

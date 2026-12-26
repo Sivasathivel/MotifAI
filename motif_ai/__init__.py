@@ -35,6 +35,15 @@ from motif_ai.core.state_protocol import (
     parse_reply,
     state_instruction,
 )
+from motif_ai.core.providers import (
+    LLMBackend,
+    Provider,
+    Reply,
+    WireFormat,
+    get_provider,
+    provider_names,
+    register_provider,
+)
 from motif_ai.core.exceptions import (
     MotifError,
     PoisonTurnError,
@@ -144,6 +153,14 @@ __all__ = [
     "ToolOutcomeUnknownError",
     "WorkerCrashedError",
     "StructuredOutputError",
+    # Model providers (bring your own: see motif_ai.core.providers)
+    "LLMBackend",
+    "Provider",
+    "Reply",
+    "WireFormat",
+    "get_provider",
+    "provider_names",
+    "register_provider",
     "IsolationUnavailableError",
     "AgentNotFoundError",
     "AgentQueueTimeoutError",
