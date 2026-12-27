@@ -23,7 +23,7 @@ import contextlib
 import contextvars
 import json
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Union,
+from typing import (Any, Callable, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Tuple, Union,
                     runtime_checkable)
 
 from motif_ai.core.exceptions import LLMError
@@ -115,6 +115,22 @@ class Provider:
 
     def url(self, llm: Any) -> str:
         raise NotImplementedError
+
+    def default_endpoint(self) -> Optional[str]:
+        """The address ``LLM`` uses when none is given (a provider with one well-known host says it)."""
+        return None
+
+    def prepare(self, llm: Any, url: str, payload: Dict[str, Any],
+                headers: Dict[str, str]) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """What to send for ``payload``: the keyword arguments for the HTTP post carrying the body and
+        the headers.  The default sends the JSON as it is; a provider whose requests are signed over the
+        exact body bytes (AWS) returns ``{"data": body}`` and the signed headers."""
+        return {"json": payload}, headers
+
+    def stream_source(self, resp: Any) -> Iterable[Union[str, bytes]]:
+        """What ``parse_stream`` reads from a streaming response: its lines (text events), unless the
+        stream is binary framing, which a provider reads as raw chunks."""
+        return resp.iter_lines()
 
     def stream_url(self, llm: Any) -> str:
         """Where a streaming request goes (the same as ``url`` unless the API has another address)."""

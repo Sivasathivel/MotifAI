@@ -19,7 +19,8 @@ import requests
 
 _ENV = {"openai": "OPENAI_API_KEY", "openai-responses": "OPENAI_API_KEY",
         "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-        "azure-openai": "AZURE_OPENAI_API_KEY", "azure-openai-responses": "AZURE_OPENAI_API_KEY"}
+        "azure-openai": "AZURE_OPENAI_API_KEY", "azure-openai-responses": "AZURE_OPENAI_API_KEY",
+        "bedrock": "AWS_BEARER_TOKEN_BEDROCK"}
 _TOOL = {"name": "lookup", "description": "Look up a city.",
          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
 
@@ -56,6 +57,26 @@ def _cases(provider: str, model: str) -> List[Dict[str, Any]]:
              "body": msg("Say hello in two words.", stream=True)},
             {"file": "anthropic_stream_incomplete.sse", "path": "/v1/messages", "stream": True,
              "body": msg("Write a long story about a lighthouse.", stream=True, max_tokens=16)},
+        ]
+    if provider == "bedrock":                                # a Bedrock API key (bearer); the model is the id
+        from urllib.parse import quote
+        once = f"/model/{quote(model, safe='')}/converse"
+        many = f"/model/{quote(model, safe='')}/converse-stream"
+
+        def conv(prompt: str, **extra: Any) -> Dict[str, Any]:
+            return {"messages": [{"role": "user", "content": [{"text": prompt}]}], **extra}
+        spec = {"toolSpec": {"name": _TOOL["name"], "description": _TOOL["description"],
+                             "inputSchema": {"json": _TOOL["parameters"]}}}
+        short = {"inferenceConfig": {"maxTokens": 16}}
+        return [
+            {"file": "bedrock_text.json", "path": once, "body": conv("Say hello in two words.")},
+            {"file": "bedrock_tools.json", "path": once,
+             "body": conv("What is the weather in Oslo? Use the tool.",
+                          toolConfig={"tools": [spec], "toolChoice": {"any": {}}})},
+            {"file": "bedrock_incomplete.json", "path": once, "body": conv("Write a long story about a lighthouse.", **short)},
+            {"file": "bedrock_stream.bin", "path": many, "stream": True, "body": conv("Say hello in two words.")},
+            {"file": "bedrock_stream_incomplete.bin", "path": many, "stream": True,
+             "body": conv("Write a long story about a lighthouse.", **short)},
         ]
     if provider.startswith("azure-openai"):                  # the OpenAI cases, on Azure's address
         inner = "openai-responses" if provider.endswith("responses") else "openai"
@@ -101,6 +122,8 @@ def _auth(provider: str, key: str) -> Dict[str, str]:
         return {"x-goog-api-key": key}
     if provider.startswith("azure-openai"):
         return {"api-key": key}
+    if provider == "bedrock":
+        return {"Authorization": f"Bearer {key}"}
     return {"Authorization": f"Bearer {key}"}
 
 
@@ -132,12 +155,18 @@ def main(argv: List[str] = None) -> int:
     parser.add_argument("provider")
     parser.add_argument("--model", default=None, help="default: gpt-4.1-mini, claude-haiku-5-5 (anthropic), gemini-2.5-flash (gemini)")
     parser.add_argument("--endpoint", default=None, help="default: the provider's own API")
+    parser.add_argument("--region", default=None, help="bedrock: the AWS region (or set AWS_REGION)")
     parser.add_argument("--out", default=os.path.join("tests", "fixtures", "providers"))
     args = parser.parse_args(argv)
     defaults = {"anthropic": ("claude-haiku-5-5", "https://api.anthropic.com"),
                 "gemini": ("gemini-2.5-flash", "https://generativelanguage.googleapis.com")}
     model, endpoint = defaults.get(args.provider, ("gpt-4.1-mini", "https://api.openai.com"))
     model, endpoint = args.model or model, args.endpoint or endpoint
+    if args.provider == "bedrock" and not args.endpoint:
+        region = args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+        if not region or not args.model:
+            raise SystemExit("bedrock: give --region (or set AWS_REGION) and --model (a model or inference profile id)")
+        endpoint = f"https://bedrock-runtime.{region}.amazonaws.com"
     if args.provider.startswith("azure-openai") and not args.endpoint:
         raise SystemExit("azure: give --endpoint (https://NAME.openai.azure.com) and --model (the deployment name)")
     for name in record(args.provider, model, args.out, endpoint):

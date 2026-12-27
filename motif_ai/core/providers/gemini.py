@@ -48,19 +48,18 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
 from motif_ai.core.providers.structured import inline_refs, state_as_object, state_as_text
-from motif_ai.core.providers.wireformat import StreamState, WireFormat
+from motif_ai.core.providers.wireformat import StreamState, UnknownIsCut, WireFormat
 
 DEFAULT_ENDPOINT = "https://generativelanguage.googleapis.com"
 API_VERSION = "v1beta"
 FORCED_TOOL = "motif_structured_output"
-UNKNOWN = "unknown_finish:"
 DERIVED_ID = "motif-call-"
 MAX_STOP_SEQUENCES = 5
 
@@ -71,13 +70,6 @@ GENERATION_KEYS = frozenset({
     "maxOutputTokens", "temperature", "topP", "topK", "stopSequences", "candidateCount", "seed",
     "presencePenalty", "frequencyPenalty", "responseLogprobs", "logprobs", "responseMimeType",
     "responseJsonSchema", "responseModalities", "thinkingConfig", "mediaResolution", "speechConfig"})
-
-
-class _Cuts(tuple):
-    """The finish reasons that raise: the listed ones and every ``unknown_finish:`` one."""
-
-    def __contains__(self, reason: object) -> bool:
-        return super().__contains__(reason) or (isinstance(reason, str) and reason.startswith(UNKNOWN))
 
 
 def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
@@ -101,7 +93,8 @@ class Gemini(WireFormat):
                 "RECITATION": "content_filter", "BLOCKLIST": "content_filter",
                 "PROHIBITED_CONTENT": "content_filter", "SPII": "content_filter",
                 "LANGUAGE": "content_filter", "IMAGE_SAFETY": "content_filter"}
-    cut_reasons = _Cuts(("length", "content_filter"))
+    cut_reasons = UnknownIsCut(("length", "content_filter"))
+    unknown_is_cut = True
     retry_statuses = (408,)
     carries_state = True
 
@@ -111,6 +104,9 @@ class Gemini(WireFormat):
         self.api_version = api_version
 
     # -- address and headers ---------------------------------------------------------------------
+
+    def default_endpoint(self) -> Optional[str]:
+        return DEFAULT_ENDPOINT
 
     def _base(self, llm: Any, method: str) -> str:
         model = (llm.model or "")
@@ -212,16 +208,6 @@ class Gemini(WireFormat):
             "mode": "ANY", "allowedFunctionNames": [FORCED_TOOL]}})
 
     # -- reply -----------------------------------------------------------------------------------
-
-    def stop_reason(self, raw: Optional[str]) -> str:
-        mapped = self.stop_map.get(raw or "")
-        return mapped if mapped is not None else f"{UNKNOWN}{raw or '(none)'}"
-
-    def extend(self, stop_map: Optional[Mapping[str, str]] = None, cut_reasons: Iterable[str] = (),
-               retry_statuses: Iterable[int] = ()) -> "Gemini":
-        super().extend(stop_map, (), retry_statuses)
-        self.cut_reasons = _Cuts(tuple(self.cut_reasons) + tuple(cut_reasons))
-        return self
 
     def decode(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         from motif_ai.core.llm import ToolCallRequest

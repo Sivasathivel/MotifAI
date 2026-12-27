@@ -1,0 +1,36 @@
+{
+ "output": {
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "reasoningContent": {
+      "reasoningText": {
+       "text": "The user greets me.",
+       "signature": "c2ln"
+      }
+     }
+    },
+    {
+     "reasoningContent": {
+      "redactedContent": "cmVkYWN0ZWQ="
+     }
+    },
+    {
+     "text": "Hello!"
+    }
+   ]
+  }
+ },
+ "stopReason": "end_turn",
+ "usage": {
+  "inputTokens": 13,
+  "outputTokens": 3,
+  "totalTokens": 16,
+  "cacheReadInputTokens": 0,
+  "cacheWriteInputTokens": 0
+ },
+ "metrics": {
+  "latencyMs": 420
+ }
+}

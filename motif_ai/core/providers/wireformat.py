@@ -30,6 +30,17 @@ from motif_ai.core.providers.conversation import Conversation, Turn, conversatio
 
 _TOKEN_ALIASES = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
+#: prefix of the finish reason given to a value the format does not know (see ``unknown_is_cut``)
+UNKNOWN_FINISH = "unknown_finish:"
+
+
+class UnknownIsCut(tuple):
+    """The finish reasons that raise ``IncompleteReplyError``: the listed ones, and every value the format
+    did not know (``unknown_finish:<VALUE>``), so nothing unforeseen passes as a normal ending."""
+
+    def __contains__(self, reason: object) -> bool:
+        return super().__contains__(reason) or (isinstance(reason, str) and reason.startswith(UNKNOWN_FINISH))
+
 
 @dataclass
 class StreamState:
@@ -48,6 +59,9 @@ class WireFormat(Provider):
     default_max_tokens: Optional[int] = None
     carries_state = False
     start_with_user = True
+    #: ``True``: a finish reason that is not in ``stop_map`` (or is missing) is a cut named
+    #: ``unknown_finish:<VALUE>``; ``False``: it is passed through as it is.  Pair with ``UnknownIsCut``.
+    unknown_is_cut = False
 
     # -- what a format says ---------------------------------------------------------------------
 
@@ -87,8 +101,10 @@ class WireFormat(Provider):
         """Refuse a request the API will refuse, before it is sent (raise ``LLMError``)."""
 
     def stop_reason(self, raw: Optional[str]) -> str:
-        raw = raw or ""
-        return self.stop_map.get(raw, raw)
+        mapped = self.stop_map.get(raw or "")
+        if mapped is not None:
+            return mapped
+        return f"{UNKNOWN_FINISH}{raw or '(none)'}" if self.unknown_is_cut else (raw or "")
 
     # -- what the base does ---------------------------------------------------------------------
 
@@ -147,17 +163,22 @@ class WireFormat(Provider):
         ``cut_reasons`` adds ours that must raise ``IncompleteReplyError``, ``retry_statuses`` adds HTTP
         statuses to retry.  The class-level tables are left alone."""
         self.stop_map = {**self.stop_map, **(stop_map or {})}
-        self.cut_reasons = tuple(self.cut_reasons) + tuple(cut_reasons)
+        self.cut_reasons = type(self.cut_reasons)(tuple(self.cut_reasons) + tuple(cut_reasons))
         self.retry_statuses = tuple(self.retry_statuses) + tuple(retry_statuses)
         return self
 
     def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         return self.decode(llm, body, headers)
 
+    def events(self, source: Iterable[Union[str, bytes]]) -> Iterable[Dict[str, Any]]:
+        """The events of a stream, as dicts, from what ``stream_source`` gives (SSE ``data:`` lines unless a
+        format overrides this for a binary framing)."""
+        return sse_events(source)
+
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[str, None, StreamEnd]:
         state = StreamState()
-        for event in sse_events(lines):
+        for event in self.events(lines):
             text = self.decode_event(llm, event, state)
             if text:
                 yield text

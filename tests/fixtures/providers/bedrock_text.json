@@ -1,0 +1,23 @@
+{
+ "output": {
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "Hello there!"
+    }
+   ]
+  }
+ },
+ "stopReason": "end_turn",
+ "usage": {
+  "inputTokens": 13,
+  "outputTokens": 3,
+  "totalTokens": 16,
+  "cacheReadInputTokens": 2,
+  "cacheWriteInputTokens": 0
+ },
+ "metrics": {
+  "latencyMs": 420
+ }
+}

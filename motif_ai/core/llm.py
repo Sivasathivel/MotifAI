@@ -178,7 +178,7 @@ class LLM:
                 if endpoint.endswith(suffix):
                     endpoint = endpoint[: -len(suffix)]
                     break
-        self.endpoint = endpoint or None
+        self.endpoint = endpoint or self.provider.default_endpoint() or None
         self.model = model
         self._extra_headers = headers or {}
         self.timeout = timeout
@@ -322,6 +322,7 @@ class LLM:
         payload = self.provider.build_request(self, messages, tools, kwargs)
         hdrs = self.provider.headers(self)
         url = self.provider.url(self)
+        send, hdrs = self.provider.prepare(self, url, payload, hdrs)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
 
@@ -334,7 +335,7 @@ class LLM:
             req_start = time.time()
             try:
                 resp = self._session().post(
-                    url, json=payload, headers=hdrs, timeout=self.timeout)
+                    url, headers=hdrs, timeout=self.timeout, **send)
             except requests.ConnectionError as exc:
                 delay = self._retry_delay(attempt, None)
                 last_exc = RuntimeError(
@@ -498,6 +499,7 @@ class LLM:
         payload = self.provider.build_request(self, messages, None, kwargs, stream=True)
         hdrs = self.provider.headers(self)
         url = self.provider.stream_url(self)
+        send, hdrs = self.provider.prepare(self, url, payload, hdrs)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
         resp = None
@@ -510,7 +512,7 @@ class LLM:
             started = time.time()
             try:
                 resp = self._session().post(
-                    url, json=payload, headers=hdrs, timeout=self.timeout, stream=True
+                    url, headers=hdrs, timeout=self.timeout, stream=True, **send
                 )
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
@@ -562,7 +564,7 @@ class LLM:
 
         end = None
         with resp:
-            parsed = self.provider.parse_stream(self, resp.iter_lines())
+            parsed = self.provider.parse_stream(self, self.provider.stream_source(resp))
             while True:
                 try:
                     text = next(parsed)

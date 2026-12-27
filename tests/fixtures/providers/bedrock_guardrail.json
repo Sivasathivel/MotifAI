@@ -1,0 +1,23 @@
+{
+ "output": {
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "Sorry, the model cannot answer that."
+    }
+   ]
+  }
+ },
+ "stopReason": "guardrail_intervened",
+ "usage": {
+  "inputTokens": 13,
+  "outputTokens": 3,
+  "totalTokens": 16,
+  "cacheReadInputTokens": 0,
+  "cacheWriteInputTokens": 0
+ },
+ "metrics": {
+  "latencyMs": 420
+ }
+}

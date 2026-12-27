@@ -1,0 +1,19 @@
+{
+ "output": {
+  "message": {
+   "role": "assistant",
+   "content": []
+  }
+ },
+ "stopReason": "malformed_tool_use",
+ "usage": {
+  "inputTokens": 13,
+  "outputTokens": 3,
+  "totalTokens": 16,
+  "cacheReadInputTokens": 0,
+  "cacheWriteInputTokens": 0
+ },
+ "metrics": {
+  "latencyMs": 420
+ }
+}

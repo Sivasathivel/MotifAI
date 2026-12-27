@@ -29,12 +29,15 @@ def fixture(name):
 @pytest.fixture
 def server():
     """Serves what the test puts in ``state["answers"]`` as ``(status, headers, body)``."""
-    state = {"answers": [], "bodies": [], "paths": []}
+    state = {"answers": [], "bodies": [], "paths": [], "headers": [], "raw": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             state["paths"].append(self.path)
-            state["bodies"].append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            state["raw"].append(raw)
+            state["headers"].append(dict(self.headers))
+            state["bodies"].append(json.loads(raw))
             status, headers, body = state["answers"].pop(0)
             self.send_response(status)
             for k, v in headers.items():
@@ -70,7 +73,7 @@ def responses_llm(server, **kw):
 
 def test_the_fixtures_say_which_are_only_documented():
     documented = sorted(n for n, s in STATUS.items() if s == "documented")
-    assert set(STATUS) == {n for n in os.listdir(FIXTURES) if n.endswith((".json", ".sse")) and n != "STATUS.json"}
+    assert set(STATUS) == {n for n in os.listdir(FIXTURES) if n.endswith((".json", ".sse", ".bin")) and n != "STATUS.json"}
     print("fixtures still only documented, not recorded:", documented)     # shown with -s
 
 

@@ -17,7 +17,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 
 from motif_ai.core.exceptions import StructuredOutputError
 from motif_ai.core.providers.base import STATE_KEY, StructuredRequest
@@ -204,4 +204,49 @@ def inline_refs(schema: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     try:
         return walk(root)
     except KeyError:
+        return None
+
+
+# keywords the native structured mode rejects; validation here is authoritative, so dropping them
+# from the copy that is sent loses nothing
+_DROP = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "not",
+         "nullable", "$schema", "examples", "uniqueItems", "maxItems", "contains"}
+
+
+class _Inexpressible(Exception):
+    """The schema cannot be sent to the native structured mode."""
+
+
+def native_schema(schema: Mapping[str, Any], also_drop: Iterable[str] = ()) -> Optional[Dict[str, Any]]:
+    """A copy of ``schema`` that a strict native structured mode accepts (Anthropic, Bedrock): every object
+    closed with ``additionalProperties: false``, keywords the mode rejects removed (``also_drop`` adds to
+    them), ``oneOf`` as ``anyOf``; ``None`` when it cannot be expressed there (open objects such as maps,
+    recursive references).  The reply is validated against the original, so nothing is lost."""
+    drop = _DROP | set(also_drop)
+    root = copy.deepcopy(dict(schema))
+    defs = {**(root.get("$defs") or {}), **(root.get("definitions") or {})}
+    if has_ref_cycle(defs):
+        return None
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [walk(n) for n in node]
+        if not isinstance(node, dict):
+            return node
+        out = {k: walk(v) for k, v in node.items()
+               if k not in drop and not (k == "minItems" and v not in (0, 1))}
+        if "oneOf" in out:
+            out["anyOf"] = out.get("anyOf", []) + out.pop("oneOf")
+        is_object = out.get("type") == "object" or "properties" in out
+        if is_object:
+            extra = out.get("additionalProperties", None)
+            if extra not in (None, False):
+                raise _Inexpressible                       # a map: cannot be said with ``false``
+            if extra is None and not out.get("properties"):
+                raise _Inexpressible                       # a free-form object
+            out["additionalProperties"] = False
+        return out
+    try:
+        return walk(root)
+    except _Inexpressible:
         return None

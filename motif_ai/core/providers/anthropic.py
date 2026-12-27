@@ -32,7 +32,6 @@ Not here (spec §22A): images and documents (M7b-6), streaming tool calls.
 """
 from __future__ import annotations
 
-import copy
 import json
 from typing import Any, Dict, List, Mapping, Optional, Set
 
@@ -40,7 +39,7 @@ from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
-from motif_ai.core.providers.structured import has_ref_cycle, state_as_object, state_as_text
+from motif_ai.core.providers.structured import native_schema, state_as_object, state_as_text
 from motif_ai.core.providers.wireformat import StreamState, WireFormat
 
 API_VERSION = "2023-06-01"
@@ -49,48 +48,6 @@ FORCED_TOOL = "motif_structured_output"
 _STOP = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls",
          "max_tokens": "length", "model_context_window_exceeded": "length",
          "refusal": "content_filter"}
-
-# keywords the native structured mode rejects; validation here is authoritative, so dropping them
-# from the copy that is sent loses nothing
-_DROP = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "not",
-         "nullable", "$schema", "examples", "uniqueItems", "maxItems", "contains"}
-
-
-class _Inexpressible(Exception):
-    """The schema cannot be sent to the native structured mode."""
-
-
-def native_schema(schema: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """A copy of ``schema`` that the native structured mode accepts, or ``None`` when it cannot be
-    expressed there (open objects such as maps, recursive references)."""
-    root = copy.deepcopy(dict(schema))
-    defs = {**(root.get("$defs") or {}), **(root.get("definitions") or {})}
-    if has_ref_cycle(defs):
-        return None
-
-    def walk(node: Any) -> Any:
-        if isinstance(node, list):
-            return [walk(n) for n in node]
-        if not isinstance(node, dict):
-            return node
-        out = {k: walk(v) for k, v in node.items()
-               if k not in _DROP and not (k == "minItems" and v not in (0, 1))}
-        if "oneOf" in out:
-            out["anyOf"] = out.get("anyOf", []) + out.pop("oneOf")
-        is_object = out.get("type") == "object" or "properties" in out
-        if is_object:
-            extra = out.get("additionalProperties", None)
-            if extra not in (None, False):
-                raise _Inexpressible                       # a map: cannot be said with ``false``
-            if extra is None and not out.get("properties"):
-                raise _Inexpressible                       # a free-form object
-            out["additionalProperties"] = False
-        return out
-    try:
-        return walk(root)
-    except _Inexpressible:
-        return None
-
 
 def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     extra = {k: int(usage[k]) for k in ("cache_creation_input_tokens", "cache_read_input_tokens")

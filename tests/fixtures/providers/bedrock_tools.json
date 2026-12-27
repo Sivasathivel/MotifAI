@@ -1,0 +1,30 @@
+{
+ "output": {
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "I'll look that up."
+    },
+    {
+     "toolUse": {
+      "toolUseId": "tooluse_abc123",
+      "name": "lookup",
+      "input": {
+       "city": "Oslo"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "stopReason": "tool_use",
+ "usage": {
+  "inputTokens": 40,
+  "outputTokens": 18,
+  "totalTokens": 58
+ },
+ "metrics": {
+  "latencyMs": 420
+ }
+}

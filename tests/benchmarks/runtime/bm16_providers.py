@@ -7,7 +7,9 @@ A local server (the same for every variant) answers instantly; each variant make
 * ``openai-responses``: ``LLM(provider="openai-responses").chat``;
 * ``anthropic``: ``LLM(provider="anthropic").chat`` (Messages API; includes merging turns and the
   system prompt);
-* ``gemini``: ``LLM(provider="gemini").chat`` (generateContent; routes parameters, nests the system prompt).
+* ``gemini``: ``LLM(provider="gemini").chat`` (generateContent; routes parameters, nests the system prompt);
+* ``bedrock``: ``LLM(provider="bedrock").chat`` (Converse, **with SigV4 signing of every request**; the stream is
+  AWS binary event-stream frames).
 
 Reported: warm p50 of each, the cost over raw (the adapter and the shared loop: permits, retries
 bookkeeping, observability, meta), and, for a stream whose server waits ``FIRST_S`` before the first
@@ -25,7 +27,9 @@ from typing import Any, Dict
 import requests
 
 from motif_ai.core.llm import LLM, Message
+from motif_ai.core.providers import BedrockConverse
 from tests.benchmarks.runtime import harness as h
+from tests.eventstream_util import event as frame
 
 FIRST_S, GAP_S, PIECES = 0.05, 0.005, 5
 CHAT = {"id": "c", "model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -36,6 +40,8 @@ MESSAGES = {"id": "m", "type": "message", "role": "assistant", "model": "m", "st
             "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 1}}
 GENERATE = {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1}}
+CONVERSE = {"output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}}, "stopReason": "end_turn",
+            "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4}, "metrics": {"latencyMs": 1}}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -46,13 +52,18 @@ class _Handler(BaseHTTPRequestHandler):
         responses = self.path.endswith("/responses")
         messages = self.path.endswith("/messages")
         gemini = ":generateContent" in self.path or ":streamGenerateContent" in self.path
-        if body.get("stream") or ":streamGenerateContent" in self.path:
+        converse = "/converse" in self.path
+        if body.get("stream") or ":streamGenerateContent" in self.path or self.path.endswith("/converse-stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             time.sleep(FIRST_S)
             for i in range(PIECES):
+                if converse:
+                    self._chunk(frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": f"t{i}"}}), binary=True)
+                    time.sleep(GAP_S)
+                    continue
                 if gemini:
                     event = {"candidates": [{"content": {"role": "model", "parts": [{"text": f"t{i}"}]}}]}
                 elif messages:
@@ -64,7 +75,10 @@ class _Handler(BaseHTTPRequestHandler):
                     event = {"choices": [{"delta": {"content": f"t{i}"}}]}
                 self._chunk(f"data: {json.dumps(event)}\n\n")
                 time.sleep(GAP_S)
-            if gemini:
+            if converse:
+                self._chunk(frame("messageStop", {"stopReason": "end_turn"}) +
+                            frame("metadata", {"usage": {"inputTokens": 3, "outputTokens": 5}}), binary=True)
+            elif gemini:
                 self._chunk('data: {"candidates": [{"finishReason": "STOP"}], '
                             '"usageMetadata": {"candidatesTokenCount": 5}}\n\n')
             elif messages:
@@ -78,15 +92,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._chunk("data: [DONE]\n\n")
             self.wfile.write(b"0\r\n\r\n")
             return
-        data = json.dumps(GENERATE if gemini else MESSAGES if messages else RESPONSES if responses else CHAT).encode()
+        data = json.dumps(CONVERSE if converse else GENERATE if gemini else MESSAGES if messages else RESPONSES if responses else CHAT).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
-    def _chunk(self, text: str) -> None:
-        raw = text.encode()
+    def _chunk(self, text, binary: bool = False) -> None:
+        raw = text if binary else text.encode()
         self.wfile.write(f"{len(raw):x}\r\n".encode() + raw + b"\r\n")
         self.wfile.flush()
 
@@ -101,6 +115,8 @@ def _calls(url: str, count: int) -> Dict[str, Any]:
     resp = LLM(endpoint=url, model="m", provider="openai-responses")
     claude = LLM(endpoint=url, model="m", provider="anthropic", api_key="k")
     gem = LLM(endpoint=url, model="m", provider="gemini", api_key="k")
+    bed = LLM(endpoint=url, model="m", provider=BedrockConverse(region="us-east-1",
+                                                               credentials=lambda: ("AKID", "SECRET")))
 
     def raw(i):
         session.post(f"{url}/v1/chat/completions", json={"model": "m", "messages": [
@@ -125,11 +141,13 @@ def _calls(url: str, count: int) -> Dict[str, Any]:
            "openai-responses": h.time_ops(lambda i: resp.chat(messages), count),
            "anthropic": h.time_ops(lambda i: claude.chat(messages), count),
            "gemini": h.time_ops(lambda i: gem.chat(messages), count),
+           "bedrock": h.time_ops(lambda i: bed.chat(messages), count),
            "ttft": {"raw": [raw_stream() for _ in range(10)],
                     "openai": [ttft(chat) for _ in range(10)],
                     "openai-responses": [ttft(resp) for _ in range(10)],
                     "anthropic": [ttft(claude) for _ in range(10)],
-                    "gemini": [ttft(gem) for _ in range(10)]}}
+                    "gemini": [ttft(gem) for _ in range(10)],
+                    "bedrock": [ttft(bed) for _ in range(10)]}}
     return out
 
 
@@ -145,9 +163,9 @@ def run(reps: int = 5, quick: bool = False) -> Dict[str, Any]:
     warm = lambda k: h.median([h.percentile([x * 1000 for x in r[k][20:]], 50) for r in runs])      # noqa: E731
     first = lambda k: h.median([h.percentile([x * 1000 for x in r["ttft"][k]], 50) for r in runs])  # noqa: E731
     summary: Dict[str, Dict[str, Any]] = {}
-    for name in ("raw", "openai", "openai-responses", "anthropic", "gemini"):
+    for name in ("raw", "openai", "openai-responses", "anthropic", "gemini", "bedrock"):
         summary[f"BM-16 call p50, {name}"] = {"value": warm(name), "unit": "ms", "gate": None}
-    for name in ("openai", "openai-responses", "anthropic", "gemini"):
+    for name in ("openai", "openai-responses", "anthropic", "gemini", "bedrock"):
         summary[f"BM-16 adapter cost over raw, {name}"] = {
             "value": warm(name) - warm("raw"), "unit": "ms", "gate": None}
         summary[f"BM-16 time to first token over raw, {name}"] = {
@@ -156,4 +174,4 @@ def run(reps: int = 5, quick: bool = False) -> Dict[str, Any]:
     return h.make_result("BM-16", "Providers: adapter cost over raw HTTP and time to first token",
                          {"calls": count, "reps": reps, "first_s": FIRST_S, "gap_s": GAP_S}, {
                              k: {"warm_p50_ms_per_rep": [h.percentile([x * 1000 for x in r[k][20:]], 50) for r in runs]}
-                             for k in ("raw", "openai", "openai-responses", "anthropic", "gemini")}, summary)
+                             for k in ("raw", "openai", "openai-responses", "anthropic", "gemini", "bedrock")}, summary)
