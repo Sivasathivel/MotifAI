@@ -46,6 +46,8 @@ def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 class OpenAIResponses(Provider):
     name = "openai-responses"
     carries_state = True
+    #: stream event types that carry a server-side failure
+    error_events = ("response.failed", "error")
 
     def url(self, llm: Any) -> str:
         return f"{llm.endpoint}/v1/responses"
@@ -127,7 +129,7 @@ class OpenAIResponses(Provider):
                     return end
                 end.reason, end.complete = "stop", True
                 return end
-            elif kind in ("response.failed", "error"):
+            elif kind in self.error_events:
                 detail = event.get("error") or (event.get("response") or {}).get("error") or event
                 raise IncompleteReplyError(f"The server reported an error mid-stream: {detail}",
                                            endpoint=llm.endpoint, model=llm.model)

@@ -1,0 +1,87 @@
+{
+ "id": "chatcmpl-EzCshnR4O39IHjSZBD5b5sqThVfr0",
+ "object": "chat.completion",
+ "created": 1798256231,
+ "model": "gpt-4.1-mini",
+ "choices": [
+  {
+   "index": 0,
+   "message": {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call_dmZ64itNAQzVdkQ4Ia18jPcH",
+      "type": "function",
+      "function": {
+       "name": "lookup",
+       "arguments": "{\"city\":\"Oslo\"}"
+      }
+     }
+    ],
+    "refusal": null,
+    "annotations": []
+   },
+   "logprobs": null,
+   "finish_reason": "tool_calls",
+   "content_filter_results": {
+    "hate": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "self_harm": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "sexual": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "violence": {
+     "filtered": false,
+     "severity": "safe"
+    }
+   }
+  }
+ ],
+ "usage": {
+  "prompt_tokens": 52,
+  "completion_tokens": 14,
+  "total_tokens": 66,
+  "prompt_tokens_details": {
+   "cached_tokens": 0,
+   "audio_tokens": 0
+  },
+  "completion_tokens_details": {
+   "reasoning_tokens": 0,
+   "audio_tokens": 0,
+   "accepted_prediction_tokens": 0,
+   "rejected_prediction_tokens": 0
+  }
+ },
+ "service_tier": "default",
+ "system_fingerprint": "fp_63ed1f208e",
+ "prompt_filter_results": [
+  {
+   "prompt_index": 0,
+   "content_filter_results": {
+    "hate": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "self_harm": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "sexual": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "violence": {
+     "filtered": false,
+     "severity": "safe"
+    }
+   }
+  }
+ ]
+}

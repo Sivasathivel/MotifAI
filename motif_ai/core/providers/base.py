@@ -23,7 +23,7 @@ import contextlib
 import contextvars
 import json
 from dataclasses import dataclass, field
-from typing import (Any, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Type, Union,
+from typing import (Any, Callable, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Union,
                     runtime_checkable)
 
 from motif_ai.core.exceptions import LLMError
@@ -91,6 +91,17 @@ def sse_events(lines: Iterable[Union[str, bytes]]) -> Generator[Dict[str, Any], 
             yield event
 
 
+def header_value(headers: Optional[Mapping[str, str]], name: str) -> Optional[str]:
+    """``headers[name]`` whatever the case of the key (``requests`` headers already ignore case; a plain
+    dict does not)."""
+    if not headers:
+        return None
+    value = headers.get(name)
+    if value is None:
+        value = headers.get(name.lower())
+    return value
+
+
 class Provider:
     """An HTTP provider adapter.  Subclass, set ``name``, override what differs, register."""
 
@@ -109,8 +120,20 @@ class Provider:
         """Where a streaming request goes (the same as ``url`` unless the API has another address)."""
         return self.url(llm)
 
+    def retry_after(self, headers: Mapping[str, str]) -> Optional[float]:
+        """Seconds the server asks us to wait (from a 429/5xx reply's headers), or ``None``: the standard
+        ``Retry-After`` in seconds (an HTTP date is not read).  A provider with its own header overrides."""
+        raw = header_value(headers, "Retry-After")
+        try:
+            return max(float(raw), 0.0) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def error_detail(self, body: Any) -> Optional[str]:
+        """A clearer message for an error reply's JSON body than its ``error.message``, or ``None``."""
+        return None
+
     def headers(self, llm: Any) -> Dict[str, str]:
-        """Content type, authentication and the extra headers of the LLM."""
         hdrs: Dict[str, str] = {"Content-Type": "application/json"}
         if llm.api_key:
             hdrs["Authorization"] = f"Bearer {llm.api_key}"
@@ -152,28 +175,32 @@ class LLMBackend(Protocol):
     def stream_chat(self, messages: List[Any], **kwargs: Any) -> Generator[str, None, None]: ...
 
 
-_registry: Dict[str, Provider] = {}
+_registry: Dict[str, Union[Provider, Callable[[], Provider]]] = {}
 
 
-def register_provider(name: str, provider: Union[Provider, Type[Provider]], *,
+def register_provider(name: str, provider: Union[Provider, Callable[[], Provider]], *,
                       replace: bool = False) -> None:
-    """Make ``LLM(provider=name)`` use ``provider`` (an instance, or a class that is built without
-    arguments).  Registering a name twice is an error unless ``replace=True``."""
+    """Make ``LLM(provider=name)`` use ``provider``: an instance (shared by every LLM that names it) or a
+    class / callable that takes no arguments (a **factory**: each LLM gets a provider of its own, so
+    changing one, e.g. ``extend()``, never reaches another).  Whatever is registered must be a
+    :class:`Provider`; a provider that needs arguments is passed to ``LLM`` as an instance.  Registering
+    a name twice is an error unless ``replace=True``."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("a provider needs a name")
-    instance = provider() if isinstance(provider, type) else provider
-    if not isinstance(instance, Provider):
-        raise TypeError(f"{name!r}: a provider must be a motif_ai Provider, got {type(instance).__name__}")
+    probe = provider if isinstance(provider, Provider) else provider() if callable(provider) else provider
+    if not isinstance(probe, Provider):
+        raise TypeError(f"{name!r}: a provider must be a motif_ai Provider, got {type(probe).__name__}")
     if name in _registry and not replace:
         raise ValueError(f"provider {name!r} is already registered (replace=True to replace it)")
-    _registry[name] = instance
+    _registry[name] = provider
 
 
 def get_provider(name: str) -> Provider:
     try:
-        return _registry[name]
+        entry = _registry[name]
     except KeyError:
         raise ValueError(f"unknown provider {name!r}; known: {', '.join(sorted(_registry))}") from None
+    return entry if isinstance(entry, Provider) else entry()
 
 
 def provider_names() -> List[str]:

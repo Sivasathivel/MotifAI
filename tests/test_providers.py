@@ -244,3 +244,22 @@ def test_meta_over_the_limit_or_not_json_is_an_error_naming_the_key():
     with pytest.raises(LLMError, match="'weights'"):
         _encode_reply(Message("assistant", "hi", meta={"weights": "x" * (70 * 1024)}))
     assert check_meta(None) == {} and check_meta({"a": 1}) == {"a": 1}
+
+
+def test_every_registered_provider_is_a_provider_and_a_class_is_a_factory():
+    from motif_ai.core.providers import Provider
+    assert all(isinstance(get_provider(n), Provider) for n in provider_names())
+    assert {"openai", "openai-responses", "anthropic", "gemini", "azure-openai",
+            "azure-openai-responses"} <= set(provider_names())
+    # registered as a class: every LLM gets a provider of its own, so changing one reaches no other
+    assert get_provider("gemini") is not get_provider("gemini")
+    get_provider("gemini").extend(stop_map={"X": "stop"})
+    assert "X" not in get_provider("gemini").stop_map
+    # registered as an instance: shared, as the owner of the instance intends
+    shared = Echo()
+    register_provider("shared-test", shared, replace=True)
+    assert get_provider("shared-test") is shared and LLM(provider="shared-test").provider is shared
+    register_provider("factory-test", lambda: Echo(), replace=True)
+    assert get_provider("factory-test") is not get_provider("factory-test")
+    with pytest.raises(TypeError):
+        register_provider("bad-factory", lambda: object(), replace=True)

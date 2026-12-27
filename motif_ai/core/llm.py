@@ -252,6 +252,14 @@ class LLM:
         except Exception:
             return resp.text
 
+    def _error_detail(self, resp: requests.Response) -> str:
+        """The provider's own account of an error reply, else the generic one."""
+        try:
+            clearer = self.provider.error_detail(resp.json())
+        except Exception:                                    # noqa: BLE001  (not JSON: use the generic)
+            clearer = None
+        return clearer or self._extract_error_detail(resp)
+
     @staticmethod
     def _is_retryable(status_code: int) -> bool:
         """Return True for transient server-side errors worth retrying."""
@@ -268,12 +276,9 @@ class LLM:
         backoff capped at 60 s.
         """
         if resp is not None:
-            raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-            if raw is not None:
-                try:
-                    return max(float(raw), 0.0)
-                except ValueError:
-                    pass
+            asked = self.provider.retry_after(resp.headers)
+            if asked is not None:
+                return asked
         return min(self.retry_base_delay * (2 ** attempt), 60.0)
 
     # ------------------------------------------------------------------
@@ -285,7 +290,7 @@ class LLM:
         status = getattr(resp, "status_code", None)
         if isinstance(status, int):              # feedback never decides the fate of a request
             headers = getattr(resp, "headers", None) or {}
-            provider_feedback(self.endpoint, status, headers.get("Retry-After"))
+            provider_feedback(self.endpoint, status, self.provider.retry_after(headers))
 
     def _post(self, *args: Any, **kwargs: Any) -> Union[str, ToolCallMessage]:
         """:meth:`_send` under the provider's concurrency limit, if one is set."""
@@ -369,7 +374,7 @@ class LLM:
             if resp.ok:
                 break
 
-            detail = self._extract_error_detail(resp)
+            detail = self._error_detail(resp)
             if self._retryable(resp.status_code) and attempt < self.max_retries:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
@@ -521,7 +526,7 @@ class LLM:
             self._report(resp)
             if resp.ok:
                 break
-            detail = self._extract_error_detail(resp)
+            detail = self._error_detail(resp)
             if self._retryable(resp.status_code) and attempt < self.max_retries:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp

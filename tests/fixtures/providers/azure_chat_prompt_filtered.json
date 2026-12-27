@@ -1,0 +1,30 @@
+{
+ "error": {
+  "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+  "type": null,
+  "param": "prompt",
+  "code": "content_filter",
+  "status": 400,
+  "innererror": {
+   "code": "ResponsibleAIPolicyViolation",
+   "content_filter_result": {
+    "hate": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "self_harm": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "sexual": {
+     "filtered": false,
+     "severity": "safe"
+    },
+    "violence": {
+     "filtered": true,
+     "severity": "high"
+    }
+   }
+  }
+ }
+}

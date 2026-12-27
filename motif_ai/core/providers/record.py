@@ -18,7 +18,8 @@ from typing import Any, Dict, List
 import requests
 
 _ENV = {"openai": "OPENAI_API_KEY", "openai-responses": "OPENAI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
+        "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
+        "azure-openai": "AZURE_OPENAI_API_KEY", "azure-openai-responses": "AZURE_OPENAI_API_KEY"}
 _TOOL = {"name": "lookup", "description": "Look up a city.",
          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
 
@@ -56,6 +57,10 @@ def _cases(provider: str, model: str) -> List[Dict[str, Any]]:
             {"file": "anthropic_stream_incomplete.sse", "path": "/v1/messages", "stream": True,
              "body": msg("Write a long story about a lighthouse.", stream=True, max_tokens=16)},
         ]
+    if provider.startswith("azure-openai"):                  # the OpenAI cases, on Azure's address
+        inner = "openai-responses" if provider.endswith("responses") else "openai"
+        return [{**c, "file": c["file"].replace("openai_chat", "azure_chat").replace("openai_responses", "azure_responses"),
+                 "path": "/openai/v1" + c["path"][len("/v1"):]} for c in _cases(inner, model)]
     if provider == "gemini":
         def gen(prompt: str, **extra: Any) -> Dict[str, Any]:
             return {"contents": [{"role": "user", "parts": [{"text": prompt}]}], **extra}
@@ -94,6 +99,8 @@ def _auth(provider: str, key: str) -> Dict[str, str]:
         return {"x-api-key": key, "anthropic-version": "2023-06-01"}
     if provider == "gemini":
         return {"x-goog-api-key": key}
+    if provider.startswith("azure-openai"):
+        return {"api-key": key}
     return {"Authorization": f"Bearer {key}"}
 
 
@@ -131,6 +138,8 @@ def main(argv: List[str] = None) -> int:
                 "gemini": ("gemini-2.5-flash", "https://generativelanguage.googleapis.com")}
     model, endpoint = defaults.get(args.provider, ("gpt-4.1-mini", "https://api.openai.com"))
     model, endpoint = args.model or model, args.endpoint or endpoint
+    if args.provider.startswith("azure-openai") and not args.endpoint:
+        raise SystemExit("azure: give --endpoint (https://NAME.openai.azure.com) and --model (the deployment name)")
     for name in record(args.provider, model, args.out, endpoint):
         print("recorded", name)
     return 0
