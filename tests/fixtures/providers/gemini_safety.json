@@ -1,0 +1,23 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "I will not"
+     }
+    ]
+   },
+   "finishReason": "SAFETY",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 8,
+  "candidatesTokenCount": 4,
+  "totalTokenCount": 12
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}

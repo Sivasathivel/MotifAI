@@ -1,0 +1,23 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "The lighthouse stood on"
+     }
+    ]
+   },
+   "finishReason": "MAX_TOKENS",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 8,
+  "candidatesTokenCount": 16,
+  "totalTokenCount": 24
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}

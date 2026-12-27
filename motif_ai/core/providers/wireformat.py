@@ -131,9 +131,25 @@ class WireFormat(Provider):
                     "request's own tools; simplify the schema or drop the tools for this call")
             self.force_tool(payload, "motif_structured_output", "Reply with this object.", want.schema)
         if stream:
-            payload["stream"] = True
+            self.mark_stream(payload)
         self.check_request(payload)
         return payload
+
+    def mark_stream(self, payload: Dict[str, Any]) -> None:
+        """Make the request a streaming one (``"stream": true`` in the body; a format whose streaming
+        is a different URL overrides this)."""
+        payload["stream"] = True
+
+    def extend(self, stop_map: Optional[Mapping[str, str]] = None, cut_reasons: Iterable[str] = (),
+               retry_statuses: Iterable[int] = ()) -> "WireFormat":
+        """Teach this instance more of the API's vocabulary without subclassing: ``stop_map`` adds or
+        overrides stop reasons (raw -> ``stop``/``tool_calls``/``length``/``content_filter``),
+        ``cut_reasons`` adds ours that must raise ``IncompleteReplyError``, ``retry_statuses`` adds HTTP
+        statuses to retry.  The class-level tables are left alone."""
+        self.stop_map = {**self.stop_map, **(stop_map or {})}
+        self.cut_reasons = tuple(self.cut_reasons) + tuple(cut_reasons)
+        self.retry_statuses = tuple(self.retry_statuses) + tuple(retry_statuses)
+        return self
 
     def parse_reply(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         return self.decode(llm, body, headers)

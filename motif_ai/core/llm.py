@@ -492,7 +492,7 @@ class LLM:
         hooks, trace_id, span_id, call = self._hooks("", "")
         payload = self.provider.build_request(self, messages, None, kwargs, stream=True)
         hdrs = self.provider.headers(self)
-        url = self.provider.url(self)
+        url = self.provider.stream_url(self)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
         resp = None

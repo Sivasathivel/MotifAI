@@ -1,0 +1,4 @@
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "Hel"}]}}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003"}
+
+data: {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+

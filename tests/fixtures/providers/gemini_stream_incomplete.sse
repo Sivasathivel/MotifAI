@@ -1,0 +1,4 @@
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "The lighthouse"}]}}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003"}
+
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": " stood on"}]}, "finishReason": "MAX_TOKENS"}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003", "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 16, "totalTokenCount": 24}}
+

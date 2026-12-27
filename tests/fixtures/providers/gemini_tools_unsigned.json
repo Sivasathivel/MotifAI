@@ -1,0 +1,28 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "functionCall": {
+       "name": "lookup",
+       "args": {
+        "city": "Oslo"
+       }
+      }
+     }
+    ]
+   },
+   "finishReason": "STOP",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 40,
+  "candidatesTokenCount": 9,
+  "totalTokenCount": 49
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}

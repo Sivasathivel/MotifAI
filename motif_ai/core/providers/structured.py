@@ -13,10 +13,11 @@ installed, and without it an error says so -- a schema is never silently uncheck
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Set, Tuple
 
 from motif_ai.core.exceptions import StructuredOutputError
 from motif_ai.core.providers.base import STATE_KEY, StructuredRequest
@@ -121,3 +122,86 @@ def parse_reply(compiled: Compiled, text: str) -> Tuple[Optional[Any], str]:
         return compiled.validate(obj), ""
     except ValueError as exc:
         return None, f"the object does not match the schema: {exc}"
+
+
+# -- helpers shared by the adapters that send a schema in a native structured mode -----------------
+
+def has_ref_cycle(defs: Mapping[str, Any]) -> bool:
+    """``True`` when the ``$defs`` refer to each other in a loop (a recursive schema)."""
+    def refs(node: Any) -> Set[str]:
+        found: Set[str] = set()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                found.add(ref.rsplit("/", 1)[-1])
+            for value in node.values():
+                found |= refs(value)
+        elif isinstance(node, list):
+            for value in node:
+                found |= refs(value)
+        return found
+    graph = {name: refs(body) for name, body in defs.items()}
+    state: Dict[str, int] = {}
+
+    def visit(name: str) -> bool:
+        if state.get(name) == 1:
+            return True
+        if state.get(name) == 2 or name not in graph:
+            return False
+        state[name] = 1
+        if any(visit(n) for n in graph[name]):
+            return True
+        state[name] = 2
+        return False
+    return any(visit(n) for n in graph)
+
+
+def state_as_text(schema: Mapping[str, Any]) -> Dict[str, Any]:
+    """The schema with the memory-state property (a free-form object, which the native mode cannot say)
+    asked for as JSON text."""
+    out = copy.deepcopy(dict(schema))
+    props = out.get("properties")
+    if isinstance(props, dict) and STATE_KEY in props:
+        props[STATE_KEY] = {"type": "string", "description":
+                            "the agent's state object, written as JSON text"}
+    return out
+
+
+def state_as_object(text: str) -> str:
+    """The reply text with a ``_motif_state`` that arrived as JSON text turned back into an object."""
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict) and isinstance(obj.get(STATE_KEY), str):
+            obj[STATE_KEY] = json.loads(obj[STATE_KEY])
+            return json.dumps(obj)
+    except ValueError:
+        pass
+    return text
+
+
+def inline_refs(schema: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """A copy of ``schema`` with every local ``$ref`` (``#/$defs/X``, ``#/definitions/X``) replaced by
+    the definition it names and the definitions dropped, or ``None`` when that is impossible (a
+    recursive schema, a reference that is not local or not found)."""
+    root = copy.deepcopy(dict(schema))
+    defs = {**(root.pop("definitions", None) or {}), **(root.pop("$defs", None) or {})}
+    if has_ref_cycle(defs):
+        return None
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [walk(n) for n in node]
+        if not isinstance(node, dict):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            name = ref.rsplit("/", 1)[-1]
+            if not ref.startswith(("#/$defs/", "#/definitions/")) or name not in defs:
+                raise KeyError(ref)
+            rest = {k: walk(v) for k, v in node.items() if k != "$ref"}
+            return {**walk(defs[name]), **rest}
+        return {k: walk(v) for k, v in node.items()}
+    try:
+        return walk(root)
+    except KeyError:
+        return None

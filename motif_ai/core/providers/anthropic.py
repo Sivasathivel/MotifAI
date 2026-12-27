@@ -37,9 +37,10 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import STATE_KEY, Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
+from motif_ai.core.providers.structured import has_ref_cycle, state_as_object, state_as_text
 from motif_ai.core.providers.wireformat import StreamState, WireFormat
 
 API_VERSION = "2023-06-01"
@@ -64,7 +65,7 @@ def native_schema(schema: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     expressed there (open objects such as maps, recursive references)."""
     root = copy.deepcopy(dict(schema))
     defs = {**(root.get("$defs") or {}), **(root.get("definitions") or {})}
-    if _has_cycle(defs):
+    if has_ref_cycle(defs):
         return None
 
     def walk(node: Any) -> Any:
@@ -91,63 +92,11 @@ def native_schema(schema: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _has_cycle(defs: Mapping[str, Any]) -> bool:
-    def refs(node: Any) -> Set[str]:
-        found: Set[str] = set()
-        if isinstance(node, dict):
-            ref = node.get("$ref")
-            if isinstance(ref, str):
-                found.add(ref.rsplit("/", 1)[-1])
-            for value in node.values():
-                found |= refs(value)
-        elif isinstance(node, list):
-            for value in node:
-                found |= refs(value)
-        return found
-    graph = {name: refs(body) for name, body in defs.items()}
-    state: Dict[str, int] = {}
-
-    def visit(name: str) -> bool:
-        if state.get(name) == 1:
-            return True
-        if state.get(name) == 2 or name not in graph:
-            return False
-        state[name] = 1
-        if any(visit(n) for n in graph[name]):
-            return True
-        state[name] = 2
-        return False
-    return any(visit(n) for n in graph)
-
-
 def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     extra = {k: int(usage[k]) for k in ("cache_creation_input_tokens", "cache_read_input_tokens")
              if usage.get(k)}
     prompt = int(usage.get("input_tokens") or 0) + sum(extra.values())
     return prompt, int(usage.get("output_tokens") or 0), extra
-
-
-def _state_as_text(schema: Mapping[str, Any]) -> Dict[str, Any]:
-    """The schema with the memory-state property (a free-form object, which the native mode cannot say)
-    asked for as JSON text."""
-    out = copy.deepcopy(dict(schema))
-    props = out.get("properties")
-    if isinstance(props, dict) and STATE_KEY in props:
-        props[STATE_KEY] = {"type": "string", "description":
-                            "the agent's state object, written as JSON text"}
-    return out
-
-
-def _state_as_object(text: str) -> str:
-    """The reply text with a ``_motif_state`` that arrived as JSON text turned back into an object."""
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict) and isinstance(obj.get(STATE_KEY), str):
-            obj[STATE_KEY] = json.loads(obj[STATE_KEY])
-            return json.dumps(obj)
-    except ValueError:
-        pass
-    return text
 
 
 class AnthropicMessages(WireFormat):
@@ -228,7 +177,7 @@ class AnthropicMessages(WireFormat):
                            "refuses it); use tool_choice auto, or turn thinking off for this call")
 
     def native_structured(self, payload: Dict[str, Any], want: StructuredRequest) -> bool:
-        sent = native_schema(_state_as_text(want.schema))
+        sent = native_schema(state_as_text(want.schema))
         if sent is None:
             return False
         config = dict(payload.get("output_config") or {})
@@ -274,7 +223,7 @@ class AnthropicMessages(WireFormat):
             joined = json.dumps(forced)
             reason = "stop" if raw == "tool_use" else reason
         elif want is not None and want.with_state and joined:
-            joined = _state_as_object(joined)
+            joined = state_as_object(joined)
         prompt, completion, cache = _usage(body.get("usage") or {})
         meta: Dict[str, Any] = {"provider": self.name, "model": body.get("model") or llm.model,
                                 "stop_reason": raw}

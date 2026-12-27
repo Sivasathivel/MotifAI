@@ -105,6 +105,10 @@ class Provider:
     def url(self, llm: Any) -> str:
         raise NotImplementedError
 
+    def stream_url(self, llm: Any) -> str:
+        """Where a streaming request goes (the same as ``url`` unless the API has another address)."""
+        return self.url(llm)
+
     def headers(self, llm: Any) -> Dict[str, str]:
         """Content type, authentication and the extra headers of the LLM."""
         hdrs: Dict[str, str] = {"Content-Type": "application/json"}

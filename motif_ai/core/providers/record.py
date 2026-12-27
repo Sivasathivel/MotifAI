@@ -18,7 +18,7 @@ from typing import Any, Dict, List
 import requests
 
 _ENV = {"openai": "OPENAI_API_KEY", "openai-responses": "OPENAI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY"}
+        "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
 _TOOL = {"name": "lookup", "description": "Look up a city.",
          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
 
@@ -56,6 +56,23 @@ def _cases(provider: str, model: str) -> List[Dict[str, Any]]:
             {"file": "anthropic_stream_incomplete.sse", "path": "/v1/messages", "stream": True,
              "body": msg("Write a long story about a lighthouse.", stream=True, max_tokens=16)},
         ]
+    if provider == "gemini":
+        def gen(prompt: str, **extra: Any) -> Dict[str, Any]:
+            return {"contents": [{"role": "user", "parts": [{"text": prompt}]}], **extra}
+        once = f"/v1beta/models/{model}:generateContent"
+        many = f"/v1beta/models/{model}:streamGenerateContent?alt=sse"
+        decl = {"name": _TOOL["name"], "description": _TOOL["description"], "parametersJsonSchema": _TOOL["parameters"]}
+        return [
+            {"file": "gemini_text.json", "path": once, "body": gen("Say hello in two words.")},
+            {"file": "gemini_tools.json", "path": once,
+             "body": gen("What is the weather in Oslo? Use the tool.", tools=[{"functionDeclarations": [decl]}],
+                         toolConfig={"functionCallingConfig": {"mode": "ANY"}})},
+            {"file": "gemini_incomplete.json", "path": once,
+             "body": gen("Write a long story about a lighthouse.", generationConfig={"maxOutputTokens": 16})},
+            {"file": "gemini_stream.sse", "path": many, "stream": True, "body": gen("Say hello in two words.")},
+            {"file": "gemini_stream_incomplete.sse", "path": many, "stream": True,
+             "body": gen("Write a long story about a lighthouse.", generationConfig={"maxOutputTokens": 16})},
+        ]
     if provider == "openai":
         def chat(prompt: str, **extra: Any) -> Dict[str, Any]:
             return {"model": model, "messages": [{"role": "user", "content": prompt}], **extra}
@@ -75,6 +92,8 @@ def _cases(provider: str, model: str) -> List[Dict[str, Any]]:
 def _auth(provider: str, key: str) -> Dict[str, str]:
     if provider == "anthropic":
         return {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    if provider == "gemini":
+        return {"x-goog-api-key": key}
     return {"Authorization": f"Bearer {key}"}
 
 
@@ -104,13 +123,14 @@ def record(provider: str, model: str, out: str, endpoint: str = "https://api.ope
 def main(argv: List[str] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("provider")
-    parser.add_argument("--model", default=None, help="default: gpt-4.1-mini, or claude-haiku-5-5 for anthropic")
+    parser.add_argument("--model", default=None, help="default: gpt-4.1-mini, claude-haiku-5-5 (anthropic), gemini-2.5-flash (gemini)")
     parser.add_argument("--endpoint", default=None, help="default: the provider's own API")
     parser.add_argument("--out", default=os.path.join("tests", "fixtures", "providers"))
     args = parser.parse_args(argv)
-    anthropic = args.provider == "anthropic"
-    model = args.model or ("claude-haiku-5-5" if anthropic else "gpt-4.1-mini")
-    endpoint = args.endpoint or ("https://api.anthropic.com" if anthropic else "https://api.openai.com")
+    defaults = {"anthropic": ("claude-haiku-5-5", "https://api.anthropic.com"),
+                "gemini": ("gemini-2.5-flash", "https://generativelanguage.googleapis.com")}
+    model, endpoint = defaults.get(args.provider, ("gpt-4.1-mini", "https://api.openai.com"))
+    model, endpoint = args.model or model, args.endpoint or endpoint
     for name in record(args.provider, model, args.out, endpoint):
         print("recorded", name)
     return 0

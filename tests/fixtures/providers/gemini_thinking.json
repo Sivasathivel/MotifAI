@@ -1,0 +1,29 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "The user greets me; reply briefly.",
+      "thought": true
+     },
+     {
+      "text": "Hello!",
+      "thoughtSignature": "c2lnLWI="
+     }
+    ]
+   },
+   "finishReason": "STOP",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 5,
+  "candidatesTokenCount": 3,
+  "totalTokenCount": 28,
+  "thoughtsTokenCount": 20
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}

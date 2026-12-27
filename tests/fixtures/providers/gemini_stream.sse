@@ -1,0 +1,6 @@
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "Hel"}]}}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003"}
+
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "lo "}]}}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003"}
+
+data: {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "there!"}]}, "finishReason": "STOP"}], "modelVersion": "gemini-2.5-flash", "responseId": "resp-003", "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3, "totalTokenCount": 8}}
+

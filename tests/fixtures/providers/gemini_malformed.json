@@ -1,0 +1,15 @@
+{
+ "candidates": [
+  {
+   "finishReason": "MALFORMED_FUNCTION_CALL",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 40,
+  "candidatesTokenCount": 0,
+  "totalTokenCount": 40
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}

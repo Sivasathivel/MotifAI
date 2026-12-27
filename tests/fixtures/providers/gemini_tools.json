@@ -1,0 +1,42 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "I'll look that up."
+     },
+     {
+      "functionCall": {
+       "name": "lookup",
+       "args": {
+        "city": "Oslo"
+       }
+      },
+      "thoughtSignature": "c2lnLWE="
+     },
+     {
+      "functionCall": {
+       "id": "fc-2",
+       "name": "lookup",
+       "args": {
+        "city": "Bergen"
+       }
+      }
+     }
+    ]
+   },
+   "finishReason": "STOP",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 40,
+  "candidatesTokenCount": 18,
+  "totalTokenCount": 70,
+  "thoughtsTokenCount": 12
+ },
+ "modelVersion": "gemini-2.5-flash",
+ "responseId": "resp-001"
+}
