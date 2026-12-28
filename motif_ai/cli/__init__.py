@@ -166,9 +166,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
     trc = sub.add_parser("trace", help="timeline of the ops of a run")
     scoped(trc)
+    trc.add_argument("--content", choices=("off", "preview", "full"), default=None,
+                     help="text in --format otlp: none, a 200-character preview, or whole "
+                          "(default observability.otlp_content, preview)")
     trc.add_argument("--session", metavar="ID", help="only the ops of this session (see `sessions`)")
     trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
                      help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
+
+    sts = sub.add_parser("stats", help="turns, tokens, cost, time and feedback, grouped",
+                         description="Totals over the recorded runs. Cost is an estimate from the prices given "
+                                     "(requests recorded without one are priced from [prices] now, and counted "
+                                     "as `estimated`); a request with no price anywhere is `unpriced`, never free.")
+    sts.add_argument("--by", choices=("agent", "model", "prompt", "day"), default="agent")
+    sts.add_argument("--since", metavar="WHEN", help="7d, 12h, 30m or a date YYYY-MM-DD")
+    sts.add_argument("--agent", metavar="A")
+    sts.add_argument("--app", metavar="APPLICATION_ID")
+    fmt = sts.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true")
+    fmt.add_argument("--csv", action="store_true")
+
+    prm = sub.add_parser("prompts", help="each distinct agent prompt: use, cost and feedback",
+                         description="Prompts are told apart by the hash of the agent's own system prompt, "
+                                     "so a change to the text is a new row.")
+    prm.add_argument("--agent", metavar="A")
+    prm.add_argument("--app", metavar="APPLICATION_ID")
+    prm.add_argument("--json", action="store_true")
 
     fbk = sub.add_parser("feedback", help="record feedback on an op of a finished run",
                          description="Feedback on how good an answer was: a score, a comment or both, kept with "

@@ -126,7 +126,8 @@ def _spans(store: RunStore, run_id: str, op: Dict[str, Any]) -> List[Dict[str, A
                               cat="model", start=at, end=at + (took or 0.0),
                               attrs={k: request.get(k) for k in
                                      ("model", "attempt", "status", "prompt_tokens",
-                                      "completion_tokens", "finish_reason", "ttft_s")}))
+                                      "completion_tokens", "finish_reason", "ttft_s", "cost_usd",
+                                      "served")}))
         phases = _json(store, turn.get("phases_json")) or {}
         sent, made = phases.get("media_in") or [], phases.get("media_out") or []
         if sent or made:                       # what went in and came out as media, never the bytes
@@ -208,8 +209,48 @@ def _otlp_value(value: Any) -> Dict[str, Any]:
     return {"stringValue": str(value)}
 
 
-def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None, session=None
-               ) -> Iterator[str]:
+OTLP_PREVIEW = 200
+OTLP_FULL_CAP = 32_000
+
+
+def _otlp_extras(store: RunStore, run_id: str, op: Dict[str, Any], content: str, session: Optional[str]
+                 ) -> Dict[str, Any]:
+    """Attributes of an op's span beyond its timing: cost, session, prompt hash, served model, and (by
+    ``content``) the objective, the reply and the prompt.  The record was redacted when it was written."""
+    out: Dict[str, Any] = {}
+    if session:
+        out["motif.session"] = session
+    turn = _turn(store, run_id, op["op_id"]) if op["kind"] != "service" else None
+    if not turn:
+        return out
+    phases = _json(store, turn.get("phases_json")) or {}
+    requests = _json(store, turn.get("model_json")) or []
+    costs = [r["cost_usd"] for r in requests if r.get("cost_usd") is not None]
+    if costs:
+        out["motif.cost_usd"] = round(sum(costs), 8)
+    served = sorted({r["served"] for r in requests if r.get("served")})
+    if served:
+        out["motif.model.served"] = ",".join(served)
+    if phases.get("prompt_hash"):
+        out["motif.prompt_hash"] = phases["prompt_hash"]
+    if content == "off":
+        return out
+    cut = OTLP_PREVIEW if content == "preview" else OTLP_FULL_CAP
+    objective = (phases.get("objective") or {}).get("text")
+    if objective:
+        out["motif.objective"] = objective[:cut]
+    reply = _text(store, turn.get("reply_text"))
+    if reply:
+        out["motif.reply"] = reply[:cut]
+    if content == "full":
+        prompt = _text(store, turn.get("system_prompt"))
+        if prompt:
+            out["motif.system_prompt"] = prompt[:cut]
+    return out
+
+
+def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None, session=None,
+               content: str = "preview") -> Iterator[str]:
     """OTLP/JSON spans: one root span for the run, a span per op under it, model requests and
     tool calls under their op.  Trace id: the run's own (the OTel trace of the run, FR-OBS-01)."""
     run_id = run["run_id"]
@@ -235,8 +276,17 @@ def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, 
            '"value":{"stringValue":' + json.dumps(run_id) + '}}]},"scopeSpans":[{"scope":'
            '{"name":"motif_ai.trace"},"spans":[\n')
     end = run.get("ended") or run["started"]
-    yield span(root, None, f"run {run['application_id']}", run["started"], end,
-               {"motif.run.status": run["status"]})
+    root_attrs: Dict[str, Any] = {"motif.run.status": run["status"]}
+    try:
+        tags = (json.loads(run.get("config_json") or "{}").get("observability") or {}).get("tags") or []
+    except (ValueError, AttributeError):
+        tags = []
+    for tag in tags:
+        key, _, value = str(tag).partition("=")
+        root_attrs[f"motif.tag.{key}"] = value
+    yield span(root, None, f"run {run['application_id']}", run["started"], end, root_attrs)
+    from motif_ai.runtime.sessions import session_of_ops
+    sessions = session_of_ops(store, run_id)
     for op in iter_ops(store, run_id, workflow, agent, node, session=session):
         spans = _spans(store, run_id, op)
         op_span = _hex_id(run_id, op["op_id"], size=16)
@@ -244,6 +294,8 @@ def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, 
             attrs = {"motif.workflow.id": item["workflow"], "motif.agent.id": item["agent"],
                      "motif.node.id": item["node"], "motif.op.id": item["op_id"]}
             attrs.update({f"motif.{k}": v for k, v in item["attrs"].items()})
+            if index == 0:
+                attrs.update(_otlp_extras(store, run_id, op, content, sessions.get(op["op_id"])))
             sid = op_span if index == 0 else _hex_id(run_id, op["op_id"], str(index), size=16)
             yield ",\n" + span(sid, root if index == 0 else op_span, item["name"],
                                item["start"], item["end"], attrs)

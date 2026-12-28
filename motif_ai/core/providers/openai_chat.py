@@ -25,6 +25,16 @@ def _response_format(llm: Any = None) -> Optional[Dict[str, Any]]:
             "json_schema": {"name": want.name, "schema": want.schema, "strict": False}}
 
 
+
+def _cached(meta: Dict[str, Any], usage: Mapping[str, Any], field: str) -> None:
+    """Prompt tokens the server read from its cache (``meta["cached_tokens"]``, only when there are some), so a
+    cost is not overstated when caching hits.  Shared with the Responses API."""
+    details = usage.get(field)
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0:
+        meta["cached_tokens"] = cached
+
+
 class OpenAIChat(Provider):
     name = "openai"
 
@@ -101,6 +111,7 @@ class OpenAIChat(Provider):
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
             meta=_meta(self.name, llm, body, headers))
+        _cached(reply.meta, usage, "prompt_tokens_details")
         if reply.finish_reason == "tool_calls":
             reply.tool_calls = [
                 ToolCallRequest(tool_call_id=tc["id"], tool_name=tc["function"]["name"],
@@ -142,6 +153,7 @@ class OpenAIChat(Provider):
                 if usage:
                     end.prompt_tokens = int(usage.get("prompt_tokens") or 0)
                     end.completion_tokens = int(usage.get("completion_tokens") or 0)
+                    _cached(end.meta, usage, "prompt_tokens_details")
                 if isinstance(chunk, dict) and chunk.get("model") and "model" not in end.meta:
                     end.meta["model"] = chunk["model"]
                 if chunk.get("id") and "id" not in end.meta:

@@ -23,7 +23,7 @@ from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, cite, current_structured,
                                           sse_events)
 from motif_ai.core.providers.media import ImagePart, decode_media
-from motif_ai.core.providers.openai_chat import _meta
+from motif_ai.core.providers.openai_chat import _cached, _meta
 from motif_ai.core.providers.structured import state_as_object, strict_form
 
 _REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
@@ -152,10 +152,12 @@ class OpenAIResponses(Provider):
         want = current_structured()
         if joined and want is not None and want.with_state and getattr(llm, "strict_schema", False):
             joined = state_as_object(joined)                   # asked for as JSON text in strict mode
-        return Reply(text=joined, tool_calls=calls, finish_reason=reason,
-                     prompt_tokens=int(usage.get("input_tokens") or 0),
-                     completion_tokens=int(usage.get("output_tokens") or 0),
-                     meta={**_meta(self.name, llm, body, headers), **sources}, state=state, parts=images)
+        reply = Reply(text=joined, tool_calls=calls, finish_reason=reason,
+                      prompt_tokens=int(usage.get("input_tokens") or 0),
+                      completion_tokens=int(usage.get("output_tokens") or 0),
+                      meta={**_meta(self.name, llm, body, headers), **sources}, state=state, parts=images)
+        _cached(reply.meta, usage, "input_tokens_details")
+        return reply
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[Any, None, StreamEnd]:
@@ -180,6 +182,7 @@ class OpenAIResponses(Provider):
                 usage = response.get("usage") or {}
                 end.prompt_tokens = int(usage.get("input_tokens") or 0)
                 end.completion_tokens = int(usage.get("output_tokens") or 0)
+                _cached(end.meta, usage, "input_tokens_details")
                 if response.get("model"):
                     end.meta["model"] = response["model"]
                 if response.get("id"):

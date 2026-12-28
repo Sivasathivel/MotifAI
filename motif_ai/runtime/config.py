@@ -82,6 +82,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "observability.redact_patterns": ("regexes", None, None),
     "prices": ("prices", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
+    "observability.otlp_content": ("enum", ("off", "preview", "full"), "MOTIF_AI_OTLP_CONTENT"),
     "observability.objective": ("hook", None, "MOTIF_AI_OBJECTIVE"),
     "observability.tags": ("tags", None, "MOTIF_AI_TAGS"),
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
@@ -135,6 +136,7 @@ class Config:
     adaptive_providers: Tuple[str, ...] = ()   # endpoints whose limit follows 429/Retry-After (ceiling: max_concurrency)
     capture: str = "full"
     events: str = "on"                   # keep the event stream of a run in the store
+    otlp_content: str = "preview"        # text in `trace --format otlp`: off, preview (200 characters), full
     prices: Mapping[str, Mapping[str, float]] = field(default_factory=dict)   # [prices."model"]: USD per 1M tokens
     objective: Optional[str] = None      # "module:function": names a turn's objective (opt-in; see provenance)
     tags: Tuple[str, ...] = ()           # "key=value" labels of the run (``runs list --tag``)
@@ -209,6 +211,7 @@ class Config:
             },
             "prices": {k: dict(v) for k, v in self.prices.items()},
             "observability": {"capture": self.capture, "events": self.events,
+                              "otlp_content": self.otlp_content,
                               "redact_patterns": list(self.redact_patterns),
                               "objective": self.objective, "tags": list(self.tags)},
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
@@ -240,7 +243,7 @@ _FIELD_OF_KEY = {
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "prices": "prices", "observability.events": "events", "observability.objective": "objective",
+    "prices": "prices", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",

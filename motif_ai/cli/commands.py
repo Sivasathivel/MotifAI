@@ -34,7 +34,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
-               "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions}.get(ns.command)
+               "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions,
+               "stats": _stats, "prompts": _prompts}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -495,9 +496,94 @@ def _trace(ns) -> int:
     try:
         render = {"text": views.trace_text, "chrome": views.trace_chrome,
                   "otlp": views.trace_otlp}[ns.format]
-        _write_lines(render(store, row, ns.workflow, ns.agent, ns.node, ns.session))
+        if ns.format == "otlp":
+            content = ns.content or _configured().otlp_content
+            _write_lines(render(store, row, ns.workflow, ns.agent, ns.node, ns.session, content))
+        else:
+            if ns.content:
+                raise CliError("--content applies to --format otlp")
+            _write_lines(render(store, row, ns.workflow, ns.agent, ns.node, ns.session))
     finally:
         store.close()
+    return 0
+
+
+def _configured():
+    """The configuration of the working directory's project (defaults when there is none)."""
+    from motif_ai.runtime.config import ConfigError, load_config
+    try:
+        return load_config(os.getcwd())[0]
+    except ConfigError as exc:
+        raise CliError(str(exc)) from None
+
+
+def _stats(ns) -> int:
+    import csv
+    from motif_ai.runtime import stats
+    from motif_ai.runtime.runstore import open_all
+    try:
+        since = stats.parse_since(ns.since)
+    except stats.StatsError as exc:
+        raise CliError(str(exc)) from None
+    prices = _configured().prices
+    groups: List[Dict[str, Any]] = []
+    for store in open_all(ns.app):
+        try:
+            groups.extend(stats.collect(store, ns.by, since, ns.agent, prices))
+        finally:
+            store.close()
+    rows = stats.merge(groups)
+    cols = ("key", "turns", "runs", "requests", "prompt_tokens", "completion_tokens", "cost_usd", "unpriced",
+            "estimated", "failed", "latency_s", "feedback_avg", "feedback_n")
+    if ns.json:
+        _emit({"by": ns.by, "groups": rows})
+        return 0
+    if ns.csv:
+        writer = csv.writer(sys.stdout)
+        writer.writerow((ns.by,) + cols[1:])
+        for r in rows:
+            writer.writerow([r[c] if r[c] is not None else "" for c in cols])
+        return 0
+    if not rows:
+        print("no turns recorded" + (" in that time" if since else ""))
+        return 0
+    print(f"{ns.by.upper():24}  {'TURNS':>5}  {'REQS':>5}  {'IN TOK':>9}  {'OUT TOK':>9}  {'COST USD':>10}  "
+          f"{'FAILED':>6}  {'FEEDBACK':>8}")
+    for r in rows:
+        cost = "n/a" if r["cost_usd"] is None else f"{r['cost_usd']:.4f}"
+        note = ("+" if r["unpriced"] else "") + ("~" if r["estimated"] else "")
+        mark = "-" if r["feedback_avg"] is None else f"{r['feedback_avg']:g}"
+        print(f"{str(r['key'])[:24]:24}  {r['turns']:>5}  {r['requests']:>5}  {r['prompt_tokens']:>9}  "
+              f"{r['completion_tokens']:>9}  {cost + note:>10}  {r['failed']:>6}  {mark:>8}")
+    if any(r["unpriced"] for r in rows):
+        print("+ some requests have no price (give one in [prices] or LLM(price=)); their cost is left out")
+    if any(r["estimated"] for r in rows):
+        print("~ some requests were priced now from [prices], not when they were recorded")
+    return 0
+
+
+def _prompts(ns) -> int:
+    from motif_ai.runtime import stats
+    from motif_ai.runtime.runstore import open_all
+    rows: List[Dict[str, Any]] = []
+    for store in open_all(ns.app):
+        try:
+            rows.extend(stats.prompts(store, ns.agent))
+        finally:
+            store.close()
+    rows.sort(key=lambda r: r["last"], reverse=True)
+    if ns.json:
+        _emit({"prompts": rows})
+        return 0
+    if not rows:
+        print("no prompts recorded")
+        return 0
+    print(f"{'AGENT':20}  {'HASH':12}  {'TURNS':>5}  {'RUNS':>4}  {'COST USD':>10}  {'FEEDBACK':>8}  LAST USED")
+    for r in rows:
+        cost = "n/a" if r["cost_usd"] is None else f"{r['cost_usd']:.4f}"
+        mark = "-" if r["feedback_avg"] is None else f"{r['feedback_avg']:g}"
+        print(f"{(r['workflow'] or '-') + ':' + (r['agent'] or '-'):20.20}  {r['hash'][:12]}  {r['turns']:>5}  "
+              f"{r['runs']:>4}  {cost:>10}  {mark:>8}  {_fmt_time(r['last'])}")
     return 0
 
 
