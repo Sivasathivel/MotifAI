@@ -19,7 +19,8 @@ from motif_ai.core.exceptions import LLMError
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.providers import AwsCredentials, BedrockConverse, Provider, get_provider
 from motif_ai.core.providers import aws
-from motif_ai.core.providers.aws import find_credentials, find_region, sign_v4
+from motif_ai.core.providers.aws import find_region, sign_v4
+from motif_ai.core.providers.awscreds import find_credentials
 from motif_ai.core.providers.base import StructuredRequest, structured_scope
 from motif_ai.core.providers.eventstream import EventStreamError, decode_events
 from test_providers import JSON, fixture, server  # noqa: F401  (the local-server fixture)
@@ -37,6 +38,7 @@ def clean_aws(monkeypatch, tmp_path):
         monkeypatch.delenv(name)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none-credentials"))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none-config"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")        # no test waits on a metadata service
     monkeypatch.setattr(aws, "utcnow", lambda: FIXED)
 
 

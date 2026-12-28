@@ -1,11 +1,7 @@
 """AWS credentials and Signature Version 4, with the standard library only (M7b-5).
 
-* :func:`find_credentials`: the standard places, in this order: an explicit profile (``profile=``), the
-  environment (``AWS_ACCESS_KEY_ID`` + ``AWS_SECRET_ACCESS_KEY`` [+ ``AWS_SESSION_TOKEN``]), then the
-  shared credentials file (``~/.aws/credentials``, or ``AWS_SHARED_CREDENTIALS_FILE``) profile named by
-  ``AWS_PROFILE`` or ``default``.  Nothing else is consulted (no instance or container roles, SSO,
-  AssumeRole or ``credential_process``: spec §22A, M7b-5b).  An error names what was tried and never a
-  secret.
+* :class:`AwsCredentials`, the profile files (:func:`profile_settings`) and the region; where credentials come
+  *from* (environment, profile, roles, SSO, processes) is ``awscreds.py``.
 * :func:`find_region`: ``region=``, ``AWS_REGION``, ``AWS_DEFAULT_REGION``, the ``region`` of the profile in
   ``~/.aws/config`` (or ``AWS_CONFIG_FILE``).
 * :func:`sign_v4`: the signature as AWS documents it (canonical request, string to sign, derived key,
@@ -22,7 +18,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from motif_ai.core.exceptions import LLMError
@@ -79,33 +75,34 @@ def _path(environ: Mapping[str, str], variable: str, default: str) -> str:
     return os.path.expanduser(environ.get(variable) or default)
 
 
-def find_credentials(profile: Optional[str] = None,
-                     environ: Optional[Mapping[str, str]] = None) -> AwsCredentials:
+def credentials_path(env: Mapping[str, str]) -> str:
+    return _path(env, "AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials")
+
+
+def profile_settings(name: str, environ: Optional[Mapping[str, str]] = None) -> Tuple[Optional[Dict[str, str]], str]:
+    """``(settings, why not)`` of a profile: its keys from ``~/.aws/config`` (``[profile NAME]``, ``[default]``)
+    and ``~/.aws/credentials`` (``[NAME]``), the credentials file winning.  ``settings`` is ``None`` when the
+    profile is in neither file; ``why not`` then says whether the files exist (for an error message)."""
     env = os.environ if environ is None else environ
-    tried: List[str] = []
-    name = profile
-    if name is None:
-        key, secret = env.get("AWS_ACCESS_KEY_ID", ""), env.get("AWS_SECRET_ACCESS_KEY", "")
-        if key and secret:
-            return AwsCredentials(key, secret, env.get("AWS_SESSION_TOKEN") or None)
-        if key or secret:
-            raise LLMError("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together "
-                           "(only one of them is)")
-        tried.append("the environment variables AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (not set)")
-        name = env.get("AWS_PROFILE") or "default"
-    path = _path(env, "AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials")
-    parser = _ini(path)
-    if parser is not None and parser.has_section(name):
-        section = dict(parser.items(name))
-        if section.get("aws_access_key_id") and section.get("aws_secret_access_key"):
-            return AwsCredentials(section["aws_access_key_id"], section["aws_secret_access_key"],
-                                  section.get("aws_session_token") or None)
-        tried.append(f"profile [{name}] in {path} (has no aws_access_key_id / aws_secret_access_key)")
-    else:
-        tried.append(f"profile [{name}] in {path} ({'no such profile' if parser is not None else 'no such file'})")
-    raise LLMError("no AWS credentials found; tried: " + "; ".join(tried)
-                   + ". Set the AWS_* environment variables, name a profile, pass credentials=, or use a "
-                   "Bedrock API key (api_key=)")
+    creds_file, config_file = credentials_path(env), _path(env, "AWS_CONFIG_FILE", "~/.aws/config")
+    creds, config = _ini(creds_file), _ini(config_file)
+    merged: Dict[str, str] = {}
+    found = False
+    for parser, section in ((config, name if name == "default" else f"profile {name}"), (creds, name)):
+        if parser is not None and parser.has_section(section):
+            merged.update(parser.items(section))
+            found = True
+    if found:
+        return merged, ""
+    return None, "no such profile" if (creds is not None or config is not None) else "no such file"
+
+
+def sso_session_settings(name: str, environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """The keys of ``[sso-session NAME]`` in ``~/.aws/config`` (empty when there is none)."""
+    env = os.environ if environ is None else environ
+    parser = _ini(_path(env, "AWS_CONFIG_FILE", "~/.aws/config"))
+    section = f"sso-session {name}"
+    return dict(parser.items(section)) if parser is not None and parser.has_section(section) else {}
 
 
 def find_region(explicit: Optional[str] = None, profile: Optional[str] = None,

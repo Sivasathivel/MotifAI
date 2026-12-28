@@ -11,11 +11,12 @@ and are confirmed by a live check, spec §22A):
   ``Authorization: Bearer``; otherwise requests are signed with SigV4 (standard library only, no boto3,
   service name ``bedrock``, *unverified*) with credentials from, in order, ``credentials=`` (a callable,
   called for each request, returning :class:`AwsCredentials` or ``(access_key, secret[, token])``),
-  ``profile=``, the ``AWS_*`` environment variables, the ``AWS_PROFILE``/``default`` profile of
-  ``~/.aws/credentials``.  The region is ``region=``, ``AWS_REGION``, ``AWS_DEFAULT_REGION`` or the
+  ``source=`` (any ``CredentialSource``), ``profile=``, otherwise the standard chain of ``awscreds.py``: the
+  ``AWS_*`` variables, web identity (EKS IRSA), the ``AWS_PROFILE``/``default`` profile (keys, AssumeRole,
+  ``credential_process``, SSO), container credentials (ECS, EKS Pod Identity) and EC2 instance metadata.  The region is ``region=``, ``AWS_REGION``, ``AWS_DEFAULT_REGION`` or the
   profile's ``region`` in ``~/.aws/config``.  One ``BedrockConverse(...)`` registered once
   (``register_provider``) serves every ``LLM``; with the environment set up, ``LLM(provider="bedrock",
-  model=...)`` needs nothing else.  Instance and container roles, SSO and AssumeRole are not read (§22A);
+  model=...)`` needs nothing else;
 * the system prompt is ``system``; roles ``user``/``assistant``; a tool call is a ``toolUse`` block and its
   result a ``toolResult`` block of a user turn whose content is always ``[{"text": ...}]``;
 * ``max_tokens`` (and aliases) is ``inferenceConfig.maxTokens`` (optional: without it the model's own default
@@ -47,11 +48,14 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.aws import AwsCredentials, find_credentials, find_region, sign_v4
+from motif_ai.core.providers.aws import AwsCredentials, find_region, sign_v4
+from motif_ai.core.providers.awscreds import AwsCredentialChain
+from motif_ai.core.providers.credentials import CredentialSource
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured, header_value
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -100,11 +104,15 @@ class BedrockConverse(WireFormat):
     carries_state = True
 
     def __init__(self, region: Optional[str] = None, profile: Optional[str] = None,
-                 credentials: Optional[Callable[[], Credentials]] = None) -> None:
+                 credentials: Optional[Callable[[], Credentials]] = None,
+                 source: Optional[CredentialSource] = None) -> None:
         if credentials is not None and not callable(credentials):
             raise TypeError("credentials must be a callable returning AwsCredentials or "
                             "(access_key, secret_key[, session_token])")
+        if source is not None and not isinstance(source, CredentialSource):
+            raise TypeError("source must be a CredentialSource (see motif_ai.core.providers.credentials)")
         self.region, self.profile, self.credentials = region, profile, credentials
+        self._source, self._source_lock = source, threading.Lock()
 
     # -- address, region, credentials --------------------------------------------------------------
 
@@ -139,9 +147,18 @@ class BedrockConverse(WireFormat):
     def auth_headers(self, llm: Any) -> Dict[str, str]:
         return {"Authorization": f"Bearer {llm.api_key}"} if llm.api_key else {}
 
+    def _chain(self) -> CredentialSource:
+        """The credential source of this provider: the one given, else the standard chain (built once, so
+        what it fetched stays cached)."""
+        if self._source is None:
+            with self._source_lock:
+                if self._source is None:
+                    self._source = AwsCredentialChain.default(self.profile)
+        return self._source
+
     def _credentials(self) -> AwsCredentials:
         if self.credentials is None:
-            return find_credentials(self.profile)
+            return self._chain().get()
         try:
             given = self.credentials()
         except Exception as exc:                                                    # noqa: BLE001
