@@ -78,7 +78,7 @@ from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
 from motif_ai.core.state_protocol import parse_recall_request, strip_control_blocks
-from motif_ai.core.streaming import STATE_OPEN, StreamedReply
+from motif_ai.core.streaming import STATE_OPEN, STEP_BREAK, StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import BeliefState
 from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
@@ -182,7 +182,12 @@ class AgentState:
 def _streams(state: "AgentState") -> bool:
     """Whether an agent's reply is read as it is written (its model can stream and the agent is
     not ``buffered``); otherwise a stream is one send whose whole reply is yielded at once."""
-    return state.agent.can_stream and state.agent.response_mode != "buffered"
+    return state.agent.streams_replies and state.agent.response_mode != "buffered"
+
+
+def _step_kw(agent: Any) -> Dict[str, Any]:
+    """``stream_execute`` tells the steps of a tool loop apart with ``STEP_BREAK`` when asked."""
+    return {"steps": True} if (agent.toolset or agent.hosted_tools) else {}
 
 
 def _with(media: Optional[List[Any]]) -> Dict[str, Any]:
@@ -1097,8 +1102,12 @@ class Workflow:
 
     def _open_reader(self, state: AgentState, prepared: PreparedTurn, detect_recall: bool,
                      on_text=None) -> StreamedReply:
+        agent = state.agent
+        extra = {}
+        if agent.toolset or agent.hosted_tools:        # the tool loop: what it did is stored as in a send
+            extra = {"steps": True, "tool_journal": state.memory.tool_journal(prepared) if agent.toolset else None}
         return StreamedReply(
-            state.agent.stream_execute(prepared.context, system_prompt=prepared.system_prompt),
+            agent.stream_execute(prepared.context, system_prompt=prepared.system_prompt, **extra),
             detect_recall=detect_recall, on_text=on_text)
 
     def _hand_over(self, state, agent_name, prepared, visible_text, reader, span_id,
@@ -1257,8 +1266,12 @@ class Workflow:
                 op_input(op, user_input)
                 parts: List[str] = []
                 try:
-                    for piece in _run_in(context, state.agent.stream_execute(state.history.copy())):
-                        parts.append(piece)
+                    for piece in _run_in(context, state.agent.stream_execute(state.history.copy(), **_step_kw(state.agent))):
+                        if piece is STEP_BREAK:           # what was said while the tools ran is not the reply
+                            parts.clear()
+                            piece = "\n\n"
+                        else:
+                            parts.append(piece)
                         yield piece
                 except IncompleteReplyError as exc:
                     exc.partial = "".join(parts)
@@ -1390,13 +1403,17 @@ class Workflow:
                 state.history.append(Message(role="user", content=user_input, parts=media))
                 op_input(op, user_input)
                 parts: List[str] = []
-                stream = state.agent.stream_execute(state.history.copy())
+                stream = state.agent.stream_execute(state.history.copy(), **_step_kw(state.agent))
                 try:
                     while True:
                         piece = await offload_model(context.run, next, stream, done)
                         if piece is done:
                             break
-                        parts.append(piece)
+                        if piece is STEP_BREAK:           # what was said while the tools ran is not the reply
+                            parts.clear()
+                            piece = "\n\n"
+                        else:
+                            parts.append(piece)
                         yield piece
                 except IncompleteReplyError as exc:
                     exc.partial = "".join(parts)

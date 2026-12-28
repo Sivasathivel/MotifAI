@@ -79,7 +79,7 @@ class OpenAIResponses(Provider):
         return [{**{k: v for k, v in m.items() if k != "parts"}, "content": self.message_content(m, _text_block)}
                 if m.get("parts") else m for m in messages]
 
-    hosted_kinds = ("web_search", "file_search", "code_interpreter")
+    hosted_kinds = ("web_search", "file_search", "code_interpreter", "image_generation")
 
     def hosted_wire(self, tool: Any) -> Dict[str, Any]:
         return {"type": tool.hosted_kind, **tool.options}

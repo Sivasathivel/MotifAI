@@ -14,10 +14,12 @@ Three concrete node types are provided:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import json
 import logging
+import queue
 import threading
 import time
 from dataclasses import replace
@@ -31,10 +33,11 @@ from motif_ai.core import policy as _policy
 from motif_ai.core import tool_runtime
 from motif_ai.core.replay_hook import LIVE, current_replayer
 from motif_ai.core.exceptions import (
-    GuardBlockedError, HumanRejectedError, InterruptRequired, PolicyViolationError,
-    IsolationUnavailableError, ToolOutcomeUnknownError)
-from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
-from motif_ai.core.providers.base import check_meta
+    GuardBlockedError, HumanRejectedError, IncompleteReplyError, InterruptRequired,
+    PolicyViolationError, IsolationUnavailableError, ToolOutcomeUnknownError)
+from motif_ai.core.llm import LLM, Message, StreamFinished, ToolCallMessage, ToolSchema
+from motif_ai.core.providers.base import TextDelta, check_meta
+from motif_ai.core.streaming import STEP_BREAK
 from motif_ai.core.providers.media import MediaPart, parts_digest
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_add_cpu, op_begin, op_end, op_service_inputs, service_scope,
@@ -84,6 +87,8 @@ def _encode_reply(reply: Any) -> Dict[str, Any]:
     else:
         out = {"kind": "message", "role": reply.role, "content": reply.content,
                "tool_call_id": getattr(reply, "tool_call_id", None)}
+        if getattr(reply, "provider_state", None):          # a paused turn goes back as it came
+            out["provider_state"] = reply.provider_state
     if meta:
         out["meta"] = meta
     if getattr(reply, "parts", None):                  # media the model made
@@ -102,7 +107,36 @@ def _decode_reply(data: Dict[str, Any]) -> Any:
             ToolCallRequest(i, n, a) for i, n, a in data["calls"]], meta=data.get("meta"),
             provider_state=data.get("provider_state"), parts=_decode_parts(data))
     return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"),
-                   meta=data.get("meta"), parts=_decode_parts(data))
+                   meta=data.get("meta"), parts=_decode_parts(data),
+                   provider_state=data.get("provider_state"))
+
+
+#: pause_turn continuations of one turn (the provider asked us to send the turn back so that it can go on)
+MAX_PAUSES = 3
+_DONE = object()
+
+
+def _hosted_list(items: Any, llm: Any, agent: str) -> List[ToolSchema]:
+    """``hosted_tools=`` as ``ToolSchema``s: ``ToolSchema.hosted(...)``, a kind name, or ``{"kind": ..., **options}``
+    (the form a configuration file can hold).  A kind the model's provider does not have is refused now."""
+    out: List[ToolSchema] = []
+    for item in items or ():
+        if isinstance(item, ToolSchema) and item.hosted_kind:
+            tool = item
+        elif isinstance(item, str) and item.strip():
+            tool = ToolSchema.hosted(item)
+        elif isinstance(item, dict) and isinstance(item.get("kind"), str):
+            options = {k: v for k, v in item.items() if k != "kind"}
+            tool = ToolSchema.hosted(item["kind"], **options)
+        else:
+            raise ValueError(f"agent {agent!r}: a hosted tool is ToolSchema.hosted(kind), a kind name or "
+                             f"{{'kind': ..., **options}}, not {item!r}")
+        out.append(tool)
+    provider = getattr(llm, "provider", None)
+    if out and provider is not None and hasattr(provider, "encode_hosted"):
+        for tool in out:
+            provider.encode_hosted(tool)              # raises LLMError naming the kinds the provider has
+    return out
 
 
 class BaseNode:
@@ -172,6 +206,10 @@ class AgentNode(BaseNode):
         List of tool-server config dicts.  Each dict is passed to
         :func:`~motif_ai.core.tool_clients.create_tool_client`; see that
         function for the expected schema.
+    hosted_tools:
+        Tools the model's provider runs (web search and the like): ``ToolSchema.hosted("web_search")``, a kind
+        name, or ``{"kind": "web_search", "max_uses": 3}``.  A kind the provider does not have is refused when
+        the agent is built.  The reply's sources are in ``meta["citations"]``.
     """
 
     def __init__(
@@ -190,6 +228,7 @@ class AgentNode(BaseNode):
         response_mode: str = "stream",
         ledger_statement_chars: Optional[int] = None,
         guardrails: Optional[Dict[str, Any]] = None,
+        hosted_tools: Optional[List[Any]] = None,
     ) -> None:
         if ledger_statement_chars is not None and ledger_statement_chars < 1:
             raise ValueError("ledger_statement_chars must be at least 1")
@@ -217,6 +256,10 @@ class AgentNode(BaseNode):
         #: What this agent declared as guardrails (``None``: nothing; see ``core.guardrails``).
         self._guardrails: Optional[_guardrails.Declared] = (
             _guardrails.Declared(guardrails, f"agent:{name}") if guardrails else None)
+
+        #: Tools the model's provider runs itself (``ToolSchema.hosted("web_search")``): sent with every request of
+        #: the agent; nothing comes back for the SDK to call.  ``toolset`` stays the tools this process runs.
+        self.hosted_tools: List[ToolSchema] = _hosted_list(hosted_tools, llm, name)
 
         # toolset: list of server-config dicts
         self.toolset: List[Dict[str, Any]] = toolset or []
@@ -497,12 +540,23 @@ class AgentNode(BaseNode):
         return _decode_reply(self._guarded_sync("model", lambda: node.execute(
             self.workflow, _model_payload(0, messages, None))))
 
+    async def _chat_step(self, messages: List[Message], tools: Any, kwargs: Dict[str, Any]) -> Any:
+        """One model call of the tool loop.  A reply the provider paused (``pause_turn``) is a message with
+        ``meta["paused"]`` and the state to send back, so that the loop can go on; any other cut raises."""
+        try:
+            if tools is not None:
+                return await self.llm.chat_async(messages, tools=tools, **kwargs)
+            return await self.llm.chat_async(messages, **kwargs)
+        except IncompleteReplyError as exc:
+            if exc.reason != "pause_turn" or not exc.state:
+                raise
+            return Message(role="assistant", content=exc.partial, provider_state=exc.state,
+                           meta={"paused": True})
+
     async def _chat_recorded_async(self, messages: List[Message], tools: Any,
                                    kwargs: Dict[str, Any], step: int) -> Any:
         async def ask(payload):
-            if tools is not None:
-                return _encode_reply(await self.llm.chat_async(messages, tools=tools, **kwargs))
-            return _encode_reply(await self.llm.chat_async(messages, **kwargs))
+            return _encode_reply(await self._chat_step(messages, tools, kwargs))
         node = ServiceNode(None, f"model:{self.name}", ask)
         return _decode_reply(await self._guarded("model", lambda: node.execute_async(
             self.workflow, _model_payload(step, messages, tools))))
@@ -649,7 +703,7 @@ class AgentNode(BaseNode):
         **kwargs:
             Forwarded to the underlying LLM (e.g. ``temperature``, ``max_tokens``).
         """
-        if self.toolset:
+        if self.toolset or self.hosted_tools:
             # Tools are called on the SDK's tool loop, as in execute_async.
             return tool_runtime.run_sync(self.execute_async(
                 context, system_prompt=system_prompt, **kwargs))
@@ -679,16 +733,29 @@ class AgentNode(BaseNode):
         return (self.llm is not None and bool(getattr(self.llm, "supports_streaming", False))
                 and not self.toolset)
 
+    @property
+    def streams_replies(self) -> bool:
+        """Whether ``Workflow.stream`` reads this agent's reply as it is written: the model streams.  An agent
+        with tools streams too: the text of each step as it is written, the tools run between the steps."""
+        return self.llm is not None and bool(getattr(self.llm, "supports_streaming", False))
+
     def stream_execute(
         self,
         context: Optional[Union[str, List[Message]]] = None,
         *,
         system_prompt: Optional[str] = None,
+        tool_journal: Any = None,
+        steps: bool = False,
         **kwargs: Any,
     ) -> Iterator[str]:
         """Like :meth:`execute`, but yields the reply as it is written.
 
-        A model without streaming yields the whole reply as one chunk.
+        A model without streaming yields the whole reply as one chunk.  An agent with tools (``toolset`` or
+        ``hosted_tools``) runs its tool loop: the text of every model call is yielded as it is written, the
+        tools run (approval, guardrails, journal and durable recording as in :meth:`execute_async`) between the
+        calls, and the pieces of the calls are told apart by ``"\n\n"``, or with ``steps=True`` by
+        ``STEP_BREAK``, after which what was yielded earlier is not the reply.  ``tool_journal`` is the one
+        :meth:`~motif_ai.core.workflow.Workflow` gives when memory is on.
         """
         if self.llm is None:
             raise ValueError(
@@ -703,6 +770,8 @@ class AgentNode(BaseNode):
             messages.append(Message(role="user", content=context))
         elif context:
             messages.extend(context)
+        if self.toolset or self.hosted_tools:
+            return (yield from self._stream_tool_loop(messages, kwargs, tool_journal, steps))
         if _policy.active():
             _policy.gate_model(self.workflow, self.name)
         stream_chat = getattr(self.llm, "stream_chat", None)
@@ -710,6 +779,148 @@ class AgentNode(BaseNode):
             yield self.llm.chat(messages, **kwargs).content or ""
             return
         yield from stream_chat(messages, **kwargs)
+
+    # -- streaming with tools ------------------------------------------------------------------
+
+    def _stream_tool_loop(self, messages: List[Message], kwargs: Dict[str, Any], tool_journal: Any,
+                          steps: bool) -> Iterator[str]:
+        """The tool loop of :meth:`execute_async`, with each model call read as a stream."""
+        durable = self._durable()
+        tools = tool_runtime.run_sync(self._tool_list())
+        paused = 0
+        for step in range(10):
+            if _policy.active():
+                _policy.gate_model(self.workflow, self.name)
+            spoke = [False]
+            response = yield from self._stream_step(messages, tools, kwargs, step, durable, spoke)
+            if (getattr(response, "meta", None) or {}).get("paused"):
+                paused += 1
+                if paused > MAX_PAUSES:
+                    raise IncompleteReplyError(
+                        f"The provider paused the turn {paused} times; agent {self.name!r} stops continuing it",
+                        partial=response.content or "", reason="pause_turn")
+                messages.append(Message(role="assistant", content=response.content,
+                                        provider_state=response.provider_state, meta={"paused": True}))
+                continue
+            if not isinstance(response, ToolCallMessage):
+                return
+            if spoke[0]:                                   # what was said before the tools ran is not the reply
+                yield STEP_BREAK if steps else "\n\n"
+            tool_runtime.run_sync(self._tool_round(response, messages, None, tool_journal, durable))
+        yield "[Tool-use loop budget exhausted]"
+
+    def _stream_step(self, messages: List[Message], tools: Any, kwargs: Dict[str, Any], step: int,
+                     durable: bool, spoke: List[bool]) -> Iterator[str]:
+        """One model call read as a stream; yields its text and returns the reply whole (a paused turn is a
+        message with ``meta["paused"]``)."""
+        if not durable:
+            return (yield from self._model_events(messages, tools, kwargs, None, spoke))
+        # a turn that can suspend records the call as an op of the run (a resume answers it from the record,
+        # whole), so the call runs on its own thread and its pieces come back through a queue
+        pieces: "queue.Queue[Any]" = queue.Queue()
+        box: Dict[str, Any] = {}
+
+        def work() -> None:
+            def ask(payload):
+                gen = self._model_events(messages, tools, kwargs, pieces.put, spoke)
+                try:
+                    while True:
+                        next(gen)
+                except StopIteration as stop:
+                    return _encode_reply(stop.value)
+            node = ServiceNode(None, f"model:{self.name}", ask)
+            try:
+                box["reply"] = _decode_reply(self._guarded_sync("model", lambda: node.execute(
+                    self.workflow, _model_payload(step, messages, tools))))
+            except BaseException as exc:                   # noqa: BLE001 - raised again in the caller
+                box["error"] = exc
+            finally:
+                pieces.put(_DONE)
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(work,),
+                                  name="motif-model-step", daemon=True)
+        thread.start()
+        said = False
+        while (piece := pieces.get()) is not _DONE:
+            said = True
+            yield piece
+        thread.join()
+        if "error" in box:
+            raise box["error"]
+        reply = box["reply"]
+        if not said and reply.content:                     # answered from the record: one piece
+            spoke[0] = True
+            yield reply.content
+        return reply
+
+    def _model_events(self, messages: List[Message], tools: Any, kwargs: Dict[str, Any], sink: Any,
+                      spoke: List[bool]) -> Iterator[str]:
+        """Read ``stream_events`` of one call: text goes to ``sink`` (or is yielded when there is none);
+        returns the reply whole."""
+        events = getattr(self.llm, "stream_events", None)
+        final: Any = None
+        try:
+            if events is None:
+                final = self.llm.chat(messages, tools=tools, **kwargs) if tools else self.llm.chat(messages, **kwargs)
+                if final.content:
+                    spoke[0] = True
+                    if sink is None:
+                        yield final.content
+                    else:
+                        sink(final.content)
+                return final
+            for event in events(messages, tools=tools or None, **kwargs):
+                if isinstance(event, TextDelta):
+                    spoke[0] = True
+                    if sink is None:
+                        yield event.text
+                    else:
+                        sink(event.text)
+                elif isinstance(event, StreamFinished):
+                    final = event.message
+        except IncompleteReplyError as exc:
+            if exc.reason != "pause_turn" or not exc.state:
+                raise
+            return Message(role="assistant", content="", provider_state=exc.state, meta={"paused": True})
+        return final
+
+    async def _tool_list(self) -> List[ToolSchema]:
+        """The tools offered to the model: those of the toolset (connected now) and the provider-run ones."""
+        own = await self.get_tool_schemas() if self.toolset else []
+        return own + list(self.hosted_tools)
+
+    async def _tool_round(self, response: ToolCallMessage, messages: List[Message],
+                          transcript: Optional[List[Message]], tool_journal: Any, durable: bool) -> None:
+        """Run the tools a reply asked for and add the request and the results to ``messages``."""
+        requested = Message(role="assistant", content=response.content,
+                            tool_calls=response.tool_calls, provider_state=response.provider_state)
+        messages.append(requested)
+        if transcript is not None:
+            transcript.append(requested)
+        if tool_journal is not None:        # before any call runs: what is about to be asked
+            # Stored off the event loop, and awaited: it is on record before a tool runs.
+            await asyncio.shield(offload(tool_journal.request, response.content, [
+                (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
+        for req in response.tool_calls:
+            result, arguments = None, req.arguments
+            if _policy.active():                      # the policy comes before any approval
+                _policy.check_tool(self.name, req.tool_name,
+                                   self._tool_original.get(req.tool_name, req.tool_name),
+                                   self.tool_has_effects(req.tool_name))
+            if durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
+                arguments, result = await self._gate_tool(req.tool_name, req.arguments)
+            if result is None and tool_journal is not None and not durable \
+                    and self.tool_has_effects(req.tool_name):
+                result = tool_journal.lookup(req.tool_name, req.arguments)
+            if result is None:
+                result = await self._observed_tool_call(req.tool_name, arguments)
+            if tool_journal is not None:
+                await asyncio.shield(offload(
+                    tool_journal.result, req.tool_call_id, result))
+            answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
+            messages.append(answered)
+            if transcript is not None:
+                transcript.append(answered)
 
     async def execute_async(
         self,
@@ -752,14 +963,15 @@ class AgentNode(BaseNode):
             messages.extend(context)
 
         durable = self._durable()
-        if not self.toolset:
+        if not self.toolset and not self.hosted_tools:
             if _policy.active():
                 await offload(_policy.gate_model, self.workflow, self.name)
             if durable:
                 return await self._chat_recorded_async(messages, None, kwargs, 0)
             return await self.llm.chat_async(messages, **kwargs)
 
-        tools = await self.get_tool_schemas()
+        tools = await self._tool_list()
+        paused = 0
 
         for step in range(10):
             if _policy.active():
@@ -767,39 +979,19 @@ class AgentNode(BaseNode):
             if durable:
                 response = await self._chat_recorded_async(messages, tools, kwargs, step)
             else:
-                response = await self.llm.chat_async(messages, tools=tools, **kwargs)
+                response = await self._chat_step(messages, tools, kwargs)
+            if (getattr(response, "meta", None) or {}).get("paused"):    # pause_turn: send the turn back
+                paused += 1
+                if paused > MAX_PAUSES:
+                    raise IncompleteReplyError(
+                        f"The provider paused the turn {paused} times; agent {self.name!r} stops continuing it",
+                        partial=response.content or "", reason="pause_turn")
+                messages.append(Message(role="assistant", content=response.content,
+                                        provider_state=response.provider_state, meta={"paused": True}))
+                continue
             if not isinstance(response, ToolCallMessage):
                 return response
-
-            requested = Message(role="assistant", content=response.content,
-                                tool_calls=response.tool_calls, provider_state=response.provider_state)
-            messages.append(requested)
-            if transcript is not None:
-                transcript.append(requested)
-            if tool_journal is not None:        # before any call runs: what is about to be asked
-                # Stored off the event loop, and awaited: it is on record before a tool runs.
-                await asyncio.shield(offload(tool_journal.request, response.content, [
-                    (r.tool_call_id, r.tool_name, r.arguments) for r in response.tool_calls]))
-            for req in response.tool_calls:
-                result, arguments = None, req.arguments
-                if _policy.active():                      # the policy comes before any approval
-                    _policy.check_tool(self.name, req.tool_name,
-                                       self._tool_original.get(req.tool_name, req.tool_name),
-                                       self.tool_has_effects(req.tool_name))
-                if durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
-                    arguments, result = await self._gate_tool(req.tool_name, req.arguments)
-                if result is None and tool_journal is not None and not durable \
-                        and self.tool_has_effects(req.tool_name):
-                    result = tool_journal.lookup(req.tool_name, req.arguments)
-                if result is None:
-                    result = await self._observed_tool_call(req.tool_name, arguments)
-                if tool_journal is not None:
-                    await asyncio.shield(offload(
-                        tool_journal.result, req.tool_call_id, result))
-                answered = Message(role="tool", content=result, tool_call_id=req.tool_call_id)
-                messages.append(answered)
-                if transcript is not None:
-                    transcript.append(answered)
+            await self._tool_round(response, messages, transcript, tool_journal, durable)
 
         return Message(role="assistant", content="[Tool-use loop budget exhausted]")
 

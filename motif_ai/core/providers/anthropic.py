@@ -19,6 +19,12 @@ What this format says (from Anthropic's published API reference); the base class
   of the same tool loop (the API answers 400 without them).  The ``enabled`` form is checked before
   sending (``budget_tokens`` at least 1024 and below ``max_tokens``; no forced ``tool_choice``);
   ``adaptive`` and anything newer pass through to the API;
+* **tools the provider runs** (``ToolSchema.hosted``): ``web_search``, ``web_fetch``, ``code_execution`` (the last two
+  are sent with the ``anthropic-beta`` value their type needs unless the ``LLM`` already sets that header;
+  ``type=`` in the options names another version).  When a reply holds ``server_tool_use`` or ``*_tool_result``
+  blocks, the whole assistant turn is kept in order as one ``provider_state`` entry (``TURN_BLOCKS``) and sent back
+  unchanged with the results of the client tools of the same loop; ``pause_turn`` raises ``IncompleteReplyError``
+  carrying that state, so an agent can continue the turn;
 * **prompt caching**: ``AnthropicMessages(cache="auto", cache_ttl="5m"|"1h")`` puts the top-level automatic
   ``cache_control`` on every request (default ``None``: nothing is added).  Cache reads and writes count in
   the usage and are in ``meta``; a prompt under the model's minimum is simply not cached (no error);
@@ -45,6 +51,18 @@ from motif_ai.core.providers.wireformat import StreamState, WireFormat
 
 API_VERSION = "2023-06-01"
 FORCED_TOOL = "motif_structured_output"
+#: ``provider_state`` entry that holds a whole assistant turn, in order, when the provider ran a tool in it
+#: (``server_tool_use`` and its ``*_tool_result``): the API wants the blocks back as they came.
+TURN_BLOCKS = "motif_turn_blocks"
+
+#: hosted kind -> (default ``type``, ``anthropic-beta`` value its type needs, if any)
+_HOSTED = {"web_search": ("web_search_20250305", None),
+           "web_fetch": ("web_fetch_20250910", "web-fetch-2025-09-10"),
+           "code_execution": ("code_execution_20250522", "code-execution-2025-05-22")}
+
+
+def _is_server_block(kind: Optional[str]) -> bool:
+    return kind == "server_tool_use" or bool(kind and kind.endswith("_tool_result"))
 
 _STOP = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls",
          "max_tokens": "length", "model_context_window_exceeded": "length",
@@ -96,7 +114,12 @@ class AnthropicMessages(WireFormat):
 
     def encode_turn(self, turn: Turn) -> Dict[str, Any]:
         blocks: List[Dict[str, Any]] = list(turn.state)             # thinking blocks come first, unchanged
+        whole = any(b.get("type") == TURN_BLOCKS for b in blocks)
+        if whole:        # the turn as the API sent it (a paused turn, continued, is several replies in one turn)
+            blocks = [b for entry in blocks for b in (entry.get("blocks") or [] if entry.get("type") == TURN_BLOCKS else [entry])]
         for part in turn.parts:
+            if whole and isinstance(part, (TextPart, ToolUsePart)):
+                continue
             if isinstance(part, TextPart):
                 blocks.append({"type": "text", "text": part.text})
             elif isinstance(part, ToolUsePart):
@@ -137,11 +160,20 @@ class AnthropicMessages(WireFormat):
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
 
-    hosted_kinds = ("web_search",)
+    hosted_kinds = tuple(_HOSTED)
 
     def hosted_wire(self, tool: Any) -> Dict[str, Any]:
         options = dict(tool.options)
-        return {"type": options.pop("type", "web_search_20250305"), "name": "web_search", **options}
+        return {"type": options.pop("type", _HOSTED[tool.hosted_kind][0]), "name": tool.hosted_kind, **options}
+
+    def prepare(self, llm: Any, url: str, payload: Dict[str, Any], headers: Dict[str, str]):
+        """Add the ``anthropic-beta`` value the hosted tools of the request need (unless one is set)."""
+        betas = [beta for kind, (_t, beta) in _HOSTED.items() if beta and any(
+            str(t.get("type") or "").startswith(kind + "_") for t in payload.get("tools") or ()
+            if isinstance(t, dict))]
+        if betas and not any(k.lower() == "anthropic-beta" for k in headers):
+            headers = dict(headers, **{"anthropic-beta": ",".join(betas)})
+        return super().prepare(llm, url, payload, headers)
 
     def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
         value = header_value(headers, "request-id") if headers else None
@@ -210,17 +242,20 @@ class AnthropicMessages(WireFormat):
         forced: Optional[Dict[str, Any]] = None
         sources: Dict[str, Any] = {}
         searched, errors = 0, []
+        carried: List[Dict[str, Any]] = []              # the blocks, in order, when the provider ran a tool
         for block in body.get("content") or []:
             kind = block.get("type")
+            if not (kind == "tool_use" and block.get("name") == FORCED_TOOL):
+                carried.append(block)
             if kind == "text":
                 text.append(block.get("text") or "")
                 for note in block.get("citations") or ():
                     cite(sources, note.get("url"), note.get("title"), note.get("cited_text"))
-            elif kind in ("server_tool_use", "web_search_tool_result"):
+            elif _is_server_block(kind):
                 searched += kind == "server_tool_use"           # the provider ran a tool: nothing for us to call
                 result = block.get("content")
-                if isinstance(result, dict) and result.get("error_code"):
-                    errors.append(result["error_code"])
+                if isinstance(result, dict) and (result.get("error_code") or result.get("type", "").endswith("_error")):
+                    errors.append(result.get("error_code") or result["type"])
             elif kind == "tool_use":
                 if block.get("name") == FORCED_TOOL and want is not None:
                     forced = block.get("input") or {}
@@ -239,6 +274,8 @@ class AnthropicMessages(WireFormat):
             reason = "stop" if raw == "tool_use" and not calls else reason
         elif want is not None and want.with_state and joined:
             joined = state_as_object(joined)
+        if searched or raw == "pause_turn":             # a turn with a provider-run tool goes back whole
+            state = [{"type": TURN_BLOCKS, "blocks": carried}]
         prompt, completion, cache = _usage(body.get("usage") or {})
         meta: Dict[str, Any] = {"provider": self.name, "model": body.get("model") or llm.model,
                                 "stop_reason": raw}
@@ -253,7 +290,7 @@ class AnthropicMessages(WireFormat):
             meta["hosted_tool_uses"] = searched
         if errors:
             meta["hosted_tool_errors"] = errors
-        if state:
+        if state and not searched:
             meta["thinking_blocks"] = len(state)
         if other:
             meta["ignored_blocks"] = other
@@ -273,31 +310,54 @@ class AnthropicMessages(WireFormat):
                 end.meta["id"] = message["id"]
         elif kind == "content_block_start":
             block = event.get("content_block") or {}
+            held = state.scratch.setdefault("blocks", {})
+            if not (block.get("type") == "tool_use" and block.get("name") == FORCED_TOOL):
+                held[event.get("index", -1)] = block = dict(block)        # kept whole, in order (see TURN_BLOCKS)
+            if _is_server_block(block.get("type")):
+                state.scratch["server"] = state.scratch.get("server", 0) + (block.get("type") == "server_tool_use")
             if block.get("type") == "tool_use":
                 if block.get("name") == FORCED_TOOL:
                     forced_blocks.add(event.get("index", -1))
                 else:
                     state.tools.start(event.get("index"), block.get("id") or "", block.get("name") or "")
             elif block.get("type") in ("thinking", "redacted_thinking"):
-                state.scratch.setdefault("thinking", {})[event.get("index", -1)] = dict(block)
+                state.scratch.setdefault("thinking", {})[event.get("index", -1)] = block
         elif kind == "content_block_delta":
             delta = event.get("delta") or {}
+            held = state.scratch.get("blocks", {}).get(event.get("index", -1))
             if delta.get("type") == "text_delta" and delta.get("text"):
+                if held is not None:
+                    held["text"] = (held.get("text") or "") + delta["text"]
                 return delta["text"]
             if delta.get("type") == "input_json_delta" and delta.get("partial_json"):
                 if event.get("index") in forced_blocks:
                     return delta["partial_json"]            # the forced tool's input is the object
+                if held is not None:
+                    state.scratch.setdefault("json", {}).setdefault(event.get("index"), []).append(delta["partial_json"])
                 state.tools.add(event.get("index"), delta["partial_json"])
             elif delta.get("type") == "citations_delta":
                 note = delta.get("citation") or {}
+                if held is not None:
+                    held.setdefault("citations", []).append(note)
                 cite(end.meta, note.get("url"), note.get("title"), note.get("cited_text"))
             elif delta.get("type") in ("thinking_delta", "signature_delta"):
                 block = state.scratch.get("thinking", {}).get(event.get("index", -1))
                 if block is not None:
                     field = "thinking" if delta["type"] == "thinking_delta" else "signature"
                     block[field] = block.get(field, "") + (delta.get(field) or "")
+        elif kind == "content_block_stop":
+            pieces = state.scratch.get("json", {}).pop(event.get("index"), None)
+            held = state.scratch.get("blocks", {}).get(event.get("index", -1))
+            if pieces and held is not None:                  # the arguments, put together
+                try:
+                    held["input"] = json.loads("".join(pieces))
+                except ValueError:
+                    held["input"] = {}
         elif kind == "message_delta":
             raw = (event.get("delta") or {}).get("stop_reason")
+            if raw == "pause_turn":
+                state.scratch["server"] = state.scratch.get("server", 0)       # the turn goes back whole
+                state.scratch["paused"] = True
             if raw:
                 end.reason = "stop" if raw == "tool_use" and forced_blocks and not len(state.tools) else self.stop_reason(raw)
             usage = event.get("usage") or {}
@@ -308,7 +368,12 @@ class AnthropicMessages(WireFormat):
         elif kind == "message_stop":
             end.complete = bool(end.reason) and end.reason not in self.cut_reasons
             blocks = state.scratch.get("thinking")
-            if blocks:                                   # whole, in order: the API checks the signature
+            if state.scratch.get("server") or state.scratch.get("paused"):   # a provider-run tool: back whole
+                held = state.scratch.get("blocks", {})
+                end.state = [{"type": TURN_BLOCKS, "blocks": [held[i] for i in sorted(held)]}]
+                if state.scratch.get("server"):
+                    end.meta["hosted_tool_uses"] = state.scratch["server"]
+            elif blocks:                                 # whole, in order: the API checks the signature
                 end.state = [blocks[i] for i in sorted(blocks)]
                 end.meta["thinking_blocks"] = len(blocks)
             state.done = True

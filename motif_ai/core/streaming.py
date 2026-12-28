@@ -190,6 +190,17 @@ class VisibleReply:
     recall_query: Optional[str] = None
 
 
+class _StepBreak:
+    """Between two model calls of one turn (a tool ran in between): what was read so far was said while
+    the model was still working, and is not the reply."""
+
+    def __repr__(self) -> str:
+        return "STEP_BREAK"
+
+
+STEP_BREAK = _StepBreak()
+
+
 class StreamedReply:
     """Reads one streamed model reply on a background thread.
 
@@ -263,6 +274,16 @@ class StreamedReply:
             for chunk in self._chunks:
                 if self.stop.is_set():
                     break
+                if chunk is STEP_BREAK:               # earlier text stays on the screen, not in the reply
+                    if self._on_text is not None:
+                        try:
+                            self._on_text("\n\n")
+                        except Exception:
+                            logger.debug("on_text callback failed", exc_info=True)
+                    parts.clear()
+                    shown.clear()
+                    splitter = StreamSplitter(self._detect_recall)
+                    continue
                 parts.append(chunk)
                 emit(splitter.feed(chunk))
                 if splitter.visible_complete:

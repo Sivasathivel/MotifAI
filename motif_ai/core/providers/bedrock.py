@@ -60,7 +60,7 @@ from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.aws import AwsCredentials, find_region, sign_v4
 from motif_ai.core.providers.awscreds import AwsCredentialChain
 from motif_ai.core.providers.credentials import CredentialSource
-from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured, header_value
+from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured, header_value
 from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -264,6 +264,12 @@ class BedrockConverse(WireFormat):
         value = header_value(headers, "x-amzn-requestid") if headers else None
         return value if isinstance(value, str) and value else None
 
+    hosted_kinds = ("nova_grounding",)
+
+    def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        """A tool the service runs: Amazon Nova's web grounding is a ``systemTool`` entry."""
+        return {"systemTool": {"name": tool.hosted_kind, **tool.options}}
+
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         spec: Dict[str, Any] = {"name": tool.name, "inputSchema": {"json": tool.input_schema}}
         if tool.description:
@@ -340,6 +346,7 @@ class BedrockConverse(WireFormat):
         state: List[Any] = []
         other: Dict[str, int] = {}
         forced: Optional[Dict[str, Any]] = None
+        sources: Dict[str, Any] = {}
         for block in message.get("content") or []:
             if "text" in block:
                 text.append(block.get("text") or "")
@@ -352,6 +359,12 @@ class BedrockConverse(WireFormat):
                                                  arguments=use.get("input") or {}))
             elif "reasoningContent" in block:
                 state.append(block)                                 # whole, in order: the signature is checked
+            elif isinstance(block.get("citationsContent"), dict):   # grounded text: the words and where from
+                grounded = block["citationsContent"]
+                text += [str(p.get("text") or "") for p in grounded.get("content") or () if isinstance(p, dict)]
+                for note in grounded.get("citations") or ():
+                    web = ((note or {}).get("location") or {}).get("web") or {}
+                    cite(sources, web.get("url"), web.get("domain"), None)
             else:
                 kind = next(iter(block), "unknown")
                 other[kind] = other.get(kind, 0) + 1
@@ -373,6 +386,7 @@ class BedrockConverse(WireFormat):
             meta["request_id"] = request_id
         meta.update(cache)
         meta.update(_guardrail_meta(body.get("trace")))
+        meta.update(sources)
         if state:
             meta["reasoning_blocks"] = len(state)
         if other:

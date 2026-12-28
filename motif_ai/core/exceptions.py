@@ -235,12 +235,16 @@ class IncompleteReplyError(LLMError):
     reason:
         ``"dropped"`` (the stream broke), ``"length"`` (the token limit was reached) or
         ``"content_filter"``.
+    state:
+        The ``provider_state`` of the cut reply, when the provider gives one that a caller can send back
+        to carry on (Anthropic's ``pause_turn``); otherwise ``None``.
     """
 
     def __init__(self, message: str, partial: str = "", reason: str = "dropped",
-                 **details: Any) -> None:
+                 state: Any = None, **details: Any) -> None:
         self.partial = partial
         self.reason = reason
+        self.state = state
         super().__init__(message, **details)
 
 

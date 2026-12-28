@@ -108,7 +108,8 @@ class ReplyText(str):
 def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
     """A message as an OpenAI-compatible API takes it (``provider_state`` only for a provider that carries it)."""
     sent: Dict[str, Any] = {"role": message.role, "content": message.content}
-    if keep_state and message.provider_state and message.tool_calls:      # only inside a tool loop
+    if keep_state and message.provider_state and (message.tool_calls or (message.meta or {}).get("paused")):
+        # only inside a tool loop, or when the provider paused the turn and wants it back to carry on
         sent["provider_state"] = message.provider_state
     if message.tool_calls:
         sent["tool_calls"] = [
@@ -551,7 +552,7 @@ class LLM:
         if reason in self.provider.cut_reasons:
             raise IncompleteReplyError(
                 f"The server cut the reply short ({reason})", partial=reply.text or "",
-                reason=reason, endpoint=url, model=model_name)
+                reason=reason, state=reply.state or None, endpoint=url, model=model_name)
         meta = check_meta(reply.meta)
         if reply.tool_calls:
             return ToolCallMessage(role="assistant", tool_calls=reply.tool_calls,
@@ -776,7 +777,7 @@ class LLM:
             finished()
             raise IncompleteReplyError(
                 f"The server cut the reply short ({reason})", reason=reason,
-                endpoint=url, model=self.model)
+                state=end.state or None, endpoint=url, model=self.model)
         if not end.complete:
             raise IncompleteReplyError(
                 "The stream closed before the reply was finished", endpoint=url, model=self.model)
