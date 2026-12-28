@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS runs(
   run_id TEXT PRIMARY KEY, application_id TEXT NOT NULL, started REAL NOT NULL, ended REAL,
   status TEXT NOT NULL, argv_redacted TEXT, code_hash TEXT, config_json TEXT, host_json TEXT,
   parent_run_id TEXT, branch_id TEXT, exit_code INTEGER, dropped INTEGER NOT NULL DEFAULT 0,
-  error_json TEXT, trace_id TEXT, kind TEXT);
+  error_json TEXT, trace_id TEXT, kind TEXT, code_ref TEXT, code_snapshot TEXT);
 CREATE TABLE IF NOT EXISTS ops(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, seq INTEGER, kind TEXT, workflow_id TEXT,
   agent_id TEXT, node_id TEXT, state TEXT, issued REAL, started REAL, ended REAL,
@@ -86,7 +86,7 @@ CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
                "run_messages", "op_annotations", "feedback", "eval_cases")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
@@ -100,7 +100,8 @@ _OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "
 _PROVENANCE_ADDED_COLUMNS = {"reply_text": "TEXT", "written_json": "TEXT"}
 _JOB = "\0job"
 _RUNS_ADDED_COLUMNS = {"exit_code": "INTEGER", "dropped": "INTEGER NOT NULL DEFAULT 0",
-                       "error_json": "TEXT", "trace_id": "TEXT", "kind": "TEXT"}
+                       "error_json": "TEXT", "trace_id": "TEXT", "kind": "TEXT",
+                       "code_ref": "TEXT", "code_snapshot": "TEXT"}
 
 
 class RunNotFound(LookupError):
@@ -227,19 +228,27 @@ class RunStore:
     def begin_run(self, *, run_id: str, application_id: str, argv: Sequence[str],
                   code_hash: Optional[str], config: Dict[str, Any], host: Dict[str, Any],
                   parent_run_id: Optional[str] = None, branch_id: Optional[str] = None,
-                  trace_id: Optional[str] = None, kind: Optional[str] = None) -> None:
+                  trace_id: Optional[str] = None, kind: Optional[str] = None,
+                  code_ref: Optional[Dict[str, Any]] = None) -> None:
         host = dict(host, pid=os.getpid(), hostname=socket.gethostname(),
                     pid_start=procinfo.token(os.getpid()))
 
         def go():
             self._conn.execute(
                 "INSERT INTO runs(run_id, application_id, started, status, argv_redacted,"
-                " code_hash, config_json, host_json, parent_run_id, branch_id, trace_id, kind)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " code_hash, config_json, host_json, parent_run_id, branch_id, trace_id, kind, code_ref)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, application_id, time.time(), "starting", json.dumps(list(argv)),
                  code_hash, json.dumps(config), json.dumps(host), parent_run_id, branch_id,
-                 trace_id, kind))
+                 trace_id, kind, json.dumps(code_ref) if code_ref else None))
         self._guard("begin_run", go)
+
+    def set_code_snapshot(self, run_id: str, text: str) -> None:
+        """Keep the (redacted) diff of the working tree the run started from, as a blob of the run."""
+        def go():
+            ref = self.put_run_blob(run_id, text)
+            self._conn.execute("UPDATE runs SET code_snapshot=? WHERE run_id=?", (ref, run_id))
+        self._guard("code snapshot", go)
 
     def set_status(self, run_id: str, status: str) -> None:
         self._guard("set_status", lambda: self._conn.execute(

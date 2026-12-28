@@ -20,8 +20,8 @@ import signal
 import sys
 import threading
 import traceback
-from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from motif_ai.core.agent_fifo import configure_agent_fifo
 from motif_ai.core.episode import configure_episode_concurrency
@@ -38,6 +38,7 @@ from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
 from motif_ai.core.pricing import validate_price
+from motif_ai.runtime import coderef
 from motif_ai.runtime.provenance import ProvenanceRecorder
 from motif_ai.runtime.runjournal import RunJournal, rebuild_rows, unanswered
 from motif_ai.runtime.ordering import build_rule
@@ -495,6 +496,16 @@ def _close_journal(journal: Optional[RunJournal], status: str, store: RunStore,
                                            "why": journal.failed})
 
 
+def _code_identity(script: str, config: Config):
+    """``(code reference, diff text or None)`` of the repository the script lives in (M7d)."""
+    return coderef.collect(os.path.dirname(os.path.abspath(script)), config.code_snapshot == "diff")
+
+
+def _keep_snapshot(store: RunStore, run_id: str, diff: Optional[str], redactor: Any) -> None:
+    if diff and store.available:
+        store.set_code_snapshot(run_id, redactor.redact_text(diff))
+
+
 def _note_code(store: RunStore, run_id: str, root: str, script: str) -> None:
     """What a replay needs to know the code is the code of the run: the MotifAI version and a hash
     of each application file that was loaded (the script itself included)."""
@@ -709,6 +720,7 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
 
     resources, config = _contracted(config, discover(), env)
     identity = make_identity(config.name, script, root, env)
+    code_ref, code_diff = _code_identity(script, config)
     store = RunStore(db_path_for(identity.application_id), best_effort=True)
     ctx = RunContext(identity, config, resources, store, script, root)
 
@@ -728,7 +740,9 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
                     argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
                     config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
-                    trace_id=identity.trace_id)
+                    trace_id=identity.trace_id, code_ref=code_ref)
+    _keep_snapshot(store, identity.run_id, code_diff, redactor)
+    log.info("code %s", coderef.label(code_ref))
     log.info("trace %s%s", identity.trace_id,
              f" (parent span {identity.parent_span_id})" if identity.parent_span_id else "")
 
@@ -935,6 +949,8 @@ class _Target:
     root: str
     redactor: Any
     identity: Identity
+    code_ref: Dict[str, Any] = field(default_factory=dict)
+    code_diff: Optional[str] = None
 
 
 def _recorded_points(config: Config, source: dict) -> Config:
@@ -986,7 +1002,19 @@ def _target(source: dict, args: Optional[Sequence[str]], config_file: Optional[s
         raise LaunchError(
             f"run {source['run_id']} belongs to application {source['application_id']}; this "
             f"script is application {identity.application_id}", 4)
-    return _Target(script, list(args), code_hash, config, root, redactor, identity)
+    code_ref, code_diff = _code_identity(script, config)
+    return _Target(script, list(args), code_hash, config, root, redactor, identity, code_ref, code_diff)
+
+
+def _code_problem(source: dict, target: "_Target") -> Optional[str]:
+    """Whether the code differs from the run's: by git reference when both sides have one (the whole
+    repository), else by the hash of the entry script."""
+    verdict, message = coderef.compare(coderef.parse(source.get("code_ref")), target.code_ref)
+    if verdict == "differs":
+        return message
+    if verdict == "unknown" and source.get("code_hash") and source["code_hash"] != target.code_hash:
+        return f"{os.path.basename(target.script)}: changed since the run"
+    return None
 
 
 def _nondet_answers(store: RunStore, source: dict, note: dict):
@@ -1115,8 +1143,9 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     script, args, code_hash = target.script, target.args, target.code_hash
     config, root, redactor, identity = target.config, target.root, target.redactor, target.identity
     problems = []
-    if source.get("code_hash") and source["code_hash"] != code_hash:
-        problems.append(f"{os.path.basename(script)}: changed since the run")
+    changed_code = _code_problem(source, target)
+    if changed_code:
+        problems.append(changed_code)
     problems += rp.compatibility(source, root, script, config.redact_patterns, version)
     _check_hitl(config, Hitl(), env)
     notes = json.loads(source.get("config_json") or "{}")
@@ -1138,7 +1167,9 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
                     argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
                     config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
-                    parent_run_id=source["run_id"], trace_id=identity.trace_id)
+                    parent_run_id=source["run_id"], trace_id=identity.trace_id,
+                    code_ref=target.code_ref)
+    _keep_snapshot(store, identity.run_id, target.code_diff, redactor)
     log.info("replaying run %s as %s (%d recorded op(s), %d known branch(es))",
              source["run_id"], identity.run_id, replayer.total, branches)
 
@@ -1267,8 +1298,9 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     config, root, redactor, identity = target.config, target.root, target.redactor, target.identity
     blocking, changed = rp.compatibility(source, root, script, config.redact_patterns,
                                          __version__, split=True)
-    if source.get("code_hash") and source["code_hash"] != code_hash:
-        changed.insert(0, f"{os.path.basename(script)}: changed since the run")
+    changed_code = _code_problem(source, target)
+    if changed_code:
+        changed.insert(0, changed_code)
     blocking += _nondet_problems(journal.flags)
     _check_hitl(config, hitl, env)
     waiting = unanswered(journal)                      # interrupts the run is waiting for
@@ -1300,7 +1332,9 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
                     argv=redactor.redact_argv([script, *args]), code_hash=code_hash,
                     config=config.to_dict(), host=resources.to_dict(config.cpu_reserve),
-                    parent_run_id=source["run_id"], trace_id=identity.trace_id)
+                    parent_run_id=source["run_id"], trace_id=identity.trace_id,
+                    code_ref=target.code_ref)
+    _keep_snapshot(store, identity.run_id, target.code_diff, redactor)
     # the new run continues the journal: one file always holds the whole run
     new_path = store.journal_path(identity.run_id)
     try:

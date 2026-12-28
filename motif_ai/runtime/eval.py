@@ -716,6 +716,13 @@ def summarize(results: Sequence[CaseResult]) -> Dict[str, int]:
     return counts
 
 
+def _suite_code_ref(suite) -> dict:
+    """Code reference of the repository the suite lives in (the code it checked, with its test cases)."""
+    from motif_ai.runtime import coderef
+    path = os.path.abspath(suite.path)
+    return coderef.collect(path if os.path.isdir(path) else os.path.dirname(path))[0]
+
+
 def exit_code_of(results: Sequence[CaseResult]) -> int:
     counts = summarize(results)
     return 1 if counts["failed"] or counts["error"] else 0
@@ -827,7 +834,7 @@ def store_report(suite: Suite, mode: str, results: Sequence[CaseResult], eval_id
         counts = summarize(results)
         store.begin_run(run_id=eval_id, application_id=app, argv=["eval", os.path.basename(suite.path.rstrip("/"))],
                         code_hash=None, config={"eval": {"mode": mode, "cases": len(results), **counts}},
-                        host={}, kind="eval")
+                        host={}, kind="eval", code_ref=_suite_code_ref(suite))
         for r in results:
             store.add_eval_case(eval_id, r.name, r.status, r.mode, r.run_id, r.duration_s,
                                 {"checks": [{"name": c.name, "ok": c.ok, "message": c.message} for c in r.checks],

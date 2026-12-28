@@ -75,6 +75,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.agent_fifo": ("enum", ("on", "off"), "MOTIF_AI_AGENT_FIFO"),
     "runtime.agent_fifo_timeout_s": ("num", 0, "MOTIF_AI_AGENT_FIFO_TIMEOUT_S"),
     "runtime.agent_fifo_on_timeout": ("enum", ("warn", "raise"), "MOTIF_AI_AGENT_FIFO_ON_TIMEOUT"),
+    "runtime.code_snapshot": ("enum", ("off", "diff"), "MOTIF_AI_CODE_SNAPSHOT"),
     "runtime.episode_concurrency": ("enum", ("on", "off"), "MOTIF_AI_EPISODE_CONCURRENCY"),
     "runtime.providers": ("providers", None, None),
     "runtime.adaptive_providers": ("strs", None, None),
@@ -131,6 +132,7 @@ class Config:
     embedder_threads: Any = "auto"         # "auto" or an int: ONNX threads (MEMCHG-4)
     agent_fifo: str = "on"                 # on: calls to one agent run in issue order (FR-SCH-02)
     agent_fifo_timeout_s: float = 60.0     # a call waiting this long for its turn is reported; 0 = never
+    code_snapshot: str = "off"             # diff: keep the (redacted) uncommitted diff of a dirty git tree with the run
     agent_fifo_on_timeout: str = "warn"    # warn: log it and keep waiting; raise: AgentQueueTimeoutError
     episode_concurrency: str = "on"        # on: the agents of an episode round run together (FR-EPI-01)
     providers: Mapping[str, int] = field(default_factory=dict)   # endpoint -> max_concurrency
@@ -207,6 +209,7 @@ class Config:
                 "embedder_threads": self.embedder_threads,
                 "agent_fifo": self.agent_fifo, "agent_fifo_timeout_s": self.agent_fifo_timeout_s,
                 "agent_fifo_on_timeout": self.agent_fifo_on_timeout,
+                "code_snapshot": self.code_snapshot,
                 "episode_concurrency": self.episode_concurrency,
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
                 "adaptive_providers": list(self.adaptive_providers),
@@ -243,6 +246,7 @@ _FIELD_OF_KEY = {
     "runtime.embedder_threads": "embedder_threads", "runtime.agent_fifo": "agent_fifo",
     "runtime.agent_fifo_timeout_s": "agent_fifo_timeout_s",
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
+    "runtime.code_snapshot": "code_snapshot",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "prices": "prices", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",

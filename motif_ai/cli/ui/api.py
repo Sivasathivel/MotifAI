@@ -74,6 +74,9 @@ def runs(query: Mapping[str, str]) -> Dict[str, Any]:
         rows = [r for r in rows if _has_tags(r, wanted)]
     if kind:
         rows = [r for r in rows if (r.get("kind") or "run") == kind]
+    if query.get("commit"):
+        from motif_ai.runtime import coderef
+        rows = [r for r in rows if coderef.matches(coderef.parse(r.get("code_ref")), query["commit"])]
     rows.sort(key=lambda r: r["started"], reverse=True)
     return {"runs": [_public(r) for r in rows[:limit]], "total": len(rows)}
 
@@ -84,6 +87,13 @@ def run(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
         run_id = row["run_id"]
         out = {"run": _public(row), "ops": store.ops_summary(run_id), "totals": _run_totals(store, run_id),
                "has_events": _has_events(store, run_id), "feedback": store.feedback_of(run_id)[:200]}
+        from motif_ai.runtime import coderef
+        out["history"] = coderef.history({r["run_id"]: r for r in store.list_runs()}, row)
+        if row.get("code_snapshot"):
+            try:
+                out["code_diff"] = store.read_blob(row["code_snapshot"])
+            except (OSError, KeyError, ValueError):
+                out["code_diff"] = None
         if row.get("kind") == "eval":
             out["eval_cases"] = _eval_cases(store, run_id)
         if row["status"] == "suspended" or row["status"] in _active():
@@ -286,6 +296,22 @@ def sessions_table(query: Mapping[str, str]) -> Dict[str, Any]:
     return {"sessions": found[:_int(query, "limit", 100)]}
 
 
+def versions_table(query: Mapping[str, str]) -> Dict[str, Any]:
+    from motif_ai.runtime import coderef
+    from motif_ai.runtime.runstore import open_all
+    rows: List[Dict[str, Any]] = []
+    for store in open_all(query.get("app") or None):
+        try:
+            rows.extend(store.list_runs(_int(query, "runs", 500)))
+        finally:
+            store.close()
+    rows.sort(key=lambda r: r["started"], reverse=True)
+    groups = coderef.versions(rows[:_int(query, "runs", 500)])
+    for g in groups:
+        g.pop("run_ids", None)
+    return {"versions": groups[:_int(query, "limit", 100)]}
+
+
 KINDS_MAX = 20
 BATCH = 500
 
@@ -333,6 +359,7 @@ ROUTES: List[Tuple[re.Pattern, Callable[..., Dict[str, Any]]]] = [
     (re.compile(r"/api/stats"), lambda m, q: stats_table(q)),
     (re.compile(r"/api/prompts"), lambda m, q: prompts_table(q)),
     (re.compile(r"/api/sessions"), lambda m, q: sessions_table(q)),
+    (re.compile(r"/api/versions"), lambda m, q: versions_table(q)),
 ]
 
 

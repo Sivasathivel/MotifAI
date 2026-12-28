@@ -247,6 +247,16 @@ def _build_parser() -> argparse.ArgumentParser:
     fbk.add_argument("--comment", metavar="TEXT")
     fbk.add_argument("--json", action="store_true")
 
+    ver = sub.add_parser("versions", help="runs grouped by the code they ran (git commit, changes)",
+                         description="Git owns the code history; each run records a reference to it (commit, "
+                                     "branch, tags, uncommitted changes). This groups runs by that reference: "
+                                     "runs, replays, failures, eval results, optionally cost.")
+    ver.add_argument("--app", metavar="APPLICATION_ID")
+    ver.add_argument("--runs", type=int, default=500, metavar="N", help="look at the newest N runs (default 500)")
+    ver.add_argument("--limit", type=int, default=20, help="versions to show")
+    ver.add_argument("--cost", action="store_true", help="add the estimated cost of each version (reads the runs' records)")
+    ver.add_argument("--json", action="store_true")
+
     ses = sub.add_parser("sessions", help="conversations across runs, replays marked",
                          description="A session is the conversation an agent turn belongs to (or the label "
                                      "`session` given with motif_ai.annotate). A replay or resume is a run of the "
@@ -379,6 +389,8 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="only runs with this tag (repeatable: all must match)")
     lst.add_argument("--session", metavar="ID", help="only runs with ops of this session")
     lst.add_argument("--kind", choices=("run", "eval"), help="only runs of this kind (default all)")
+    lst.add_argument("--commit", metavar="SHA|BRANCH|TAG",
+                     help="only runs of this git commit (prefix of 4 or more), branch or tag")
     lst.add_argument("--limit", type=int, default=20)
     lst.add_argument("--json", action="store_true")
     show = runs_sub.add_parser("show", help="show one run")
@@ -387,6 +399,10 @@ def _build_parser() -> argparse.ArgumentParser:
     group = show.add_mutually_exclusive_group()
     group.add_argument("--agent", metavar="A")
     group.add_argument("--node", metavar="N")
+    show.add_argument("--history", action="store_true",
+                      help="the runs this one replays or resumes, each with its code")
+    show.add_argument("--code-diff", action="store_true",
+                      help="print the uncommitted diff kept with the run (runtime.code_snapshot = diff)")
     show.add_argument("--json", action="store_true")
     prune = runs_sub.add_parser("prune", help="delete old finished runs")
     prune.add_argument("--keep", type=int, metavar="N",

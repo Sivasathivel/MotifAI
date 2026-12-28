@@ -100,27 +100,40 @@ async function pendingView() {
 
 // ---- views -------------------------------------------------------------------------------------
 async function runsView(params) {
-  const f = { kind: params.get("kind") || "", tag: params.get("tag") || "", session: params.get("session") || "" };
+  const f = { kind: params.get("kind") || "", tag: params.get("tag") || "", session: params.get("session") || "", commit: params.get("commit") || "" };
   const data = await get("/api/runs", { ...f, limit: 100 });
   const apply = () => { const p = new URLSearchParams(); for (const k of Object.keys(f)) if (inputs[k].value) p.set(k, inputs[k].value); location.hash = "#/runs?" + p; };
   const inputs = {
     kind: el("select", {}, ["", "run", "eval"].map((v) => el("option", { value: v, selected: v === f.kind }, v || "any kind"))),
     tag: el("input", { placeholder: "tag K=V,K=V", value: f.tag }),
     session: el("input", { placeholder: "session id", value: f.session }),
+    commit: el("input", { placeholder: "commit, branch or tag", value: f.commit }),
   };
   show(el("h1", {}, "Runs"), el("div", { class: "row" }, Object.values(inputs), el("button", { onclick: apply }, "filter")),
     table([
       { h: "run", f: (r) => link(`#/run/${r.run_id}`, r.run_id.slice(0, 13)) }, { h: "kind", f: (r) => r.kind || "run" },
       { h: "status", f: (r) => status(r.status) }, { h: "exit", f: (r) => r.exit_code ?? "-" },
-      { h: "started", f: (r) => fmtTime(r.started) }, { h: "application", f: (r) => r.application_id },
+      { h: "started", f: (r) => fmtTime(r.started) }, { h: "code", f: (r) => codeShort(r.code) }, { h: "application", f: (r) => r.application_id },
       { h: "of", f: (r) => (r.parent_run_id ? link(`#/run/${r.parent_run_id}`, "replay of " + r.parent_run_id.slice(0, 8)) : "") },
     ], data.runs), el("p", { class: "tag" }, `${data.runs.length} of ${data.total}`));
+}
+
+function codeShort(c) {
+  return c && c.source === "git" ? el("code", {}, (c.commit || "no-commit").slice(0, 7) + (c.dirty ? "*" : "")) : "-";
+}
+
+async function versionsView() {
+  const d = await get("/api/versions");
+  show(el("h1", {}, "Versions"), el("p", { class: "tag" }, "Runs grouped by the code they ran: git commit, plus uncommitted changes (*). Git keeps the code; the run records a reference."),
+    table([{ h: "version", f: (g) => (g.commit ? link(`#/runs?commit=${enc(g.commit.slice(0, 12))}`, g.version) : g.version) },
+      { h: "runs", n: 1, f: (g) => g.runs }, { h: "replays", n: 1, f: (g) => g.replays }, { h: "failed", n: 1, f: (g) => g.failed },
+      { h: "evals", n: 1, f: (g) => (g.evals ? `${g.evals_passed}/${g.evals}` : "-") }, { h: "last", f: (g) => fmtTime(g.last) }], d.versions));
 }
 
 async function runView(id, params) {
   const [d, tl] = await Promise.all([get(`/api/run/${enc(id)}`), get(`/api/run/${enc(id)}/timeline`)]);
   const run = d.run, t = d.totals;
-  const tabs = [...(d.pending && d.pending.length ? ["waiting"] : []), "ops", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "feedback"];
+  const tabs = [...(d.pending && d.pending.length ? ["waiting"] : []), "ops", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "code", "feedback"];
   const tab = params.get("tab") || (d.pending && d.pending.length ? "waiting" : d.eval_cases ? "cases" : "ops");
   const body = el("div", {});
   show(el("h1", {}, "Run ", run.run_id), el("div", { class: "row" }, status(run.status), el("span", { class: "tag" }, run.kind || "run"),
@@ -136,6 +149,13 @@ async function runView(id, params) {
   if (tab === "cases") body.append(table([{ h: "case", f: (c) => c.name }, { h: "status", f: (c) => status(c.status) }, { h: "mode", f: (c) => c.mode },
     { h: "seconds", n: 1, f: (c) => Number(c.duration_s || 0).toFixed(2) }, { h: "run", f: (c) => (c.case_run_id ? link(`#/run/${c.case_run_id}`, c.case_run_id.slice(0, 13)) : "") },
     { h: "failed checks", f: (c) => (c.details.checks || []).filter((k) => !k.ok).map((k) => el("div", {}, `${k.name}: ${k.message}`)) }], d.eval_cases));
+  if (tab === "code") {
+    const c = run.code;
+    body.append(el("p", {}, c && c.source === "git" ? `Recorded at ${c.commit ? c.commit : "no commit"} on ${c.branch || "a detached HEAD"}${c.tags.length ? ", tag " + c.tags.join(", ") : ""}${c.dirty ? ", with uncommitted changes" : ""}.` : "Not under git: only the hash of the script is recorded."),
+      d.history.length > 1 ? table([{ h: "run", f: (h) => link(`#/run/${h.run_id}`, h.run_id.slice(0, 13)) }, { h: "kind", f: (h) => h.kind }, { h: "status", f: (h) => status(h.status) },
+        { h: "started", f: (h) => fmtTime(h.started) }, { h: "code", f: (h) => h.code + (h.changed ? "  (changed)" : "") }], d.history) : "",
+      d.code_diff ? el("pre", {}, d.code_diff) : "");
+  }
   if (tab === "feedback") body.append(d.feedback.length ? table([{ h: "op", f: (f) => link(`#/run/${id}/op/${f.op_id}`, f.op_id.slice(0, 13)) }, { h: "key", f: (f) => f.key },
     { h: "score", n: 1, f: (f) => f.score ?? "" }, { h: "comment", f: (f) => f.comment || "" }, { h: "from", f: (f) => f.source }], d.feedback) : el("p", {}, "No feedback."));
 }
@@ -230,7 +250,7 @@ async function promptsView() {
 }
 
 // ---- router ------------------------------------------------------------------------------------
-const NAV = [["runs", "Runs"], ["pending", "Needs you"], ["stats", "Stats"], ["sessions", "Sessions"], ["prompts", "Prompts"], ["diff", "Diff"]];
+const NAV = [["runs", "Runs"], ["pending", "Needs you"], ["stats", "Stats"], ["sessions", "Sessions"], ["versions", "Versions"], ["prompts", "Prompts"], ["diff", "Diff"]];
 async function route() {
   const [path, query] = (location.hash.slice(1) || "/runs").split("?");
   const params = new URLSearchParams(query || ""), seg = path.split("/").filter(Boolean).map(decodeURIComponent);
@@ -242,6 +262,7 @@ async function route() {
     else if (seg[0] === "pending") await pendingView();
     else if (seg[0] === "stats") await statsView(params);
     else if (seg[0] === "sessions") await sessionsView();
+    else if (seg[0] === "versions") await versionsView();
     else if (seg[0] === "prompts") await promptsView();
     else if (seg[0] === "diff") await diffView(params);
     else await runsView(params);

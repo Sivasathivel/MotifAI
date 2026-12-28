@@ -34,7 +34,7 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
-               "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions,
+               "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions, "versions": _versions,
                "stats": _stats, "prompts": _prompts, "eval": _eval, "ui": _ui, "answer": _answer}.get(ns.command)
     if handler:
         return handler(ns)
@@ -332,6 +332,9 @@ def _runs_list(ns) -> int:
         rows = [r for r in rows if _has_tags(r, wanted)]
     if ns.kind:
         rows = [r for r in rows if (r.get("kind") or "run") == ns.kind]
+    if ns.commit:
+        from motif_ai.runtime import coderef
+        rows = [r for r in rows if coderef.matches(coderef.parse(r.get("code_ref")), ns.commit)]
     rows.sort(key=lambda r: r["started"], reverse=True)
     rows = rows[:ns.limit]
     if ns.json:
@@ -340,11 +343,12 @@ def _runs_list(ns) -> int:
     if not rows:
         print("no runs recorded")
         return 0
-    print(f"{'RUN':36}  {'STATUS':11}  {'EXIT':>4}  {'STARTED':19}  APPLICATION")
+    from motif_ai.runtime import coderef
+    print(f"{'RUN':36}  {'STATUS':11}  {'EXIT':>4}  {'STARTED':19}  {'CODE':9}  APPLICATION")
     for r in rows:
         code = "-" if r["exit_code"] is None else r["exit_code"]
         print(f"{r['run_id']:36}  {r['status']:11}  {code!s:>4}  "
-              f"{_fmt_time(r['started'])}  {r['application_id']}")
+              f"{_fmt_time(r['started'])}  {coderef.short(coderef.parse(r.get('code_ref'))):9}  {r['application_id']}")
     return 0
 
 
@@ -366,7 +370,13 @@ def _public(row: Dict[str, Any]) -> Dict[str, Any]:
             out[public] = json.loads(out.pop(key) or "null")
         except ValueError:
             out[public] = None
+    out["code"] = _coderef().parse(out.pop("code_ref", None))
     return out
+
+
+def _coderef():
+    from motif_ai.runtime import coderef
+    return coderef
 
 
 def _inspect(ns) -> int:
@@ -420,13 +430,24 @@ def _runs_show(ns) -> int:
         store, row = find_run(ns.run)
     except (RunNotFound, AmbiguousRun) as exc:
         raise CliError(str(exc)) from None
+    coderef = _coderef()
     try:
+        if ns.code_diff:
+            if not row.get("code_snapshot"):
+                ref = coderef.parse(row.get("code_ref")) or {}
+                why = {"too_large": "the diff was too large to keep", "none": "only untracked files differed"}.get(
+                    ref.get("snapshot"), "no snapshot was kept (set runtime.code_snapshot = diff before the run)"
+                    if ref.get("dirty") else "the tree was clean: the commit is the code")
+                raise CliError(f"run {row['run_id']}: {why}")
+            sys.stdout.write(store.read_blob(row["code_snapshot"]))
+            return 0
         nodes = store.ops_summary(row["run_id"], ns.workflow, ns.agent, ns.node)
+        history = coderef.history({r["run_id"]: r for r in store.list_runs()}, row) if ns.history else None
     finally:
         store.close()
     run = _public(row)
     if ns.json:
-        _emit({"run": run, "nodes": nodes})
+        _emit({"run": run, "nodes": nodes, **({"history": history} if history is not None else {})})
         return 0
     print(f"run          {run['run_id']}")
     print(f"application  {run['application_id']}")
@@ -434,6 +455,12 @@ def _runs_show(ns) -> int:
     print(f"started      {_fmt_time(run['started'])}")
     print(f"ended        {_fmt_time(run['ended'])}")
     print(f"argv         {' '.join(run['argv'] or [])}")
+    print(f"code         {coderef.label(run['code'])}" + ("  (diff kept: --code-diff)" if row.get("code_snapshot") else ""))
+    if history is not None:
+        print("history      " + ("-" if len(history) < 2 else ""))
+        for h in history:
+            print(f"  {h['run_id']}  {h['kind']:4} {h['status']:10} {_fmt_time(h['started'])}  {h['code']}"
+                  + ("   (code changed from the run below)" if h.get("changed") else ""))
     if run.get("error"):
         print(f"error        {run['error']['type']}: {run['error']['message']}")
         print("\n" + run["error"]["traceback"].rstrip())
@@ -763,6 +790,50 @@ def _feedback(ns) -> int:
     else:
         print(f"saved {ns.key}" + (f" {score:g}" if score is not None else "") + f" on op {ops[0]['op_id']} of run {row['run_id']}")
     return 0
+
+
+def _versions(ns) -> int:
+    """Runs grouped by the code they ran (git commit and uncommitted changes), newest first."""
+    from motif_ai.runtime import coderef
+    from motif_ai.runtime.runstore import open_all
+    if ns.limit < 1:
+        raise CliError("--limit must be at least 1")
+    rows: List[Dict[str, Any]] = []
+    for store in open_all(ns.app):
+        try:
+            rows.extend(store.list_runs(ns.runs))
+        finally:
+            store.close()
+    rows.sort(key=lambda r: r["started"], reverse=True)
+    groups = coderef.versions(rows[:ns.runs], cost_of=_run_cost if ns.cost else None)[:ns.limit]
+    if ns.json:
+        _emit({"versions": groups})
+        return 0
+    if not groups:
+        print("no runs recorded")
+        return 0
+    print(f"{'VERSION':34}  {'RUNS':>4}  {'REPLAYS':>7}  {'FAILED':>6}  {'EVALS':>7}  {'LAST':19}" + ("  COST" if ns.cost else ""))
+    for g in groups:
+        evals = f"{g['evals_passed']}/{g['evals']}" if g["evals"] else "-"
+        cost = "" if not ns.cost else "  " + ("-" if g["cost_usd"] is None else f"${g['cost_usd']:.4f}")
+        print(f"{g['version'][:34]:34}  {g['runs']:>4}  {g['replays']:>7}  {g['failed']:>6}  {evals:>7}  "
+              f"{_fmt_time(g['last'])}{cost}")
+    return 0
+
+
+def _run_cost(run_id: str):
+    from motif_ai.runtime.eval import read_record
+    from motif_ai.runtime.runstore import find_run
+    try:
+        store, _ = find_run(run_id)
+    except Exception:                                                  # noqa: BLE001 - a pruned run
+        return None
+    try:
+        return read_record(store, run_id).cost_usd
+    except Exception:                                                  # noqa: BLE001 - a record without turns
+        return None
+    finally:
+        store.close()
 
 
 def _sessions(ns) -> int:
