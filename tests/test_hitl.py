@@ -148,10 +148,11 @@ def test_a_bad_input_is_a_usage_error(app, tmp_path):
     assert motif(tmp_path, env, "run", str(script), "--input", "k=notjson").returncode == 2
 
 
-def test_hitl_ui_is_refused_until_there_is_a_ui(app, tmp_path):
+def test_hitl_ui_waits_for_an_answer_then_suspends(app, tmp_path):
+    """``--hitl ui`` (M7c-3) waits for an answer in the run's mailbox; with none it suspends after the time."""
     script, env = app
-    done = motif(tmp_path, env, "run", str(script), "--hitl", "ui")
-    assert done.returncode == 2 and "UI" in done.stderr
+    done = motif(tmp_path, env, "run", str(script), "--hitl", "ui", MOTIF_AI_HITL_UI_TIMEOUT_S="1")
+    assert done.returncode == 7                                                  # suspended: resumable, nothing lost
 
 
 # -- guardrails under the runtime -------------------------------------------------------------------

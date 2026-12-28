@@ -15,6 +15,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import socket
 import threading
 import time
@@ -286,6 +287,10 @@ class RunStore:
         """Where the run journal of ``run_id`` is (it may not exist)."""
         return os.path.join(os.path.dirname(self.path), f"{run_id}.journal")
 
+    def answers_path(self, run_id: str) -> str:
+        """The answer mailbox of ``run_id`` (a folder; it may not exist): see :mod:`motif_ai.runtime.answers`."""
+        return os.path.join(os.path.dirname(self.path), f"{run_id}.answers")
+
     def fault_path(self, run_id: str) -> str:
         """Where the launcher's faulthandler writes a native crash dump for ``run_id``."""
         return os.path.join(os.path.dirname(self.path), f"{run_id}.fault")
@@ -373,6 +378,7 @@ class RunStore:
                             os.unlink(path)
                         except OSError:
                             pass
+                    shutil.rmtree(self.answers_path(run_id), ignore_errors=True)
             removed = len(doomed)
         self._guard("prune", go)
         self._guard("blob cleanup", self._collect_blobs)

@@ -35,7 +35,7 @@ def dispatch(ns, app_args: List[str]) -> int:
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
                "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions,
-               "stats": _stats, "prompts": _prompts, "eval": _eval, "ui": _ui}.get(ns.command)
+               "stats": _stats, "prompts": _prompts, "eval": _eval, "ui": _ui, "answer": _answer}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -183,8 +183,10 @@ def _interrupts(ns) -> int:
         raise CliError(str(exc)) from None
     try:
         path = store.journal_path(run["run_id"])
+        from motif_ai.runtime import answers as _answers
         try:
             waiting = unanswered(read_journal(path))
+            left = set(_answers.waiting(store.answers_path(run["run_id"]), waiting))
         except FileNotFoundError:
             note = json.loads(run.get("config_json") or "{}").get("resumed_by")
             raise CliError(f"run {run['run_id']} has no journal: " + (
@@ -193,16 +195,16 @@ def _interrupts(ns) -> int:
         store.close()
     if ns.json:
         _emit({"run_id": run["run_id"], "status": run["status"],
-               "interrupts": [{"key": k, "payload": v} for k, v in waiting.items()]})
+               "interrupts": [{"key": k, "payload": v, "answer_left": k in left} for k, v in waiting.items()]})
         return 0
     if not waiting:
         print(f"run {run['run_id']} ({run['status']}) is not waiting for anything")
         return 0
     print(f"run {run['run_id']} ({run['status']}) is waiting for {len(waiting)} answer(s):")
     for key, payload in waiting.items():
-        print(f"  {key}: {json.dumps(payload, default=str)}")
-    print(f"answer with: {PROG} resume {run['run_id'][:12]} " + " ".join(
-        f"--input {k}=JSON" for k in waiting))
+        print(f"  {key}: {json.dumps(payload, default=str)}" + ("   [answer left, not yet used]" if key in left else ""))
+    print(f"answer with: {PROG} answer {run['run_id'][:12]} KEY --json VALUE   (or: {PROG} resume {run['run_id'][:12]} "
+          + " ".join(f"--input {k}=JSON" for k in waiting) + ")")
     return 0
 
 
@@ -510,12 +512,45 @@ def _trace(ns) -> int:
     return 0
 
 
+def _answer(ns) -> int:
+    from motif_ai.runtime import answers
+    if ns.approve:
+        value: Any = {"action": "approve"}
+    elif ns.reject is not None:
+        value = {"action": "reject", "reason": ns.reject}
+    else:
+        text = ns.edit if ns.edit is not None else ns.value
+        if text.startswith("@"):
+            try:
+                with open(text[1:], encoding="utf-8") as handle:
+                    text = handle.read(answers.MAX_ANSWER_BYTES + 1)
+            except OSError as exc:
+                raise CliError(f"cannot read {text[1:]}: {exc}") from None
+        try:
+            value = json.loads(text)
+        except ValueError as exc:
+            raise CliError(f"not JSON ({exc}); strings need quotes") from None
+        if ns.edit is not None:
+            value = {"action": "edit", "value": value}
+    store, row = _open(ns.run)
+    try:
+        answers.answer(store, row["run_id"], ns.key, value, "cli")
+    except answers.AnswerError as exc:
+        raise CliError(str(exc), 2) from None
+    finally:
+        store.close()
+    print(f"answer to {ns.key} left for run {row['run_id']}"
+          + ("" if row["status"] in ("inprogress", "running", "starting", "draining")
+             else f"; continue it with: {PROG} resume {row['run_id'][:12]}"))
+    return 0
+
+
 def _ui(ns) -> int:
     from motif_ai.cli.ui import server
     if not 0 <= ns.port <= 65535:
         raise CliError("--port must be 0-65535")
     try:
-        return server.serve(ns.port, ready_file=ns.ready_file)
+        return server.serve(ns.port, ready_file=ns.ready_file, allow_answers=ns.allow_answers)
     except OSError as exc:
         raise CliError(f"cannot listen on 127.0.0.1:{ns.port}: {exc}", 5) from None
 

@@ -26,7 +26,7 @@ require(process.argv[3]);
   const ops=await (await realFetch(`http://127.0.0.1:${ready.port}/api/run/${id}/timeline`,{headers:{"X-Motif-Token":store["motif-token"]}})).json();
   const op=ops.spans.find(s=>s.cat==="op").op_id;
   let bad = 0;
-  for (const h of ["#/runs","#/runs?kind=eval",`#/run/${id}`,`#/run/${id}?tab=timeline`,`#/run/${id}?tab=graph`,`#/run/${id}?tab=events`,`#/run/${id}?tab=feedback`,`#/run/${ev}`,`#/run/${id}/op/${op}`,`#/diff?a=${id}&b=${id}`,"#/stats?by=model","#/sessions","#/prompts"]) {
+  for (const h of ["#/runs","#/runs?kind=eval",`#/run/${id}`,`#/run/${id}?tab=timeline`,`#/run/${id}?tab=graph`,`#/run/${id}?tab=events`,`#/run/${id}?tab=feedback`,`#/run/${ev}`,`#/run/${id}/op/${op}`,`#/diff?a=${id}&b=${id}`,"#/pending","#/stats?by=model","#/sessions","#/prompts"]) {
     location.hash=h; for (const f of [...listeners.hashchange]) f(); await new Promise(r=>setTimeout(r,700));
     const text=main.textContent.replace(/\s+/g," ").slice(0,110);
     const flag = /\bundefined\b|NaN|\[object|Error:/.test(main.textContent);

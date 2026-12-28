@@ -239,9 +239,6 @@ def _load_policy(config: Config, env):
 def _check_hitl(config: Config, hitl: Hitl, env) -> None:
     """Refuse what cannot work before anything is recorded (exit status 2)."""
     from motif_ai.core import pauses
-    if (hitl.mode or config.hitl_mode) == "ui":
-        raise LaunchError("--hitl ui needs the developer UI, which is not available yet; use "
-                          "interactive or suspend", 2)
     _compile_guardrails(config, env)
     try:
         pauses.configure(config.hitl_approve, config.hitl_pause_before, config.hitl_pause_after,
@@ -256,7 +253,8 @@ def _check_hitl(config: Config, hitl: Hitl, env) -> None:
                           "max_tokens in [policy] or in MOTIF_AGENTOS_POLICY", 2)
 
 
-def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=(), usage=(0, 0)):
+def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=(), usage=(0, 0),
+                answers_dir=None, inputs=None, inbox_dir=None):
     """Install the application-wide guardrails and what answers interrupts for one run."""
     from motif_ai.core import guardrails, interrupts, pauses, policy
     from motif_ai.runtime import hitl as hitl_module
@@ -268,7 +266,8 @@ def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=(), u
     guards, prompts = _compile_guardrails(config, env)
     guardrails.configure(guards, prompts, hitl.override_guardrails, redactor.redact)
     guardrails.reset_counters()
-    controller = hitl_module.Controller(mode, hitl.inputs, journal, redactor.redact, set(reject))
+    controller = hitl_module.Controller(mode, hitl.inputs if inputs is None else inputs, journal, redactor.redact,
+                                        set(reject), answers_dir, config.hitl_ui_timeout_s, inbox_dir)
     interrupts.configure_controller(controller)
     if hitl.override_guardrails:
         log.warning("--override-guardrails: guardrail blocks and escalations are let through "
@@ -281,7 +280,10 @@ def _stop_hitl() -> None:
     guardrails.configure()
     pauses.configure()
     policy.configure()
+    controller = getattr(interrupts, "_controller", None)
     interrupts.configure_controller(None)
+    if controller is not None and hasattr(controller, "stop"):
+        controller.stop.set()                           # a wait for an answer ends with the run
 
 
 def _open_events_target(hitl: Hitl):
@@ -758,7 +760,7 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
         if recorder is not None:
             nd_state = _start_nondet(config, recorder.journal)
         controller = _start_hitl(config, hitl, recorder.journal if recorder is not None else None,
-                                 redactor, env)
+                                 redactor, env, answers_dir=store.answers_path(identity.run_id))
         _note_policy_start(store, identity.run_id, (0, 0))
         event_handle = _start_events(config, identity.run_id, recorder, redactor, events_target,
                                      identity)
@@ -1046,7 +1048,9 @@ def _drive_replay(ctx: RunContext, replayer, script: str, args: Sequence[str], r
         if nd is not None:
             state = _start_nondet(config, nd["journal"], answers=nd["answers"], gates=nd["gates"],
                                   replayer=replayer)
-        controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject, usage)
+        controller = _start_hitl(config, hitl or Hitl(), journal, redactor, env, reject, usage,
+                                 answers_dir=store.answers_path(identity.run_id),
+                                 inbox_dir=store.answers_path(replayer.run_id))
         _note_policy_start(store, identity.run_id, usage)
         event_handle = _start_events(config, identity.run_id, recorder, redactor, None, identity)
         hook = _start_transform(config, ctx.project_root, script, rule, nondet=state is not None)
@@ -1268,6 +1272,9 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     blocking += _nondet_problems(journal.flags)
     _check_hitl(config, hitl, env)
     waiting = unanswered(journal)                      # interrupts the run is waiting for
+    from motif_ai.runtime import answers as _answers
+    left = _answers.waiting(store.answers_path(source["run_id"]), waiting)           # left by `answer` or the UI
+    hitl = dataclasses.replace(hitl, inputs={**{k: v for k, (v, _) in left.items()}, **hitl.inputs})   # --input wins
     missing = sorted(set(waiting) - set(hitl.inputs))
     if missing and not hitl.reject_rest:
         raise LaunchError(

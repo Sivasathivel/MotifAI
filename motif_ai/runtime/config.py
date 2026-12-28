@@ -97,6 +97,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "guardrails.tool_guardrails": ("guards", "list", None),
     "hitl.mode": ("enum", ("auto", "interactive", "suspend", "ui"), None),
     "hitl.approve": ("strs", None, None),
+    "hitl.ui_timeout_s": ("int", 0, "MOTIF_AI_HITL_UI_TIMEOUT_S"),
     "hitl.pause_before": ("strs", None, None),
     "hitl.pause_after": ("strs", None, None),
     "hitl.pause_on": ("strs", None, None),
@@ -156,6 +157,7 @@ class Config:
     hitl_pause_before: Tuple[str, ...] = ()
     hitl_pause_after: Tuple[str, ...] = ()
     hitl_pause_on: Tuple[str, ...] = ()
+    hitl_ui_timeout_s: int = 3600        # --hitl ui: wait this long for an answer, then suspend (0: no limit)
     live_effects: str = "deny"
     policy_deny_tools: Tuple[str, ...] = ()        # [policy]: see core.policy
     policy_allow_effect_tools: Optional[Tuple[str, ...]] = None
@@ -222,7 +224,7 @@ class Config:
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
                      "pause_before": list(self.hitl_pause_before),
                      "pause_after": list(self.hitl_pause_after),
-                     "pause_on": list(self.hitl_pause_on)},
+                     "pause_on": list(self.hitl_pause_on), "ui_timeout_s": self.hitl_ui_timeout_s},
             "replay": {"live_effects": self.live_effects},
             "policy": self.policy_spec(),
             "sources": list(self.sources),
@@ -252,7 +254,7 @@ _FIELD_OF_KEY = {
     "guardrails.output_guardrails": "gr_output", "guardrails.tool_guardrails": "gr_tool",
     "hitl.mode": "hitl_mode", "hitl.approve": "hitl_approve",
     "hitl.pause_before": "hitl_pause_before", "hitl.pause_after": "hitl_pause_after",
-    "hitl.pause_on": "hitl_pause_on", "replay.live_effects": "live_effects",
+    "hitl.pause_on": "hitl_pause_on", "hitl.ui_timeout_s": "hitl_ui_timeout_s", "replay.live_effects": "live_effects",
     "policy.deny_tools": "policy_deny_tools", "policy.allow_effect_tools": "policy_allow_effect_tools",
     "policy.max_turns": "policy_max_turns", "policy.max_tokens": "policy_max_tokens",
     "policy.pause_at": "policy_pause_at",

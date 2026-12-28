@@ -1,7 +1,9 @@
-"""The UI's HTTP server: loopback only, read only, a random token, and the checks that go with them.
+"""The UI's HTTP server: loopback only, a random token, and the checks that go with them.  Read only, unless it was
+started with ``--allow-answers``: then one write exists, ``POST /api/answer``, which leaves an answer in a run's
+mailbox (never touching the run or starting anything), with the same checks plus a JSON body of at most 64 KiB.
 
 * Bound to 127.0.0.1; the port is the one asked for or a free one.
-* ``GET`` only.  The page and its script are served without the token (they hold nothing); every ``/api`` call
+* ``GET`` only (and the one POST above).  The page and its script are served without the token (they hold nothing); every ``/api`` call
   needs it, sent as the header ``X-Motif-Token`` (compared in constant time).  The token is in the address the
   command prints, after ``#``, so it is never sent to a server, a log or a Referer; the page keeps it in memory.
 * The ``Host`` header must name this server (``127.0.0.1`` or ``localhost`` with its port) and an ``Origin``, when
@@ -31,6 +33,7 @@ STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 _FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
 MAX_BODY = 8 * 1024 * 1024
+MAX_POST = 70 * 1024
 MAX_STREAMS = 8
 REQUEST_TIMEOUT_S = 30
 KEEPALIVE_S = 15
@@ -47,8 +50,9 @@ class UIServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 32
 
-    def __init__(self, port: int = 0, token: Optional[str] = None) -> None:
+    def __init__(self, port: int = 0, token: Optional[str] = None, allow_answers: bool = False) -> None:
         self.token = token or secrets.token_urlsafe(32)
+        self.allow_answers = allow_answers
         self.streams = threading.BoundedSemaphore(MAX_STREAMS)
         self.stopping = threading.Event()
         super().__init__(("127.0.0.1", port), _Handler)
@@ -118,7 +122,45 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _method_not_allowed          # noqa: N815
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _method_not_allowed                    # noqa: N815
+
+    def do_POST(self) -> None:                                           # noqa: N802
+        if not (self.server.allow_answers and urlsplit(self.path).path == "/api/answer"):
+            self.close_connection = True
+            return self._method_not_allowed()
+        if not self._allowed() or not self._authorized():
+            self.close_connection = True
+            return
+        try:
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                self.close_connection = True
+                return self._refuse(415, "send application/json")
+            try:
+                length = int(self.headers.get("Content-Length") or "")
+            except ValueError:
+                self.close_connection = True
+                return self._refuse(411, "send a Content-Length")
+            if not 0 < length <= MAX_POST:
+                self.close_connection = True
+                return self._refuse(413, f"the body must be 1 to {MAX_POST} bytes")
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return self._refuse(400, "the body is not JSON")
+            if not isinstance(body, dict):
+                return self._refuse(400, "the body must be a JSON object")
+            data = json.dumps({"schema": 1, **api.answer(body)}).encode("utf-8")
+            self.send_response(200)
+            self._headers("application/json; charset=utf-8", len(data))
+            self.end_headers()
+            self.wfile.write(data)
+        except api.ApiError as exc:
+            self._refuse(exc.status, str(exc))
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            return
+        except Exception:                                                # noqa: BLE001
+            log.exception("ui answer failed")
+            self._refuse(500, "the request failed; the details are in the log of `motif-ai ui` (-p all)")
 
     # -- GET --------------------------------------------------------------------------------
     def do_GET(self) -> None:                                           # noqa: N802
@@ -140,7 +182,8 @@ class _Handler(BaseHTTPRequestHandler):
             data = api.dispatch(path, query)
             if data is None:
                 return self._refuse(404, "not found")
-            body = json.dumps({"schema": 1, **data}, default=str).encode("utf-8")
+            body = json.dumps({"schema": 1, "answers_allowed": self.server.allow_answers, **data},
+                              default=str).encode("utf-8")
             if len(body) > MAX_BODY:
                 return self._refuse(413, "the answer is over 8 MiB; narrow the request (limit, max_ops)")
             self.send_response(200)
@@ -203,11 +246,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int = 0, token: Optional[str] = None, ready_file: Optional[str] = None,
-          announce=lambda text: print(text, flush=True)) -> int:
+          announce=lambda text: print(text, flush=True), allow_answers: bool = False) -> int:
     """Run the server until interrupted.  Returns 0."""
-    server = UIServer(port, token)
+    server = UIServer(port, token, allow_answers)
     announce(f"motif-ai ui: {server.url}")
-    announce("motif-ai ui: read only, this machine only; Ctrl-C to stop")
+    announce("motif-ai ui: " + ("can leave answers to interrupts (--allow-answers), " if allow_answers else "read only, ")
+             + "this machine only; Ctrl-C to stop")
     if ready_file:
         tmp = f"{ready_file}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)

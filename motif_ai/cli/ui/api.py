@@ -86,6 +86,8 @@ def run(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
                "has_events": _has_events(store, run_id), "feedback": store.feedback_of(run_id)[:200]}
         if row.get("kind") == "eval":
             out["eval_cases"] = _eval_cases(store, run_id)
+        if row["status"] == "suspended" or row["status"] in _active():
+            out["pending"] = _pending_of(store, run_id, _redactor().redact)
         return out
     finally:
         store.close()
@@ -118,6 +120,64 @@ def _eval_cases(store: Any, run_id: str) -> List[Dict[str, Any]]:
         except ValueError:
             case["details"] = {}
     return cases
+
+
+def _redactor():
+    from motif_ai.cli.commands import _configured
+    from motif_ai.runtime.redact import build_redactor
+    return build_redactor(_configured().redact_patterns)
+
+
+def _pending_of(store: Any, run_id: str, redact: Any) -> List[Dict[str, Any]]:
+    from motif_ai.runtime import answers
+    waiting = answers.pending(store, run_id)
+    left = set(answers.waiting(store.answers_path(run_id), waiting))
+    return [{"key": k, "payload": redact(v), "answer_left": k in left} for k, v in waiting.items()]
+
+
+def pending(query: Mapping[str, str]) -> Dict[str, Any]:
+    """Runs that wait for an answer (suspended, or active and asking), with what they ask."""
+    from motif_ai.runtime.runstore import ACTIVE, open_all
+    redact = _redactor().redact
+    out: List[Dict[str, Any]] = []
+    for store in open_all(query.get("app") or None):
+        try:
+            for row in store.list_runs():
+                if row["status"] != "suspended" and row["status"] not in ACTIVE:
+                    continue
+                asks = _pending_of(store, row["run_id"], redact)
+                if asks:
+                    out.append({"run_id": row["run_id"], "status": row["status"], "started": row["started"],
+                                "application_id": row["application_id"], "interrupts": asks})
+        finally:
+            store.close()
+    out.sort(key=lambda r: r["started"], reverse=True)
+    return {"pending": out[:MAX_LIMIT]}
+
+
+def answer(body: Mapping[str, Any]) -> Dict[str, Any]:
+    """Leave an answer for an interrupt (the UI's one write).  The run is not touched: the answer goes to its
+    mailbox, where a run started with ``--hitl ui`` or ``resume`` takes it."""
+    from motif_ai.runtime import answers
+    run_ref, key = body.get("run"), body.get("key")
+    if not isinstance(run_ref, str) or not isinstance(key, str) or "answer" not in body:
+        raise ApiError(400, "an answer names run, key and answer")
+    store, row = _open_run(run_ref)
+    try:
+        if row["status"] != "suspended" and row["status"] not in _active():
+            raise ApiError(409, f"run {row['run_id']} is {row['status']}: it is not waiting for answers")
+        try:
+            answers.answer(store, row["run_id"], key, body["answer"], "ui")
+        except answers.AnswerError as exc:
+            raise ApiError(exc.status, str(exc)) from None
+        return {"ok": True, "run_id": row["run_id"], "key": key}
+    finally:
+        store.close()
+
+
+def _active():
+    from motif_ai.runtime.runstore import ACTIVE
+    return ACTIVE
 
 
 def timeline(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
@@ -268,6 +328,7 @@ ROUTES: List[Tuple[re.Pattern, Callable[..., Dict[str, Any]]]] = [
     (re.compile(r"/api/run/([^/]+)/timeline"), lambda m, q: timeline(m.group(1), q)),
     (re.compile(r"/api/run/([^/]+)/graph"), lambda m, q: graph(m.group(1), q)),
     (re.compile(r"/api/run/([^/]+)/op/([^/]+)"), lambda m, q: op(m.group(1), m.group(2))),
+    (re.compile(r"/api/pending"), lambda m, q: pending(q)),
     (re.compile(r"/api/diff"), lambda m, q: diff(q)),
     (re.compile(r"/api/stats"), lambda m, q: stats_table(q)),
     (re.compile(r"/api/prompts"), lambda m, q: prompts_table(q)),

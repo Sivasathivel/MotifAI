@@ -27,3 +27,5 @@ input, select, button { font:inherit; padding:3px 6px; color:var(--fg); backgrou
 details { margin-left:12px; } summary { cursor:pointer; color:var(--muted); }
 svg text { font-size:10px; fill:var(--fg); } svg line { stroke:var(--muted); stroke-width:1; } svg rect { stroke:var(--line); }
 .err { color:var(--bad); padding:8px; border:1px solid var(--bad); border-radius:4px; }
+textarea { font:12px/1.4 ui-monospace, Menlo, monospace; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:4px; max-width:100%; }
+.ask { border:1px solid var(--line); border-radius:6px; padding:8px 12px; margin:10px 0; }

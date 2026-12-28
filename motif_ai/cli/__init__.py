@@ -25,6 +25,19 @@ def _hitl_options(cmd) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="MotifAI runtime and tools")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    ans = sub.add_parser("answer", help="answer an interrupt a run is waiting for",
+                         description="Leaves the answer in the run's mailbox: a run started with --hitl ui takes it "
+                                     "at once, `resume` uses it for a suspended run (an explicit --input wins). "
+                                     "`interrupts RUN` lists what is waited on. Tool approvals and escalations take "
+                                     "--approve, --reject or --edit; any other interrupt takes --json.")
+    ans.add_argument("run", metavar="RUN")
+    ans.add_argument("key", metavar="KEY")
+    how = ans.add_mutually_exclusive_group(required=True)
+    how.add_argument("--approve", action="store_true")
+    how.add_argument("--reject", nargs="?", const="", metavar="REASON")
+    how.add_argument("--edit", metavar="JSON", help="approve with these arguments (a JSON object, or @FILE)")
+    how.add_argument("--json", dest="value", metavar="JSON", help="the answer as JSON (or @FILE)")
+
     itr = sub.add_parser("interrupts", help="the interrupts a suspended run is waiting for")
     itr.add_argument("run", metavar="RUN")
     itr.add_argument("--json", action="store_true")
@@ -177,6 +190,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         description="Serves runs, timeline, op graph, turn inspector, diff, stats, sessions, "
                                     "prompts, live events and eval reports on 127.0.0.1 only. Read only. The "
                                     "address printed holds a random token after #; open that address.")
+    ui.add_argument("--allow-answers", action="store_true",
+                    help="let the page answer interrupts (default: read only). The answer goes to the run's mailbox; "
+                         "a run started with --hitl ui takes it, `resume` uses it for a suspended one")
     ui.add_argument("--port", type=int, default=0, metavar="N", help="port (default: a free one)")
     ui.add_argument("--ready-file", metavar="FILE", help="write the address to FILE (owner-only) once listening")
 

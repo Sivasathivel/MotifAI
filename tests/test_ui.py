@@ -185,4 +185,4 @@ def test_every_view_of_the_page_renders(served, tmp_path):
     done = subprocess.run(["node", os.path.join(here, "ui_smoke.js"), str(ready), os.path.join(STATIC, "app.js")],
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.count("ok ") == 13 and "!! " not in done.stdout
+    assert done.stdout.count("ok ") == 14 and "!! " not in done.stdout

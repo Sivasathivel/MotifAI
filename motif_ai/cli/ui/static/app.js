@@ -39,6 +39,12 @@ async function get(path, params) {
   if (!r.ok) throw new Error(r.status === 401 ? "no access: open the address `motif-ai ui` printed" : body.error || r.statusText);
   return body;
 }
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "X-Motif-Token": token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({ error: "not JSON" }));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
 function show(...nodes) { main.replaceChildren(...nodes); }
 function fail(e) { show(el("p", { class: "err" }, String(e.message || e))); }
 
@@ -59,6 +65,38 @@ function table(cols, rows) {
 }
 const status = (s) => el("span", { class: s }, s);
 const link = (href, text) => el("a", { href }, text);
+
+// What a run waits for: a tool approval (approve / reject / edit the arguments) or any other question (JSON).
+function askView(runId, ask, allowed, done) {
+  const box = el("div", { class: "ask" });
+  const msg = el("p", { class: "tag" }, ask.answer_left ? "an answer is waiting to be taken by the run" : "");
+  const send = async (answer) => {
+    try { await post("/api/answer", { run: runId, key: ask.key, answer }); msg.textContent = "answer left in the run's mailbox"; done && done(); }
+    catch (e) { msg.textContent = "not sent: " + e.message; msg.className = "err"; }
+  };
+  box.append(el("h2", {}, ask.key), tree(ask.payload, undefined, 0));
+  if (!allowed) { box.append(el("p", { class: "tag" }, "read only: start `motif-ai ui --allow-answers` to answer here, or use `motif-ai answer`")); box.append(msg); return box; }
+  if (ask.payload && ask.payload.approval) {
+    const reason = el("input", { placeholder: "reason (for reject)" });
+    const args = el("textarea", { rows: 4, cols: 60 }); args.value = JSON.stringify(ask.payload.arguments || {}, null, 2);
+    box.append(el("div", { class: "row" }, el("button", { onclick: () => send({ action: "approve" }) }, "approve"), reason,
+      el("button", { onclick: () => send({ action: "reject", reason: reason.value }) }, "reject")),
+      el("div", { class: "row" }, args, el("button", { onclick: () => { try { send({ action: "edit", value: JSON.parse(args.value) }); } catch (e) { msg.textContent = "the arguments are not JSON"; msg.className = "err"; } } }, "approve with these arguments")));
+  } else if (ask.payload && ask.payload.go_live) {
+    box.append(el("div", { class: "row" }, el("button", { onclick: () => send("continue") }, "continue from the record"), el("button", { onclick: () => send("live") }, "go live from here")));
+  } else {
+    const text = el("textarea", { rows: 4, cols: 60, placeholder: 'the answer as JSON, e.g. "yes" or {"ok": true}' });
+    box.append(el("div", { class: "row" }, text, el("button", { onclick: () => { try { send(JSON.parse(text.value)); } catch (e) { msg.textContent = "the answer is not JSON (text needs quotes)"; msg.className = "err"; } } }, "send")));
+  }
+  box.append(msg);
+  return box;
+}
+
+async function pendingView() {
+  const d = await get("/api/pending");
+  show(el("h1", {}, "Needs you"), d.pending.length ? d.pending.map((r) => el("div", {}, el("div", { class: "row" }, link(`#/run/${r.run_id}`, r.run_id.slice(0, 13)), status(r.status), el("span", {}, r.application_id)),
+    r.interrupts.map((a) => askView(r.run_id, a, d.answers_allowed, () => setTimeout(route, 800))))) : el("p", {}, "No run is waiting for an answer."));
+}
 
 // ---- views -------------------------------------------------------------------------------------
 async function runsView(params) {
@@ -82,13 +120,14 @@ async function runsView(params) {
 async function runView(id, params) {
   const [d, tl] = await Promise.all([get(`/api/run/${enc(id)}`), get(`/api/run/${enc(id)}/timeline`)]);
   const run = d.run, t = d.totals;
-  const tabs = ["ops", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "feedback"];
-  const tab = params.get("tab") || (d.eval_cases ? "cases" : "ops");
+  const tabs = [...(d.pending && d.pending.length ? ["waiting"] : []), "ops", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "feedback"];
+  const tab = params.get("tab") || (d.pending && d.pending.length ? "waiting" : d.eval_cases ? "cases" : "ops");
   const body = el("div", {});
   show(el("h1", {}, "Run ", run.run_id), el("div", { class: "row" }, status(run.status), el("span", { class: "tag" }, run.kind || "run"),
     el("span", {}, fmtTime(run.started)), el("span", {}, `${t.turns} turns · ${fmtNum(t.tokens)} tokens · cost ${fmtCost(t.cost_usd)}${t.unpriced.length ? " (no price: " + t.unpriced.join(", ") + ")" : ""}`),
     run.parent_run_id ? link(`#/run/${run.parent_run_id}`, "replay of " + run.parent_run_id.slice(0, 8)) : ""),
     el("div", { class: "tabs" }, tabs.map((n) => el("button", { class: n === tab ? "on" : "", onclick: () => { location.hash = `#/run/${id}?tab=${n}`; } }, n))), body);
+  if (tab === "waiting") body.append(...d.pending.map((a) => askView(run.run_id, a, d.answers_allowed, () => setTimeout(route, 800))));
   if (tab === "ops") body.append(table([{ h: "workflow", f: (r) => r.workflow_id }, { h: "agent/node", f: (r) => r.agent_id || r.node_id }, { h: "ops", n: 1, f: (r) => r.ops },
     { h: "errors", n: 1, f: (r) => r.errors }, { h: "seconds", n: 1, f: (r) => Number(r.latency_s || 0).toFixed(3) }], d.ops));
   if (tab === "timeline") body.append(timelineView(id, tl));
@@ -191,7 +230,7 @@ async function promptsView() {
 }
 
 // ---- router ------------------------------------------------------------------------------------
-const NAV = [["runs", "Runs"], ["stats", "Stats"], ["sessions", "Sessions"], ["prompts", "Prompts"], ["diff", "Diff"]];
+const NAV = [["runs", "Runs"], ["pending", "Needs you"], ["stats", "Stats"], ["sessions", "Sessions"], ["prompts", "Prompts"], ["diff", "Diff"]];
 async function route() {
   const [path, query] = (location.hash.slice(1) || "/runs").split("?");
   const params = new URLSearchParams(query || ""), seg = path.split("/").filter(Boolean).map(decodeURIComponent);
@@ -200,6 +239,7 @@ async function route() {
   try {
     if (seg[0] === "run" && seg[2] === "op") await opView(seg[1], seg[3]);
     else if (seg[0] === "run" && seg[1]) await runView(seg[1], params);
+    else if (seg[0] === "pending") await pendingView();
     else if (seg[0] === "stats") await statsView(params);
     else if (seg[0] === "sessions") await sessionsView();
     else if (seg[0] === "prompts") await promptsView();
