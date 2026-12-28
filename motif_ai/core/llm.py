@@ -23,7 +23,7 @@ import requests
 
 from motif_ai.core.executor import offload_model
 from motif_ai.core.permits import provider_feedback, provider_permit
-from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (Provider, TextDelta, ToolCallArgs, ToolCallStart, check_meta,
                                           current_structured, get_provider)
 
@@ -209,6 +209,7 @@ class LLM:
         provider: Union[str, Provider, None] = None,
         retry_max_delay: float = 60.0,
         strict_schema: bool = False,
+        model_version: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
@@ -230,6 +231,12 @@ class LLM:
         #: ``True``: a schema goes to OpenAI's native ``strict`` mode (see ``providers.structured.strict_form``).
         #: Off by default: the request then is as it always was.
         self.strict_schema = bool(strict_schema)
+        #: The version the server must answer with (``meta['model']``, e.g. ``"gpt-4o-2024-08-06"``): a reply from
+        #: another one is an ``LLMError`` naming both.  ``None``: any (a different version is then only noted
+        #: by the runtime when a replayed run goes live).
+        if model_version is not None and not (isinstance(model_version, str) and model_version.strip()):
+            raise ValueError("model_version must be a non-empty string")
+        self.model_version = model_version.strip() if model_version else None
         self.endpoint = endpoint or self.provider.default_endpoint() or None
         self.model = model
         self._extra_headers = headers or {}
@@ -338,6 +345,14 @@ class LLM:
     # ------------------------------------------------------------------
 
     _PROSE_HINT = re.compile(r"(?:try again|retry|wait)[^.]{0,20}\b(?:in|after|for)\b\s*\d", re.IGNORECASE)
+
+    def _check_version(self, served: str) -> None:
+        """``model_version=`` is a pin: the server's own name for the model must be exactly it."""
+        if self.model_version and served and served != self.model_version:
+            raise LLMError(f"the server answered with model {served!r}, but model_version={self.model_version!r} "
+                           "is pinned: the provider has moved this model to another version; set model_version "
+                           "to the new one if that is fine, or pin a dated model name",
+                           endpoint=self.endpoint, model=self.model)
 
     def _retry_plan(self, attempt: int, resp: requests.Response, detail: str
                     ) -> "tuple[Optional[float], str, float, str]":
@@ -491,6 +506,7 @@ class LLM:
         reply = self.provider.parse_reply(self, resp.json(), getattr(resp, "headers", None) or {})
         reason = reply.finish_reason
         prompt_tokens, completion_tokens = reply.prompt_tokens, reply.completion_tokens
+        served = str((reply.meta or {}).get("model") or "")
         if call is not None:
             call.add_usage(prompt_tokens, completion_tokens)
         if hooks:
@@ -498,7 +514,8 @@ class LLM:
                 trace_id=_trace_id, span_id=_span_id, endpoint=url, model=model_name,
                 attempt=attempt, status_code=resp.status_code, latency_s=req_latency,
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                finish_reason=reason or ""))
+                finish_reason=reason or "", served_model=served))
+        self._check_version(served)
         if reason in self.provider.cut_reasons:
             raise IncompleteReplyError(
                 f"The server cut the reply short ({reason})", partial=reply.text or "",
@@ -687,6 +704,7 @@ class LLM:
         reason = ""
         prompt_tokens = completion_tokens = 0
         meta: Dict[str, Any] = {}
+        said = ""
 
         def finished(status: int = 200) -> None:
             if call is not None:
@@ -697,7 +715,8 @@ class LLM:
                     attempt=attempt, status_code=status, latency_s=time.time() - started,
                     prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                     finish_reason=reason, stream=True,
-                    ttft_s=(first_text - started) if first_text else 0.0, meta=meta))
+                    ttft_s=(first_text - started) if first_text else 0.0, meta=meta,
+                    served_model=said))
 
         end = None
         with resp:
@@ -713,8 +732,14 @@ class LLM:
                 yield text
         reason = end.reason
         prompt_tokens, completion_tokens = end.prompt_tokens, end.completion_tokens
-        meta = check_meta({"provider": self.provider.name, "model": self.model, **end.meta})
+        said = str(end.meta.get("model") or "")                 # what the server called the model, if it did
+        meta = {"provider": self.provider.name, "model": self.model, **end.meta}
+        request_id = self.provider.request_id(getattr(resp, "headers", None) or {})
+        if request_id:
+            meta["request_id"] = request_id
+        meta = check_meta(meta)
         end.meta = meta
+        self._check_version(said)
         if reason in self.provider.cut_reasons:
             finished()
             raise IncompleteReplyError(

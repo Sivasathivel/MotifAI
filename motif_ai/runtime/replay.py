@@ -72,6 +72,19 @@ class ReplayNetworkBlocked(ConnectionError):
     """An outbound connection was attempted during a recorded replay."""
 
 
+def recorded_models(store: RunStore, run_id: str) -> Dict[Tuple[str, str], str]:
+    """The model version the server named for each agent's calls in a run: ``(workflow_id, agent) -> name`` of
+    the last request that said (a run written before this was recorded has none: nothing to compare)."""
+    found: Dict[Tuple[str, str], str] = {}
+    for turn in store.iter_query(
+            "SELECT t.workflow_id, t.agent_id, t.model_json FROM turn_provenance t JOIN ops o ON "
+            "o.run_id=t.run_id AND o.op_id=t.op_id WHERE t.run_id=? ORDER BY o.seq", (run_id,)):
+        for request in _json(store, turn["model_json"]) or []:
+            if isinstance(request, dict) and request.get("served"):
+                found[(turn["workflow_id"], turn["agent_id"])] = request["served"]
+    return found
+
+
 def _excerpt(value: Any) -> str:
     text = value if isinstance(value, str) else json.dumps(value, default=str)
     text = text.replace("\n", "\\n")

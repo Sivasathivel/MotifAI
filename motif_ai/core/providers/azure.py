@@ -8,8 +8,10 @@ not stated by the pages we could read and are confirmed by a live check, spec §
 * address: ``{endpoint}/openai/v1/chat/completions`` and ``/openai/v1/responses``; no ``api-version`` (the
   v1 route does not need one).  ``endpoint`` is the resource, ``https://NAME.openai.azure.com`` (or
   ``https://NAME.services.ai.azure.com``); a trailing ``/openai`` or ``/openai/v1`` is accepted.
-  ``model=`` is your **deployment name**.  The classic ``/openai/deployments/...?api-version=`` form is not
-  built (spec §22A);
+  ``model=`` is your **deployment name**.  For a resource that has only the classic form, give
+  ``api_version=`` (``AzureOpenAIChat(api_version="2024-10-21")``): Chat then goes to
+  ``{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...`` and Responses to
+  ``{endpoint}/openai/responses?api-version=...``; without it the v1 route is used, as before;
 * key: the ordinary ``api_key=``, sent as the ``api-key`` header.  Microsoft Entra ID: pass
   ``token_provider=<callable returning a token string>`` (called for each request, so it can refresh; no
   Azure SDK is needed, plug in ``azure-identity`` yourself), sent as ``Authorization: Bearer``.  Both
@@ -32,6 +34,7 @@ class's behaviour, unchanged.
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional
+from urllib.parse import quote
 
 from motif_ai.core.exceptions import LLMError
 from motif_ai.core.providers.base import Provider, Reply, header_value
@@ -68,11 +71,18 @@ class AzureAccess(Provider):
     """Address, credentials and retry hint of Azure OpenAI (combined with an OpenAI wire format)."""
 
     suffix = ""
+    #: classic form only: ``True`` when the deployment (``llm.model``) is in the path (Chat), not the body
+    deployment_in_path = False
 
-    def __init__(self, token_provider: Optional[Callable[[], str]] = None) -> None:
+    def __init__(self, token_provider: Optional[Callable[[], str]] = None,
+                 api_version: Optional[str] = None) -> None:
         if token_provider is not None and not callable(token_provider):
             raise TypeError("token_provider must be a callable returning the access token")
+        if api_version is not None and not (isinstance(api_version, str) and api_version.strip()):
+            raise TypeError("api_version must be a non-empty string such as '2024-10-21'")
         self.token_provider = token_provider
+        #: ``None``: the v1 route (no version).  A string: the classic form with that ``api-version``.
+        self.api_version = api_version.strip() if api_version else None
 
     def url(self, llm: Any) -> str:
         if not llm.endpoint:
@@ -83,7 +93,15 @@ class AzureAccess(Provider):
             if base.endswith(tail):
                 base = base[: -len(tail)]
                 break
-        return f"{base}/openai/v1{self.suffix}"
+        if self.api_version is None:
+            return f"{base}/openai/v1{self.suffix}"
+        query = f"?api-version={quote(self.api_version, safe='')}"
+        if not self.deployment_in_path:
+            return f"{base}/openai{self.suffix}{query}"
+        if not llm.model:
+            raise LLMError("the classic Azure form puts the deployment in the address: pass model= (the name of "
+                           "your deployment)", endpoint=llm.endpoint)
+        return f"{base}/openai/deployments/{quote(llm.model, safe='')}{self.suffix}{query}"
 
     def headers(self, llm: Any) -> Dict[str, str]:
         hdrs: Dict[str, str] = {"Content-Type": "application/json"}
@@ -130,6 +148,7 @@ class AzureAccess(Provider):
 class AzureOpenAIChat(AzureAccess, OpenAIChat):
     name = "azure-openai"
     suffix = "/chat/completions"
+    deployment_in_path = True
 
     def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:

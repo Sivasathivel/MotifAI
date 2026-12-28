@@ -1105,6 +1105,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         sys.stderr.write(f"motif-ai: live from {info['workflow_id']}:{info['node']} (call "
                          f"{info['position']}, {info['why']}): models and tools run for real\n")
         sys.stderr.flush()
+        if recorder is not None:                       # a live call answered by another model version is noted
+            recorder.expect_models(rp.recorded_models(store, source["run_id"]))
     replayer.on_live = went_live
     status, code, error = _drive_replay(ctx, replayer, script, args, recorder, guard,
                                         nd=_nondet_answers(store, source, notes),
@@ -1269,6 +1271,8 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
         sys.stderr.write(f"motif-ai: resuming live from {info['workflow_id']}:{info['node']} "
                          f"(call {info['position']}, {info['why']})\n")
         sys.stderr.flush()
+        if recorder is not None:
+            recorder.expect_models(rp.recorded_models(store, source["run_id"]))
     replayer.on_live = went_live
     rule = build_rule(env) if config.parallelism == "on" else None
     nd = None

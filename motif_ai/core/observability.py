@@ -251,6 +251,7 @@ class LLMRequestEnd(ObservabilityEvent):
     finish_reason: str = ""    # stop, length, tool_calls, ...
     stream: bool = False
     ttft_s: float = 0.0        # streamed: time until the first text arrived
+    served_model: str = ""    # the model version the server says answered (``meta['model']``), '' when it did not say
     meta: Dict[str, Any] = field(default_factory=dict)   # streamed: which model answered, the id (as a send's reply meta)
 
 

@@ -137,6 +137,10 @@ class AnthropicMessages(WireFormat):
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
 
+    def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
+        value = header_value(headers, "request-id") if headers else None
+        return value if isinstance(value, str) and value else None
+
     def assemble(self, llm: Any, conversation: Conversation, tools: Optional[List[Dict[str, Any]]],
                  params: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"model": llm.model,
@@ -225,8 +229,8 @@ class AnthropicMessages(WireFormat):
                                 "stop_reason": raw}
         if body.get("id"):
             meta["id"] = body["id"]
-        request_id = headers.get("request-id") if headers else None
-        if isinstance(request_id, str) and request_id:
+        request_id = self.request_id(headers)
+        if request_id:
             meta["request_id"] = request_id
         meta.update(cache)
         if state:

@@ -102,6 +102,9 @@ class ProvenanceRecorder:
         self._last: Dict[Tuple[str, str], str] = {}
         self._seen: Dict[str, str] = {}                  # writer thread only: raw digest -> stored id
         self._warned = False
+        self._expected: Dict[Tuple[str, str], str] = {}  # replay/resume: the version of the recorded calls
+        self._noted: set = set()
+        self.version_changes: List[Dict[str, Any]] = []
         self._cuts: Dict[str, int] = {}                  # workflow name -> store seq at first open
         self._stores: Dict[str, Any] = {}                # workflow name -> its store (for the end)
 
@@ -127,6 +130,7 @@ class ProvenanceRecorder:
                 "dropped": self.store.dropped, "degraded": self.store.degraded,
                 "failed_records": self.store.failed_jobs, "recorder_errors": self.errors,
                 "in_flight_at_end": len(self._open),
+                "model_version_changes": list(self.version_changes),
                 "media": {"mode": self.media, "stored_bytes": self.media_bytes,
                           "not_stored": self.media_dropped},
                 "complete": not (self.store.dropped or self.store.degraded
@@ -424,6 +428,23 @@ class ProvenanceRecorder:
             return rows
         self.store.enqueue_job(job)
 
+    def expect_models(self, models: Dict[Tuple[str, str], str]) -> None:
+        """The model version each agent of the run being replayed or resumed was answered by (workflow, agent ->
+        the server's name for it).  A live call of that agent that is answered by another is noted once."""
+        self._expected = dict(models)
+
+    def _check_version(self, op: "_Op", served: str) -> None:
+        recorded = self._expected.get((op.workflow, op.agent))
+        if not served or not recorded or served == recorded or (op.workflow, op.agent) in self._noted:
+            return
+        self._noted.add((op.workflow, op.agent))
+        change = {"workflow_id": op.workflow, "agent": op.agent, "recorded": recorded, "now": served}
+        self.version_changes.append(change)
+        log.warning("model version changed: %s:%s was answered by %r in the recorded run and now by %r; the live "
+                    "part may not behave like the recorded part (LLM(model_version=...) pins a version)",
+                    op.workflow, op.agent, recorded, served)
+        _events.publish("custom", data={"name": "model.version_changed", **change}, **self._ids(op))
+
     def on_event(self, event) -> None:
         op = self._open.get(event.span_id) or self._open.get(event.parent_span_id)
         if op is None:
@@ -436,7 +457,8 @@ class ProvenanceRecorder:
                 _policy.charge((event.prompt_tokens or 0) + (event.completion_tokens or 0))
             op.events.append(("req_end", event.timestamp, event.attempt, event.status_code,
                               event.latency_s, event.prompt_tokens, event.completion_tokens,
-                              event.finish_reason, event.stream, event.ttft_s))
+                              event.finish_reason, event.stream, event.ttft_s, event.served_model))
+            self._check_version(op, event.served_model)
         elif kind == "llm_retry":
             op.events.append(("retry", event.timestamp, event.attempt, event.status_code,
                               event.reason, event.delay_s))
@@ -770,7 +792,7 @@ class ProvenanceRecorder:
             elif out and kind == "req_end":
                 out[-1].update(status=e[3], latency_s=e[4], prompt_tokens=e[5],
                                completion_tokens=e[6], finish_reason=e[7], stream=e[8],
-                               ttft_s=e[9])
+                               ttft_s=e[9], served=e[10] if len(e) > 10 else "")
             elif out and kind == "retry":
                 out[-1].update(failed_status=e[3], retry_reason=e[4], delay_s=e[5])
         return out

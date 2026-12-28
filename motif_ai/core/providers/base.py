@@ -272,6 +272,12 @@ class Provider:
         status decides, shared 429/500/502/503/504 plus ``retry_statuses``)."""
         return None
 
+    def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
+        """The id the server gave this request (what its support asks for), from the reply headers: the
+        standard ``x-request-id``; a provider with its own header overrides."""
+        value = header_value(headers, "x-request-id") if headers else None
+        return value if isinstance(value, str) and value else None
+
     def error_detail(self, body: Any) -> Optional[str]:
         """A clearer message for an error reply's JSON body than its ``error.message``, or ``None``."""
         return None

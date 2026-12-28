@@ -41,15 +41,19 @@ and are confirmed by a live check, spec §22A):
   automatic prompt-cache setting is sent (Claude's automatic caching is an ``additionalModelRequestFields``
   entry that the caller may pass).
 
-Not here (spec §22A): images, documents, video (M7b-6), ``cachePoint`` placement, guardrail traces, streaming
-tool calls, instance/container roles, SSO and AssumeRole (M7b-5b).
+* ``BedrockConverse(cache=("system", "tools", "messages"))`` puts a ``cachePoint`` after the system prompt, after
+  the last tool, after the last message (off by default; unknown places are an error);
+* a guardrail's trace (``guardrailConfig={..., "trace": "enabled"}``) is in ``meta["guardrail"]``, kept whole
+  unless it is over 16 KB, then a ``{"truncated": true, "bytes": N}`` note;
+
+Not here (spec §22A): InvokeModel (a body per model family).
 """
 from __future__ import annotations
 
 import json
 import re
 import threading
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
@@ -92,6 +96,19 @@ def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     return int(usage.get("inputTokens") or 0) + read + write, int(usage.get("outputTokens") or 0), extra
 
 
+GUARDRAIL_TRACE_LIMIT = 16 * 1024
+
+
+def _guardrail_meta(trace: Any) -> Dict[str, Any]:
+    """``{"guardrail": ...}`` for a reply's guardrail trace (``{}`` when there is none).  A trace over
+    ``GUARDRAIL_TRACE_LIMIT`` bytes is replaced by a note saying so, so a long trace never fails a call."""
+    guardrail = trace.get("guardrail") if isinstance(trace, dict) else None
+    if not guardrail:
+        return {}
+    size = len(json.dumps(guardrail))
+    return {"guardrail": guardrail if size <= GUARDRAIL_TRACE_LIMIT else {"truncated": True, "bytes": size}}
+
+
 class BedrockConverse(WireFormat):
     name = "bedrock"
     param_map = {"stop": "stopSequences", "top_p": "topP"}
@@ -104,14 +121,21 @@ class BedrockConverse(WireFormat):
     retry_statuses = (408,)
     carries_state = True
 
+    CACHE_PLACES = ("system", "tools", "messages")
+
     def __init__(self, region: Optional[str] = None, profile: Optional[str] = None,
                  credentials: Optional[Callable[[], Credentials]] = None,
-                 source: Optional[CredentialSource] = None) -> None:
+                 source: Optional[CredentialSource] = None, cache: Iterable[str] = ()) -> None:
         if credentials is not None and not callable(credentials):
             raise TypeError("credentials must be a callable returning AwsCredentials or "
                             "(access_key, secret_key[, session_token])")
         if source is not None and not isinstance(source, CredentialSource):
             raise TypeError("source must be a CredentialSource (see motif_ai.core.providers.credentials)")
+        places = (cache,) if isinstance(cache, str) else tuple(cache)
+        unknown = [p for p in places if p not in self.CACHE_PLACES]
+        if unknown:
+            raise ValueError(f"cache= places must be among {self.CACHE_PLACES}, got {unknown}")
+        self.cache = places
         self.region, self.profile, self.credentials = region, profile, credentials
         self._source, self._source_lock = source, threading.Lock()
 
@@ -236,6 +260,10 @@ class BedrockConverse(WireFormat):
     def encode_video(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
         return self._media_block("video", self._VIDEO, part, {}) if role == "user" else None
 
+    def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
+        value = header_value(headers, "x-amzn-requestid") if headers else None
+        return value if isinstance(value, str) and value else None
+
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         spec: Dict[str, Any] = {"name": tool.name, "inputSchema": {"json": tool.input_schema}}
         if tool.description:
@@ -265,7 +293,21 @@ class BedrockConverse(WireFormat):
             tool_config = {**tool_config, "tools": tools}
         if tool_config:
             payload["toolConfig"] = tool_config
+        if self.cache:
+            self._place_cache_points(payload)
         return payload
+
+    def _place_cache_points(self, payload: Dict[str, Any]) -> None:
+        """A ``cachePoint`` where ``cache=`` says (the provider caches everything before it)."""
+        point = {"cachePoint": {"type": "default"}}
+        if "system" in self.cache and payload.get("system"):
+            payload["system"] = list(payload["system"]) + [point]
+        if "tools" in self.cache and (payload.get("toolConfig") or {}).get("tools"):
+            payload["toolConfig"] = {**payload["toolConfig"], "tools": list(payload["toolConfig"]["tools"]) + [point]}
+        if "messages" in self.cache and payload.get("messages"):
+            last = dict(payload["messages"][-1])
+            last["content"] = list(last.get("content") or []) + [point]
+            payload["messages"] = payload["messages"][:-1] + [last]
 
     def native_structured(self, payload: Dict[str, Any], want: StructuredRequest) -> bool:
         sent = native_schema(state_as_text(want.schema), also_drop=("minLength", "maxLength"))
@@ -326,10 +368,11 @@ class BedrockConverse(WireFormat):
         latency = (body.get("metrics") or {}).get("latencyMs")
         if latency is not None:
             meta["latency_ms"] = latency
-        request_id = header_value(headers, "x-amzn-requestid")
+        request_id = self.request_id(headers)
         if request_id:
             meta["request_id"] = request_id
         meta.update(cache)
+        meta.update(_guardrail_meta(body.get("trace")))
         if state:
             meta["reasoning_blocks"] = len(state)
         if other:
@@ -406,5 +449,6 @@ class BedrockConverse(WireFormat):
         elif kind == "metadata":
             end.prompt_tokens, end.completion_tokens, extra = _usage(event.get("usage") or {})
             end.meta.update(extra)
+            end.meta.update(_guardrail_meta(event.get("trace")))
             state.done = True
         return None

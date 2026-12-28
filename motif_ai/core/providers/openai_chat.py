@@ -179,7 +179,7 @@ def _meta(provider: str, llm: Any, body: Mapping[str, Any], headers: Mapping[str
         meta["model"] = llm.model
     if body.get("id"):
         meta["id"] = body["id"]
-    request_id = headers.get("x-request-id") if headers else None
-    if isinstance(request_id, str) and request_id:
+    request_id = llm.provider.request_id(headers)
+    if request_id:
         meta["request_id"] = request_id
     return meta
