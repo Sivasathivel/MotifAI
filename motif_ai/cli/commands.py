@@ -83,6 +83,8 @@ def _run(ns, app_args: List[str]) -> int:
         overrides["runtime.parallelism"] = ns.parallelism
     if ns.capture:
         overrides["observability.capture"] = ns.capture
+    if ns.tag:
+        overrides["observability.tags"] = list(ns.tag)
     try:
         return run_application(ns.path, app_args, config_file=ns.config, overrides=overrides,
                                print_level=ns.print_level, hitl=_hitl_of(ns))
@@ -307,12 +309,19 @@ def _runs_list(ns) -> int:
     from motif_ai.runtime.runstore import open_all
     if ns.limit < 1:
         raise CliError("--limit must be at least 1")
+    from motif_ai.runtime.config import parse_tags
+    try:
+        wanted = parse_tags(ns.tag)
+    except ValueError as exc:
+        raise CliError(f"--tag: {exc}") from None
     rows: List[Dict[str, Any]] = []
     for store in open_all(ns.app):
         try:
             rows.extend(store.list_runs())
         finally:
             store.close()
+    if wanted:
+        rows = [r for r in rows if _has_tags(r, wanted)]
     rows.sort(key=lambda r: r["started"], reverse=True)
     rows = rows[:ns.limit]
     if ns.json:
@@ -327,6 +336,16 @@ def _runs_list(ns) -> int:
         print(f"{r['run_id']:36}  {r['status']:11}  {code!s:>4}  "
               f"{_fmt_time(r['started'])}  {r['application_id']}")
     return 0
+
+
+def _has_tags(row: Dict[str, Any], wanted: Dict[str, str]) -> bool:
+    """Whether a run (its recorded configuration) carries every wanted ``key=value`` tag."""
+    try:
+        have = json.loads(row.get("config_json") or "{}").get("observability", {}).get("tags") or []
+    except (ValueError, AttributeError):
+        return False
+    have_pairs = dict(str(t).partition("=")[::2] for t in have)
+    return all(have_pairs.get(k) == v for k, v in wanted.items())
 
 
 def _public(row: Dict[str, Any]) -> Dict[str, Any]:

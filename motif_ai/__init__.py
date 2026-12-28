@@ -11,7 +11,7 @@ from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
 from motif_ai.core.facts import pin_facts
 from motif_ai import events
-from motif_ai.events import emit
+from motif_ai.events import annotate, emit
 from motif_ai.core.replay_hook import version_gate
 from motif_ai.core.guardrails import Allow, Block, Escalate, GuardContext, Modify
 from motif_ai.core.interrupts import interrupt, set_interrupt_handler
@@ -150,6 +150,7 @@ __all__ = [
     "version_gate",
     "events",
     "emit",
+    "annotate",
     # Guardrails and human-in-the-loop
     "Allow",
     "Block",

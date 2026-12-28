@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import collections
 import itertools
+import json
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence
@@ -228,6 +230,41 @@ def emit(name: str, data: Optional[Dict[str, Any]] = None) -> None:
     sink = _sink_of_ops()
     ident = sink.identity(call.span_id) if (sink is not None and call is not None) else {}
     publish("custom", data={"name": name, **(data or {})}, **ident)
+
+
+_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+MAX_ANNOTATION_CHARS = 2000
+
+
+def annotate(**values: Any) -> None:
+    """Attach labels to the agent turn or service call the code is running in, recorded with its op under the
+    runtime (``inspect`` shows them) and ignored outside it::
+
+        motif_ai.annotate(customer="acme", plan="pro", session="s-42")
+
+    A key is 1-64 letters, digits and ``_ . : -``; a value must be JSON (at most 2000 characters once written).
+    A wrong key or value is a ``ValueError`` at once; more than 20 keys on one op, or a call outside an op, is
+    dropped (with a warning once) so a label never breaks a turn."""
+    if not values:
+        return
+    for key, value in values.items():
+        if not _KEY.fullmatch(key):
+            raise ValueError(f"annotation key {key!r}: use 1-64 letters, digits and _ . : -")
+        try:
+            text = json.dumps(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"annotation {key!r} is not JSON: {exc}") from None
+        if len(text) > MAX_ANNOTATION_CHARS:
+            raise ValueError(f"annotation {key!r} is over {MAX_ANNOTATION_CHARS} characters")
+    sink = _sink_of_ops()
+    if sink is None or not hasattr(sink, "annotate"):
+        return
+    from motif_ai.core.observability import current_call
+    from motif_ai.core.provenance_sink import current_service_op
+    call = current_call()
+    op_id = call.span_id if call is not None else current_service_op()    # an agent turn, else a service call
+    if op_id:
+        sink.annotate(op_id, values)
 
 
 def _sink_of_ops():

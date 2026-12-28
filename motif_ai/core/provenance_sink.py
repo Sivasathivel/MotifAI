@@ -258,6 +258,11 @@ class service_scope:
             _last_done.reset(self._reset_last)
 
 
+def current_service_op() -> str:
+    """The id of the service op the code is running in ('' when it is not in one)."""
+    return _service_op.get()
+
+
 def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str = "") -> Optional[OpToken]:
     sink = _sink
     if sink is None:

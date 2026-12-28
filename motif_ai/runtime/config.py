@@ -24,6 +24,28 @@ ROOT_MARKERS = ("motif-ai.toml", "pyproject.toml")
 _SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails", "policy"}
 
 
+_HOOK = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_]\w*")
+_TAG_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+MAX_TAGS, MAX_TAG_VALUE = 20, 200
+
+
+def parse_tags(items: Any) -> Dict[str, str]:
+    """``["team=search", "env=test"]`` as ``{"team": "search", "env": "test"}``; a later one of the same key wins.
+    Raises ``ValueError`` saying what is wrong (a key is 1-64 of letters, digits and ``_ . : -``; a value at most
+    200 characters; at most 20 tags)."""
+    out: Dict[str, str] = {}
+    for item in items:
+        key, sep, value = str(item).partition("=")
+        if not sep or not _TAG_KEY.fullmatch(key):
+            raise ValueError(f'a tag is key=value with a key of letters, digits and _ . : - (got {item!r})')
+        if len(value) > MAX_TAG_VALUE:
+            raise ValueError(f"the value of tag {key!r} is over {MAX_TAG_VALUE} characters")
+        out[key] = value
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"at most {MAX_TAGS} tags (got {len(out)})")
+    return out
+
+
 class ConfigError(Exception):
     """Invalid configuration; the CLI maps it to exit status 2."""
 
@@ -57,6 +79,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
+    "observability.objective": ("hook", None, "MOTIF_AI_OBJECTIVE"),
+    "observability.tags": ("tags", None, "MOTIF_AI_TAGS"),
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
     "runs.media": ("enum", ("store", "drop"), "MOTIF_AI_RUNS_MEDIA"),
@@ -108,6 +132,8 @@ class Config:
     adaptive_providers: Tuple[str, ...] = ()   # endpoints whose limit follows 429/Retry-After (ceiling: max_concurrency)
     capture: str = "full"
     events: str = "on"                   # keep the event stream of a run in the store
+    objective: Optional[str] = None      # "module:function": names a turn's objective (opt-in; see provenance)
+    tags: Tuple[str, ...] = ()           # "key=value" labels of the run (``runs list --tag``)
     redact_patterns: Tuple[str, ...] = ()
     runs_keep: int = 100
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
@@ -178,7 +204,8 @@ class Config:
                 "adaptive_providers": list(self.adaptive_providers),
             },
             "observability": {"capture": self.capture, "events": self.events,
-                              "redact_patterns": list(self.redact_patterns)},
+                              "redact_patterns": list(self.redact_patterns),
+                              "objective": self.objective, "tags": list(self.tags)},
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
                      "journal": self.journal, "fsync": self.journal_fsync,
                      "media": self.media, "media_cap_mb": self.media_cap_mb,
@@ -208,7 +235,8 @@ _FIELD_OF_KEY = {
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "observability.events": "events",
+    "observability.events": "events", "observability.objective": "objective",
+    "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
     "runs.nondeterminism_cap": "nondeterminism_cap",
@@ -314,6 +342,19 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
         elif not all(isinstance(v, (dict, str)) for v in value):
             raise bad("expected a list of guardrail entries (tables)")
         return tuple(value)
+    if kind == "hook":
+        if not isinstance(value, str) or not _HOOK.fullmatch(value.strip()):
+            raise bad('expected "module:function"')
+        return value.strip()
+    if kind == "tags":
+        if from_text and isinstance(value, str):
+            value = [part.strip() for part in value.split(",") if part.strip()]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+            raise bad('expected a list of "key=value" strings')
+        try:
+            return tuple(f"{k}={v}" for k, v in parse_tags(value).items())
+        except ValueError as exc:
+            raise bad(str(exc)) from None
     if kind == "providers":
         if not isinstance(value, dict):
             raise bad("expected a table of endpoints")

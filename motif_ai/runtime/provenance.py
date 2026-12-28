@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib
 import itertools
 import json
 import logging
@@ -41,6 +42,8 @@ from motif_ai.core.providers.media import media_key as _media_key, parts_digest
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 
 log = logging.getLogger("motif_ai.runtime.provenance")
+OBJECTIVE_CHARS = 200
+MAX_NOTES = 20
 
 STATE_CAP = 64 * 1024            # FR-OBS-05: snapshot size cap (bytes of JSON)
 LOSSY_CHARS = 2000               # an object that is not JSON is stored as its repr, this long
@@ -81,7 +84,7 @@ class _Op:
 class ProvenanceRecorder:
     def __init__(self, store: RunStore, run_id: str, redactor: SafeRedactor,
                  capture: str = "full", journal: Any = None, media: str = "store",
-                 media_cap: int = 256 << 20) -> None:
+                 media_cap: int = 256 << 20, objective: Optional[str] = None) -> None:
         if capture not in CAPTURE_MODES:
             raise ValueError(f"capture must be one of {CAPTURE_MODES}")
         if media not in ("store", "drop"):
@@ -102,6 +105,11 @@ class ProvenanceRecorder:
         self._last: Dict[Tuple[str, str], str] = {}
         self._seen: Dict[str, str] = {}                  # writer thread only: raw digest -> stored id
         self._warned = False
+        self._objective_spec = objective                # "module:function" or None (opt-in)
+        self._objective_fn: Any = None                  # loaded on first use, on the writer thread
+        self._objective_failed = False
+        self._notes: Dict[str, int] = {}                # annotations written per op
+        self._notes_lock = threading.Lock()
         self._expected: Dict[Tuple[str, str], str] = {}  # replay/resume: the version of the recorded calls
         self._noted: set = set()
         self.version_changes: List[Dict[str, Any]] = []
@@ -375,6 +383,7 @@ class ProvenanceRecorder:
         media = (op.media, getattr(response, "parts", None)) if (op.media or getattr(response, "parts", None)) \
             else None
         written = self._take_written(prepared)
+        prompt_hash = None if op.service else self._prompt_hash(workflow, op.agent)
         failure = None if error is None else (type(error).__name__, str(error),
                                               codec.error_record(error) if text else None)
         run_id, started = self.run_id, op.started
@@ -393,8 +402,18 @@ class ProvenanceRecorder:
                 written = op.late_written or written
             self.store.enqueue_job(lambda: self._end_rows(
                 run_id, op, started, ended, text, state_text, usage, first, final, events,
-                failure, cpu, reply, written, media))
+                failure, cpu, reply, written, media, prompt_hash))
         self._open.pop(op.call_id, None)
+
+    @staticmethod
+    def _prompt_hash(workflow, agent: str) -> Optional[str]:
+        """sha256 of the agent's own system prompt (what the developer wrote, not the prompt the SDK builds around
+        it with notes and instructions, which changes every turn): the same text gives the same hash in every run."""
+        try:
+            prompt = workflow._get_agent_state(agent).agent.system_prompt
+        except Exception:                                # noqa: BLE001
+            return None
+        return hashlib.sha256(prompt.encode("utf-8")).hexdigest() if isinstance(prompt, str) and prompt else None
 
     def state_stored(self, call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
                      completion_tokens: int, prepared=None) -> None:
@@ -427,6 +446,53 @@ class ProvenanceRecorder:
                          (*values, run_id, call_id)))
             return rows
         self.store.enqueue_job(job)
+
+    def annotate(self, call_id: str, values: Dict[str, Any]) -> None:
+        """Labels from ``motif_ai.annotate`` for the op ``call_id``: written with the run, redacted, at most
+        ``MAX_NOTES`` keys per op (the rest are dropped, with a warning)."""
+        run_id = self.run_id
+        with self._notes_lock:
+            have = self._notes.get(call_id, 0)
+            take = dict(list(values.items())[:max(MAX_NOTES - have, 0)])
+            self._notes[call_id] = have + len(take)
+        if len(take) < len(values):
+            log.warning("annotate: an op keeps at most %d labels; %d dropped", MAX_NOTES, len(values) - len(take))
+        if not take:
+            return
+        redact = self.redactor.redact
+
+        def job():
+            return [("op_annotations", {"run_id": run_id, "op_id": call_id, "key": key,
+                                        "value": json.dumps(redact(value), default=str)})
+                    for key, value in take.items()]
+        self.store.enqueue_job(job)
+
+    def _objective(self, user_input: Optional[str], written: Any, full: bool) -> Optional[Dict[str, Any]]:
+        """What the turn was for: the user's own words (not the prompt the SDK builds around them), cut, with
+        what the agent believed it was about (its state block's topic and intent, which the model wrote as part
+        of its reply: no extra call).  With ``observability.objective`` set, that function's answer is the text
+        (``source`` ``hook``).  Never raises: a failing hook is noted and the words are used."""
+        if not full or not user_input:
+            return None
+        out: Dict[str, Any] = {"text": " ".join(user_input.split())[:OBJECTIVE_CHARS], "source": "prompt"}
+        node = written["node"] if written else None
+        belief = ({k: getattr(node, k) for k in ("topic", "intent") if getattr(node, k, "")}
+                  if node is not None and not node.provisional else {})
+        if belief:
+            out["belief"] = belief
+        if self._objective_spec and not self._objective_failed:
+            try:
+                if self._objective_fn is None:
+                    module, _, name = self._objective_spec.partition(":")
+                    self._objective_fn = getattr(importlib.import_module(module), name)
+                got = self._objective_fn(user_input, dict(belief))
+                if isinstance(got, str) and got.strip():
+                    out.update(text=" ".join(got.split())[:OBJECTIVE_CHARS], source="hook")
+            except Exception as exc:                       # noqa: BLE001
+                self._objective_failed = True              # not retried every turn
+                log.warning("observability.objective %s failed (%s: %s); the prompt itself is recorded",
+                            self._objective_spec, type(exc).__name__, exc)
+        return out
 
     def expect_models(self, models: Dict[Tuple[str, str], str]) -> None:
         """The model version each agent of the run being replayed or resumed was answered by (workflow, agent ->
@@ -668,7 +734,8 @@ class ProvenanceRecorder:
         return out
 
     def _end_rows(self, run_id, op, started, ended, text, state_text, usage, first, final,
-                  events, failure, cpu, reply=None, written=None, media=None) -> List[tuple]:
+                  events, failure, cpu, reply=None, written=None, media=None,
+                  prompt_hash=None) -> List[tuple]:
         rows: List[tuple] = []
         error_json = None
         if failure is not None:
@@ -706,6 +773,11 @@ class ProvenanceRecorder:
                   "recall_system_prompt": final.get("recall_prompt") if full else None,
                   "input": first.get("user_input") if full else None,
                   "store_seq": first.get("store_seq")}
+        if prompt_hash:
+            phases["prompt_hash"] = prompt_hash
+        objective = self._objective(first.get("user_input"), written, bool(full))
+        if objective is not None:
+            phases["objective"] = objective
         if media is not None:
             sent, made = media
             if sent:                                       # what went in, and a digest a replay matches on

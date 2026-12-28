@@ -161,6 +161,10 @@ def build(store: RunStore, run_id: str, op: Dict[str, Any]) -> Dict[str, Any]:
         "state": op["state"], "issued": op["issued"], "started": op["started"],
         "ended": op["ended"], "cpu_time_s": op.get("cpu_time_s"),
         "error": _json(store, op.get("error_json")), "links": _edges(store, run_id, op_id)}
+    notes = store._query("SELECT key, value FROM op_annotations WHERE run_id=? AND op_id=? ORDER BY key",
+                         (run_id, op_id))
+    if notes:                                    # labels from motif_ai.annotate
+        view["annotations"] = {n["key"]: _json(store, n["value"]) for n in notes}
     if op["kind"] == "service":
         rows = store._query("SELECT * FROM service_io WHERE run_id=? AND op_id=?",
                             (run_id, op_id))
@@ -233,9 +237,17 @@ def render(view: Dict[str, Any], full: bool = False) -> Tuple[str, int]:
         cpu = view["cpu_time_s"]
         out.append(f"latency   {view['ended'] - view['started']:.3f}s"
                    + (f"   cpu {cpu:.3f}s" if cpu is not None else ""))
+    if view.get("annotations"):
+        out.append("labels    " + "  ".join(f"{k}={json.dumps(v)}" for k, v in view["annotations"].items()))
     turn = view.get("turn")
     if turn:
         out.append(f"turn      {turn['turn']}   conversation {turn['conversation_id']}")
+        objective = (turn["phases"] or {}).get("objective")
+        if objective:
+            out.append(f"objective {objective['text']}   [{objective['source']}]"
+                       + (f"   belief {objective['belief']}" if objective.get("belief") else ""))
+        if (turn["phases"] or {}).get("prompt_hash"):
+            out.append(f"prompt    {turn['phases']['prompt_hash'][:12]}   (hash of the agent's own system prompt)")
         section("INPUT", turn["input"])
         shown = turn["shown"] or {}
         section("NOTES SHOWN", [f"{n.get('agent_id')}/{n.get('node_id')} v{n.get('version')} "

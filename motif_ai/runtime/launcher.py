@@ -733,7 +733,8 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
     if store.available:
         journal = _open_journal(store, identity.run_id, config, identity.application_id)
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, journal,
-                                     media=config.media, media_cap=config.media_cap_mb << 20)
+                                     media=config.media, media_cap=config.media_cap_mb << 20,
+                                     objective=config.objective)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
@@ -1097,7 +1098,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     recorder = None
     if replayer.plan.wanted and store.available:       # the live part is a run: record it
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture,
-                                     media=config.media, media_cap=config.media_cap_mb << 20)
+                                     media=config.media, media_cap=config.media_cap_mb << 20,
+                                     objective=config.objective)
 
     def went_live(info) -> None:
         if guard is not None:                          # models and tools are called from here on
@@ -1262,7 +1264,8 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     recorder = None
     if store.available:
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, out,
-                                     media=config.media, media_cap=config.media_cap_mb << 20)
+                                     media=config.media, media_cap=config.media_cap_mb << 20,
+                                     objective=config.objective)
     log.info("resuming run %s as %s: %d call(s) finished, %d to run", source["run_id"],
              identity.run_id, sum(1 for e in journal.ops if e["outcome"]),
              sum(1 for e in journal.ops if not e["outcome"]))

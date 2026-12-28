@@ -51,6 +51,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--pause-on", action="append", default=[], metavar="KIND",
                      help="escalation: a guardrail block is shown to a person (error and budget "
                           "are not available yet)")
+    run.add_argument("--tag", action="append", default=[], metavar="KEY=VALUE",
+                     help="label this run (repeatable); `runs list --tag KEY=VALUE` finds it again; "
+                          "replaces the tags of the configuration")
     run.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}",
                      help="runtime diagnostics on stderr: error, warn (default), info, or all "
@@ -285,6 +288,8 @@ def _build_parser() -> argparse.ArgumentParser:
     runs_sub = runs.add_subparsers(dest="runs_command", metavar="{list,show,prune}")
     lst = runs_sub.add_parser("list", help="list runs, newest first")
     lst.add_argument("--app", metavar="APPLICATION_ID")
+    lst.add_argument("--tag", action="append", default=[], metavar="KEY=VALUE",
+                     help="only runs with this tag (repeatable: all must match)")
     lst.add_argument("--limit", type=int, default=20)
     lst.add_argument("--json", action="store_true")
     show = runs_sub.add_parser("show", help="show one run")

@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS turn_provenance(
   phases_json TEXT, reply_text TEXT, written_json TEXT, PRIMARY KEY(run_id, op_id));
 CREATE TABLE IF NOT EXISTS run_messages(
   run_id TEXT NOT NULL, sha256 TEXT NOT NULL, body TEXT, PRIMARY KEY(run_id, sha256));
+CREATE TABLE IF NOT EXISTS op_annotations(
+  run_id TEXT NOT NULL, op_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
+  PRIMARY KEY(run_id, op_id, key));
 CREATE TABLE IF NOT EXISTS service_io(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, node_id TEXT, inputs TEXT,
   outputs TEXT, codec TEXT, PRIMARY KEY(run_id, op_id));
@@ -74,7 +77,7 @@ CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
-               "run_messages")
+               "run_messages", "op_annotations")
 SCHEMA_VERSION = 5
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
