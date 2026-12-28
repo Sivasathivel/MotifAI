@@ -108,19 +108,25 @@ class Gemini(WireFormat):
     def default_endpoint(self) -> Optional[str]:
         return DEFAULT_ENDPOINT
 
-    def _base(self, llm: Any, method: str) -> str:
+    def _model_id(self, llm: Any) -> str:
         model = (llm.model or "")
         model = model[len("models/"):] if model.startswith("models/") else model
         if not _MODEL.match(model):
             raise LLMError(f"the model {llm.model!r} is not a Gemini model id such as "
                            "'gemini-2.5-flash' (letters, digits, '.', '_' and '-' only)",
                            endpoint=llm.endpoint, model=llm.model)
-        host = (llm.endpoint or DEFAULT_ENDPOINT).rstrip("/")
+        return model
+
+    def _host(self, llm: Any) -> str:
+        """The address without a trailing slash or version."""
+        host = (llm.endpoint or self.default_endpoint() or "").rstrip("/")
         for suffix in (f"/{self.api_version}", "/v1beta"):
             if host.endswith(suffix):
-                host = host[: -len(suffix)]
-                break
-        return f"{host}/{self.api_version}/models/{model}:{method}"
+                return host[: -len(suffix)]
+        return host
+
+    def _base(self, llm: Any, method: str) -> str:
+        return f"{self._host(llm)}/{self.api_version}/models/{self._model_id(llm)}:{method}"
 
     def url(self, llm: Any) -> str:
         return self._base(llm, "generateContent")
