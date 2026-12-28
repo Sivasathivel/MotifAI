@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import contextvars
 import threading
+import time
 from collections import deque
 from contextlib import contextmanager
 from typing import Deque, Dict, Optional
+
+from motif_ai.core.provenance_sink import note_wait
 
 _lock = threading.Lock()
 _permits: Optional["_Permits"] = None
@@ -54,11 +57,13 @@ class _Permits:
                 return
             waiter = _Waiter()
             self._waiters.append(waiter)
+        began = time.perf_counter()
         try:
             waiter.event.wait()
         except BaseException:
             self._abandon(waiter)
             raise
+        note_wait("cpu", time.perf_counter() - began)
 
     def release(self) -> None:
         with self._lock:

@@ -31,6 +31,8 @@ import threading
 import time
 from typing import Any, Dict, Iterable, Mapping, Optional, Set
 
+from motif_ai.core.provenance_sink import note_wait
+
 log = logging.getLogger(__name__)
 
 RECOVER_AFTER = 10            # successes in a row that give one permit back
@@ -90,8 +92,20 @@ def provider_permit(endpoint: Optional[str]):
         gate = _gates.get(key)
         if gate is None:
             gate = _gates[key] = (_AdaptiveGate(key, count) if key in _adaptive
-                                  else threading.BoundedSemaphore(count))
+                                  else _Gate(count))
     return gate
+
+
+class _Gate(threading.BoundedSemaphore):
+    """A permit pool of a fixed size; a wait that really blocks is told to the op that waited (M8a)."""
+
+    def __enter__(self) -> bool:
+        if self.acquire(False):
+            return True
+        began = time.perf_counter()
+        self.acquire()
+        note_wait("provider", time.perf_counter() - began)
+        return True
 
 
 class _AdaptiveGate:
@@ -106,13 +120,19 @@ class _AdaptiveGate:
         self._cond = threading.Condition()
 
     def __enter__(self) -> "_AdaptiveGate":
+        began = None
         with self._cond:
             while True:
                 wait = self._hold_until - time.monotonic()
                 if wait <= 0 and self._in_use < self.limit:
                     self._in_use += 1
-                    return self
+                    break
+                if began is None:
+                    began = time.perf_counter()
                 self._cond.wait(timeout=wait if wait > 0 else None)
+        if began is not None:
+            note_wait("provider", time.perf_counter() - began)
+        return self
 
     def __exit__(self, *exc: Any) -> None:
         with self._cond:

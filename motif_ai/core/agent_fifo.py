@@ -29,12 +29,14 @@ import asyncio
 import contextvars
 import logging
 import threading
+import time
 import weakref
 from collections import deque
 from contextlib import contextmanager
 from typing import Deque, Optional, Tuple
 
 from motif_ai.core.exceptions import AgentQueueTimeoutError
+from motif_ai.core.provenance_sink import note_wait
 
 logger = logging.getLogger(__name__)
 
@@ -163,22 +165,26 @@ class AgentFifo:
         waiter = self._enter(_Waiter)
         if waiter is None:
             return
+        began = time.perf_counter()
         try:
             while not waiter.event.wait(timeout):
                 self._timed_out(waiter, timeout, on_timeout)
         except BaseException:
             self._abandon(waiter)
             raise
+        note_wait("agent_fifo", time.perf_counter() - began)
 
     async def acquire_async(self, timeout: Optional[float], on_timeout: str) -> None:
         loop = asyncio.get_running_loop()
         waiter = self._enter(lambda: _Waiter(loop))
         if waiter is None:
             return
+        began = time.perf_counter()
         try:
             while True:
                 try:
                     await asyncio.wait_for(asyncio.shield(waiter.future), timeout)
+                    note_wait("agent_fifo", time.perf_counter() - began)
                     return
                 except asyncio.TimeoutError:
                     self._timed_out(waiter, timeout, on_timeout)

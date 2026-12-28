@@ -63,12 +63,13 @@ class _Op:
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
                  "first", "lock", "ended", "late", "late_written", "service", "started", "ticket",
-                 "nested", "media")
+                 "nested", "media", "waits")
 
     def __init__(self, call_id, seq, kind, workflow, agent, issued, worker,
                  started=None, ticket=None) -> None:
         self.started = issued if started is None else started
         self.ticket = ticket
+        self.waits: Optional[Dict[str, float]] = None  # seconds waited, by cause (M8a)
         self.nested: Optional[str] = None             # the op whose code made this call
         self.media: Optional[List[Any]] = None        # the media parts sent with the turn (immutable objects)
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
@@ -732,7 +733,8 @@ class ProvenanceRecorder:
             "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
             "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json,
-            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
+            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time",
+            "permits_waited_json": json.dumps(op.waits) if op.waits else None}))
         args, kwargs = ((), {}) if inputs is None else (inputs["args"], inputs["kwargs"])
         if full:
             inputs_json = self._dump(rows, codec.encode({"args": list(args),
@@ -798,7 +800,8 @@ class ProvenanceRecorder:
             "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
             "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json, "state_json": state_json,
-            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time"}))
+            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time",
+            "permits_waited_json": json.dumps(op.waits) if op.waits else None}))
         if first is None and final is None:
             return rows                                  # a turn with no memory: no prompt to record
         first = first or {}

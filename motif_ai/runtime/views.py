@@ -101,8 +101,8 @@ def capture_of(run: Dict[str, Any]) -> str:
 # -- trace -------------------------------------------------------------------------------------
 def _spans(store: RunStore, run_id: str, op: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The op and what is known of its inside, as spans (seconds since the epoch).  The first is
-    the op itself.  Waiting before the start is the queue (``permits_waited_json`` is not
-    recorded yet, so waits for a permit and for an earlier call of the agent show as one)."""
+    the op itself.  Waiting before the start is the queue; ``attrs["waits"]`` says how much of it was a
+    provider permit, the agent's FIFO or a CPU permit (``permits_waited_json``), the rest being unattributed."""
     issued, started, ended = op.get("issued"), op.get("started"), op.get("ended")
     begin = started if started is not None else issued
     if begin is None:
@@ -115,7 +115,12 @@ def _spans(store: RunStore, run_id: str, op: Dict[str, Any]) -> List[Dict[str, A
                          "after_failure": bool(op.get("after_failure")),
                          "cpu_time_s": op.get("cpu_time_s"), "finished": ended is not None}),]
     if issued is not None and started is not None and started > issued:
-        spans.append(dict(base, name="queued", cat="wait", start=issued, end=started, attrs={}))
+        try:
+            waits = json.loads(op.get("permits_waited_json") or "null") or {}
+        except ValueError:
+            waits = {}
+        spans.append(dict(base, name="queued", cat="wait", start=issued, end=started,
+                          attrs={"waits": waits} if waits else {}))
     turn = _turn(store, run_id, op["op_id"]) if op["kind"] != "service" else None
     if turn:
         for request in _json(store, turn.get("model_json")) or []:

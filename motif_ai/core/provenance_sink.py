@@ -139,12 +139,14 @@ async def cpu_timed(coro, account: CpuAccount):
 class OpToken:
     """What the recorder returned for a turn, plus what the workflow needs at its end."""
 
-    __slots__ = ("sink", "inner", "cpu_start", "account", "call_id", "kind")
+    __slots__ = ("sink", "inner", "cpu_start", "account", "call_id", "kind", "waits", "waits_before")
 
     def __init__(self, sink, inner, cpu_start, account, call_id="", kind="") -> None:
         self.sink, self.inner, self.cpu_start, self.account = sink, inner, cpu_start, account
         self.call_id = call_id
         self.kind = kind
+        self.waits: Optional[WaitAccount] = None
+        self.waits_before: Optional[WaitAccount] = None
 
 
 def op_add_cpu(token: Optional[OpToken], seconds: float) -> None:
@@ -156,6 +158,44 @@ def op_add_cpu(token: Optional[OpToken], seconds: float) -> None:
         token.account.add(seconds)
     elif token.cpu_start is not None:
         token.cpu_start -= seconds
+
+
+# -- why an op waited (M8a) -----------------------------------------------------------------------
+class WaitAccount:
+    """Seconds one op spent waiting, by cause (``provider``: a permit of the model's endpoint, ``agent_fifo``:
+    an earlier call to the same agent, ``cpu``: a CPU permit).  Only a wait that really blocked is added, so
+    an uncontended permit costs nothing."""
+
+    __slots__ = ("seconds", "claimed", "_lock")
+
+    def __init__(self) -> None:
+        self.seconds: dict = {}
+        self.claimed = False
+        self._lock = threading.Lock()
+
+    def add(self, cause: str, seconds: float) -> None:
+        with self._lock:
+            self.seconds[cause] = self.seconds.get(cause, 0.0) + seconds
+
+    def as_dict(self) -> dict:
+        with self._lock:
+            return {k: round(v, 6) for k, v in self.seconds.items()}
+
+
+_waits: "contextvars.ContextVar[Optional[WaitAccount]]" = contextvars.ContextVar(
+    "motif_waits", default=None)
+
+
+def note_wait(cause: str, seconds: float) -> None:
+    """Add ``seconds`` of waiting for ``cause`` to the op this code runs for (or the one it is about to start:
+    a wait for the agent's turn comes before the op begins).  Does nothing outside the runtime."""
+    if _sink is None or seconds <= 0.0:
+        return
+    account = _waits.get()
+    if account is None:
+        account = WaitAccount()
+        _waits.set(account)
+    account.add(cause, seconds)
 
 
 # -- calls the runtime issues ahead of time (M4b 2b) --------------------------------------------
@@ -284,8 +324,15 @@ def op_begin(workflow: Any, kind: str, agent: str, call_id: str, parent_id: str 
         if inner is None:
             return None
         account = _cpu.get() if kind.endswith("async") else None   # async: counted by cpu_timed
-        return OpToken(sink, inner, time.thread_time() if kind in ("send", "service") else None,
-                       account, call_id, kind)
+        token = OpToken(sink, inner, time.thread_time() if kind in ("send", "service") else None,
+                        account, call_id, kind)
+        waiting = _waits.get()                  # waits before the op began belong to it; a nested op has its own
+        if waiting is None or waiting.claimed:
+            token.waits_before, waiting = waiting, WaitAccount()
+            _waits.set(waiting)
+        waiting.claimed = True
+        token.waits = waiting
+        return token
     except Exception:                           # noqa: BLE001
         _failed("begin")
         return None
@@ -364,6 +411,11 @@ def op_end(token: Optional[OpToken], workflow: Any, response: Any = None, prepar
             cpu = time.thread_time() - token.cpu_start
         else:
             cpu = None
+        if token.waits is not None:
+            seconds = token.waits.as_dict()
+            if seconds:
+                token.inner.waits = seconds
+            _waits.set(token.waits_before)      # the next op of this code starts clean
         token.sink.end_op(token.inner, workflow, response, prepared, call, error, cpu)
         if token.kind.startswith("stream"):     # a stream ends in the consumer's own context
             _last_done.set(token.call_id)

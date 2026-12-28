@@ -24,6 +24,8 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _replay(ns, app_args)
     if ns.command == "resume":
         return _resume(ns, app_args)
+    if ns.command == "profile":
+        return _profile(ns, app_args)
     if ns.command == "interrupts":
         return _interrupts(ns)
     if ns.command == "resources":
@@ -790,6 +792,71 @@ def _feedback(ns) -> int:
     else:
         print(f"saved {ns.key}" + (f" {score:g}" if score is not None else "") + f" on op {ops[0]['op_id']} of run {row['run_id']}")
     return 0
+
+
+def _profile(ns, app_args: List[str]) -> int:
+    """Run an application with cProfile and report where its time went, or report a recorded run."""
+    import uuid
+    from motif_ai.runtime import profiling
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run, open_all
+    if ns.top < 1:
+        raise CliError("--top must be at least 1")
+    if bool(ns.path) == bool(ns.run):
+        raise CliError("give an application PATH to run, or --run RUN to read a recorded run")
+    if ns.run and (app_args or ns.no_cprofile or ns.pstats or ns.parallelism or ns.config):
+        raise CliError("--run reads a record: arguments, --no-cprofile, --pstats, --config and --parallelism "
+                       "belong to running a PATH")
+    hot = None
+    if ns.path:
+        from motif_ai.runtime.launcher import LaunchError, run_application
+        mark = uuid.uuid4().hex
+        overrides = {"observability.tags": [f"motif.profile={mark}"]}
+        if ns.parallelism:
+            overrides["runtime.parallelism"] = ns.parallelism
+        spot = None if ns.no_cprofile else profiling.Hotspots(os.path.dirname(os.path.abspath(ns.path)))
+        try:
+            if spot is not None:
+                with spot:
+                    code = run_application(ns.path, app_args, config_file=ns.config, overrides=overrides,
+                                           print_level=ns.print_level)
+            else:
+                code = run_application(ns.path, app_args, config_file=ns.config, overrides=overrides,
+                                       print_level=ns.print_level)
+        except LaunchError as exc:
+            raise CliError(str(exc), exc.code) from None
+        run_id = None
+        for store in open_all():
+            try:
+                found = [r for r in store.list_runs(50) if _has_tags(r, {"motif.profile": mark})]
+            finally:
+                store.close()
+            if found:
+                run_id = found[0]["run_id"]
+                break
+        if run_id is None:
+            raise CliError(f"the application ended with status {code} and left no record to report (is the "
+                           "run store unavailable?)", 1)
+        if spot is not None:
+            hot = spot.summary(ns.top)
+            if ns.pstats:
+                spot.dump(ns.pstats)
+    else:
+        code = 0
+        run_id = ns.run
+    try:
+        store, row = find_run(run_id)
+    except (RunNotFound, AmbiguousRun) as exc:
+        raise CliError(str(exc)) from None
+    try:
+        report = profiling.breakdown(store, row["run_id"], ns.top)
+    finally:
+        store.close()
+    if ns.json:
+        _emit({"profile": report, "hotspots": hot, "application_exit": code if ns.path else None})
+    else:
+        print()
+        _write_lines(profiling.render(report, hot))
+    return code if ns.path else 0
 
 
 def _versions(ns) -> int:

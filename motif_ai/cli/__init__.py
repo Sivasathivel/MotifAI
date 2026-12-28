@@ -72,6 +72,27 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="runtime diagnostics on stderr: error, warn (default), info, or all "
                           "(adds debug detail)")
 
+    prof = sub.add_parser("profile", help="where the time of a run went (run it with cProfile, or read a recorded run)",
+                          usage=f"{PROG} profile (PATH | --run RUN) [--top N] [--json] [--no-cprofile] "
+                                "[--pstats FILE] [--config F] [--parallelism on|off] [-p LEVEL] [-- ARGS]",
+                          description="PATH runs the application under the runtime as a normal recorded run "
+                                      "(tagged motif.profile=ID) with cProfile on, then reports. cProfile slows "
+                                      "the code, so wall times of that run are inflated: --no-cprofile, or "
+                                      "--run RUN on a run recorded without it, gives timings. The report has the "
+                                      "wall clock, parallelism, the critical path, why ops waited (provider, "
+                                      "agent FIFO, CPU permits), a table by node, the slowest ops and the "
+                                      "hot spots.")
+    prof.add_argument("path", nargs="?", metavar="PATH")
+    prof.add_argument("--run", metavar="RUN", help="report a recorded run; no code is run")
+    prof.add_argument("--top", type=int, default=10, metavar="N")
+    prof.add_argument("--json", action="store_true")
+    prof.add_argument("--no-cprofile", action="store_true")
+    prof.add_argument("--pstats", metavar="FILE", help="write the cProfile data (owner-only) for pstats or snakeviz")
+    prof.add_argument("--config", metavar="FILE")
+    prof.add_argument("--parallelism", choices=("on", "off"))
+    prof.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
+                      default="warn", metavar="{info,all,warn,error}")
+
     rep = sub.add_parser("replay", help="run a recorded run again, every op answered from its record",
                          usage=f"{PROG} replay RUN [--from OP] [--live] [--set K=V ...] [--branch ID] "
                                "[--reuse T,...] [--rerun T,...] [--allow-effects T,...] "
@@ -422,7 +443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ns = parser.parse_args(argv)
     except SystemExit as exc:                          # argparse exits 2 on usage errors
         return exc.code if isinstance(exc.code, int) else 2
-    if app_args and ns.command not in ("run", "replay", "resume"):
+    if app_args and ns.command not in ("run", "replay", "resume", "profile"):
         print(f"{PROG}: arguments after -- are only valid for 'run', 'replay' and 'resume'", file=sys.stderr)
         return 2
     if not ns.command:
