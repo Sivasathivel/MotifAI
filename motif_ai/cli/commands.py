@@ -35,7 +35,7 @@ def dispatch(ns, app_args: List[str]) -> int:
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
                "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions,
-               "stats": _stats, "prompts": _prompts}.get(ns.command)
+               "stats": _stats, "prompts": _prompts, "eval": _eval}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -328,6 +328,8 @@ def _runs_list(ns) -> int:
             store.close()
     if wanted:
         rows = [r for r in rows if _has_tags(r, wanted)]
+    if ns.kind:
+        rows = [r for r in rows if (r.get("kind") or "run") == ns.kind]
     rows.sort(key=lambda r: r["started"], reverse=True)
     rows = rows[:ns.limit]
     if ns.json:
@@ -505,6 +507,107 @@ def _trace(ns) -> int:
             _write_lines(render(store, row, ns.workflow, ns.agent, ns.node, ns.session))
     finally:
         store.close()
+    return 0
+
+
+def _eval(ns) -> int:
+    from motif_ai.runtime import eval as ev
+    if ns.target == "capture":
+        return _eval_capture(ns)
+    if ns.target == "show":
+        return _eval_show(ns)
+    if ns.rest:
+        raise CliError(f"unexpected argument(s) {ns.rest}: eval takes one suite (or capture RUN, show RUN)")
+    if ns.max_cost is not None and (ns.max_cost <= 0 or ns.mode != "live"):
+        raise CliError("--max-cost needs --mode live and a positive amount")
+    from motif_ai.runtime.identity import uuid7
+    from motif_ai.runtime.redact import build_redactor
+    try:
+        suite = ev.load_suite(ns.target)
+        config = _configured()
+        redactor = build_redactor(config.redact_patterns)
+        model = ns.judge or suite.judge
+        judge = ev.llm_judge(model) if (model and ns.mode == "live") else None
+        eval_id = uuid7()
+        runner = ev.Runner(suite, ns.mode, prices=config.prices, judge=judge, redact=redactor.redact_text,
+                           max_cost=ns.max_cost, eval_id=eval_id)
+        started = time.time()
+        results = runner.run(ns.case)
+    except ev.EvalError as exc:
+        raise CliError(str(exc)) from None
+    app = ev.store_report(suite, ns.mode, results, eval_id, started)
+    if ns.junit:
+        try:
+            with open(ns.junit, "w", encoding="utf-8") as handle:
+                handle.write(ev.junit_xml(os.path.basename(ns.target.rstrip("/")) or "eval", results))
+        except OSError as exc:
+            raise CliError(f"cannot write {ns.junit}: {exc}", 5) from None
+    if ns.json:
+        _emit({"eval_run_id": eval_id if app else None, "mode": ns.mode, "summary": ev.summarize(results),
+               "cases": [r.to_dict() for r in results]})
+    else:
+        print(ev.report_text(results))
+        if app:
+            print(f"stored as eval run {eval_id}  ({PROG} eval show {eval_id[:12]})")
+        else:
+            print("not stored: no case reached a run")
+    if runner.unpriced_spend and ns.max_cost is not None:
+        print(f"{PROG}: warning: no price for {', '.join(runner.unpriced_spend)}: --max-cost could not count them",
+              file=sys.stderr)
+    return ev.exit_code_of(results)
+
+
+def _eval_capture(ns) -> int:
+    from motif_ai.runtime import eval as ev
+    if len(ns.rest) != 1:
+        raise CliError("eval capture takes one RUN")
+    store, row = _open(ns.rest[0])
+    try:
+        try:
+            text = ev.capture(store, row, ns.op, _configured().prices)
+        except ev.EvalError as exc:
+            raise CliError(str(exc)) from None
+    finally:
+        store.close()
+    if not ns.out:
+        sys.stdout.write(text)
+        return 0
+    try:
+        with open(ns.out, "x", encoding="utf-8") as handle:             # never overwrites
+            handle.write(text)
+    except FileExistsError:
+        raise CliError(f"{ns.out} exists; capture does not overwrite (choose another --out)") from None
+    except OSError as exc:
+        raise CliError(f"cannot write {ns.out}: {exc}", 5) from None
+    print(f"wrote {ns.out}: fill in the output expectation, then {PROG} eval {ns.out}")
+    return 0
+
+
+def _eval_show(ns) -> int:
+    if len(ns.rest) != 1:
+        raise CliError("eval show takes one RUN")
+    store, row = _open(ns.rest[0])
+    try:
+        if row.get("kind") != "eval":
+            raise CliError(f"run {row['run_id']} is not an eval run")
+        cases = store.eval_cases_of(row["run_id"])
+    finally:
+        store.close()
+    for c in cases:
+        try:
+            c["details"] = json.loads(c.pop("details_json") or "{}")
+        except ValueError:
+            c["details"] = {}
+    if ns.json:
+        _emit({"eval_run_id": row["run_id"], "status": row["status"], "cases": cases})
+        return 0
+    print(f"eval run {row['run_id']}  {row['status']}  {_fmt_time(row['started'])}")
+    for c in cases:
+        print(f"{c['status'].upper():7} {c['name']}  ({c['duration_s'] or 0:.2f}s)"
+              + (f"  run {c['case_run_id']}" if c["case_run_id"] else ""))
+        for check in c["details"].get("checks", []):
+            if not check["ok"]:
+                print(f"          - {check['name']}: {check['message']}")
     return 0
 
 

@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS runs(
   run_id TEXT PRIMARY KEY, application_id TEXT NOT NULL, started REAL NOT NULL, ended REAL,
   status TEXT NOT NULL, argv_redacted TEXT, code_hash TEXT, config_json TEXT, host_json TEXT,
   parent_run_id TEXT, branch_id TEXT, exit_code INTEGER, dropped INTEGER NOT NULL DEFAULT 0,
-  error_json TEXT, trace_id TEXT);
+  error_json TEXT, trace_id TEXT, kind TEXT);
 CREATE TABLE IF NOT EXISTS ops(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, seq INTEGER, kind TEXT, workflow_id TEXT,
   agent_id TEXT, node_id TEXT, state TEXT, issued REAL, started REAL, ended REAL,
@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS feedback(
   run_id TEXT NOT NULL, fid TEXT NOT NULL, op_id TEXT NOT NULL, key TEXT NOT NULL, score REAL,
   comment TEXT, ts REAL, source TEXT, PRIMARY KEY(run_id, fid));
 CREATE INDEX IF NOT EXISTS feedback_by_op ON feedback(run_id, op_id);
+CREATE TABLE IF NOT EXISTS eval_cases(
+  run_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, mode TEXT, case_run_id TEXT,
+  duration_s REAL, details_json TEXT, PRIMARY KEY(run_id, name));
 CREATE TABLE IF NOT EXISTS service_io(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, node_id TEXT, inputs TEXT,
   outputs TEXT, codec TEXT, PRIMARY KEY(run_id, op_id));
@@ -81,8 +84,8 @@ CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
-               "run_messages", "op_annotations", "feedback")
-SCHEMA_VERSION = 6
+               "run_messages", "op_annotations", "feedback", "eval_cases")
+SCHEMA_VERSION = 7
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
@@ -96,7 +99,7 @@ _OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "
 _PROVENANCE_ADDED_COLUMNS = {"reply_text": "TEXT", "written_json": "TEXT"}
 _JOB = "\0job"
 _RUNS_ADDED_COLUMNS = {"exit_code": "INTEGER", "dropped": "INTEGER NOT NULL DEFAULT 0",
-                       "error_json": "TEXT", "trace_id": "TEXT"}
+                       "error_json": "TEXT", "trace_id": "TEXT", "kind": "TEXT"}
 
 
 class RunNotFound(LookupError):
@@ -223,18 +226,18 @@ class RunStore:
     def begin_run(self, *, run_id: str, application_id: str, argv: Sequence[str],
                   code_hash: Optional[str], config: Dict[str, Any], host: Dict[str, Any],
                   parent_run_id: Optional[str] = None, branch_id: Optional[str] = None,
-                  trace_id: Optional[str] = None) -> None:
+                  trace_id: Optional[str] = None, kind: Optional[str] = None) -> None:
         host = dict(host, pid=os.getpid(), hostname=socket.gethostname(),
                     pid_start=procinfo.token(os.getpid()))
 
         def go():
             self._conn.execute(
                 "INSERT INTO runs(run_id, application_id, started, status, argv_redacted,"
-                " code_hash, config_json, host_json, parent_run_id, branch_id, trace_id)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " code_hash, config_json, host_json, parent_run_id, branch_id, trace_id, kind)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, application_id, time.time(), "starting", json.dumps(list(argv)),
                  code_hash, json.dumps(config), json.dumps(host), parent_run_id, branch_id,
-                 trace_id))
+                 trace_id, kind))
         self._guard("begin_run", go)
 
     def set_status(self, run_id: str, status: str) -> None:
@@ -318,6 +321,26 @@ class RunStore:
                     " VALUES (?,?,?,?,?,?,?,?)", (run_id, fid, op_id, key, score, comment, time.time(), source))
         self._guard("feedback", go)
         return fid
+
+    def add_eval_case(self, run_id: str, name: str, status: str, mode: Optional[str],
+                      case_run_id: Optional[str], duration_s: float, details: Dict[str, Any]) -> None:
+        """One case result of an eval run.  Created here when the store is older than schema 7."""
+        def go():
+            with self._conn:
+                for statement in _split(_DDL):
+                    if "eval_cases" in statement:
+                        self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO eval_cases(run_id, name, status, mode, case_run_id, duration_s,"
+                    " details_json) VALUES (?,?,?,?,?,?,?)",
+                    (run_id, name, status, mode, case_run_id, duration_s, json.dumps(details, default=str)))
+        self._guard("eval case", go)
+
+    def eval_cases_of(self, run_id: str) -> List[Dict[str, Any]]:
+        try:
+            return self._query("SELECT * FROM eval_cases WHERE run_id=? ORDER BY rowid", (run_id,))
+        except apsw.SQLError:
+            return []
 
     def feedback_of(self, run_id: str, op_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """The feedback of a run (of one op with ``op_id``), oldest first; empty for a store without the table."""

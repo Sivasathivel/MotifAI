@@ -173,6 +173,28 @@ def _build_parser() -> argparse.ArgumentParser:
     trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
                      help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
 
+    evl = sub.add_parser("eval", help="check what an application does: eval cases, recorded or live",
+                         usage=f"{PROG} eval SUITE [--mode recorded|live] [--case NAME] [--junit FILE] [--json] "
+                               f"[--max-cost USD] [--judge MODEL]\n       {PROG} eval capture RUN [--op ID] "
+                               f"[--out FILE]\n       {PROG} eval show RUN [--json]",
+                         description="A case names how to start a scenario (source: a recorded run; or entry and "
+                                     "args: a script) and what to expect (agents and tools in order, output, memory, "
+                                     "budgets). Recorded mode replays the source with every op answered from the "
+                                     "record (no model or tool call; the code may differ). Live mode runs the script "
+                                     "for real and costs what the models cost. Exit 0 when every case passed or was "
+                                     "skipped, 1 when one failed or errored.")
+    evl.add_argument("target", metavar="SUITE|capture|show")
+    evl.add_argument("rest", nargs="*", metavar="RUN")
+    evl.add_argument("--mode", choices=("recorded", "live"), default="recorded")
+    evl.add_argument("--case", action="append", default=[], metavar="NAME", help="only this case (repeatable)")
+    evl.add_argument("--junit", metavar="FILE", help="also write JUnit XML to FILE")
+    evl.add_argument("--max-cost", type=float, metavar="USD",
+                     help="live: skip the remaining cases once this much is spent (an estimate from recorded costs)")
+    evl.add_argument("--judge", metavar="MODEL", help="the model that scores rubrics (live; else [eval] judge)")
+    evl.add_argument("--op", action="append", default=[], metavar="ID", help="capture: only these ops (repeatable)")
+    evl.add_argument("--out", metavar="FILE", help="capture: write the case here (never overwrites)")
+    evl.add_argument("--json", action="store_true")
+
     sts = sub.add_parser("stats", help="turns, tokens, cost, time and feedback, grouped",
                          description="Totals over the recorded runs. Cost is an estimate from the prices given "
                                      "(requests recorded without one are priced from [prices] now, and counted "
@@ -333,6 +355,7 @@ def _build_parser() -> argparse.ArgumentParser:
     lst.add_argument("--tag", action="append", default=[], metavar="KEY=VALUE",
                      help="only runs with this tag (repeatable: all must match)")
     lst.add_argument("--session", metavar="ID", help="only runs with ops of this session")
+    lst.add_argument("--kind", choices=("run", "eval"), help="only runs of this kind (default all)")
     lst.add_argument("--limit", type=int, default=20)
     lst.add_argument("--json", action="store_true")
     show = runs_sub.add_parser("show", help="show one run")
