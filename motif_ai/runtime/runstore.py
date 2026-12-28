@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS run_messages(
 CREATE TABLE IF NOT EXISTS op_annotations(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
   PRIMARY KEY(run_id, op_id, key));
+CREATE TABLE IF NOT EXISTS feedback(
+  run_id TEXT NOT NULL, fid TEXT NOT NULL, op_id TEXT NOT NULL, key TEXT NOT NULL, score REAL,
+  comment TEXT, ts REAL, source TEXT, PRIMARY KEY(run_id, fid));
+CREATE INDEX IF NOT EXISTS feedback_by_op ON feedback(run_id, op_id);
 CREATE TABLE IF NOT EXISTS service_io(
   run_id TEXT NOT NULL, op_id TEXT NOT NULL, workflow_id TEXT, node_id TEXT, inputs TEXT,
   outputs TEXT, codec TEXT, PRIMARY KEY(run_id, op_id));
@@ -77,8 +81,8 @@ CREATE INDEX IF NOT EXISTS events_by_node ON events(run_id, workflow_id, node_id
 CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
-               "run_messages", "op_annotations")
-SCHEMA_VERSION = 5
+               "run_messages", "op_annotations", "feedback")
+SCHEMA_VERSION = 6
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
@@ -297,6 +301,34 @@ class RunStore:
             return None
         first = text.splitlines()[0]
         return json.dumps({"type": "NativeCrash", "message": first, "traceback": text})
+
+    def add_feedback(self, run_id: str, op_id: str, key: str, score: Optional[float],
+                     comment: Optional[str], source: str = "cli") -> str:
+        """Write one piece of feedback on an op of a finished run (``motif-ai feedback``).  The table is made
+        here when the store is older than schema 6, so an old store is migrated by its first feedback."""
+        fid = f"{time.time_ns():x}{os.urandom(3).hex()}"
+
+        def go():
+            with self._conn:
+                for statement in _split(_DDL):
+                    if "feedback" in statement:
+                        self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT INTO feedback(run_id, fid, op_id, key, score, comment, ts, source)"
+                    " VALUES (?,?,?,?,?,?,?,?)", (run_id, fid, op_id, key, score, comment, time.time(), source))
+        self._guard("feedback", go)
+        return fid
+
+    def feedback_of(self, run_id: str, op_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The feedback of a run (of one op with ``op_id``), oldest first; empty for a store without the table."""
+        sql, params = "SELECT * FROM feedback WHERE run_id=?", [run_id]
+        if op_id is not None:
+            sql += " AND op_id=?"
+            params.append(op_id)
+        try:
+            return self._query(sql + " ORDER BY ts, fid", params)
+        except apsw.SQLError:
+            return []
 
     def prune(self, keep: int) -> int:
         """Delete all but the newest ``keep`` finished runs (running ones are never pruned)."""

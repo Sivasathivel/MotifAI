@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 SCHEMA = 1
 KINDS = ("run.started", "run.finished", "op.issued", "op.started", "op.phase", "op.finished",
          "token", "tool.call", "tool.result", "state.stored", "interrupt.raised",
-         "interrupt.resolved", "guard.decision", "custom", "gap")
+         "interrupt.resolved", "guard.decision", "feedback", "custom", "gap")
 DEFAULT_BUFFER = 1000
 
 
@@ -265,6 +265,48 @@ def annotate(**values: Any) -> None:
     op_id = call.span_id if call is not None else current_service_op()    # an agent turn, else a service call
     if op_id:
         sink.annotate(op_id, values)
+
+
+MAX_COMMENT_CHARS = 2000
+
+
+def check_feedback(key: Any, score: Any, comment: Any) -> Any:
+    """Validate feedback (shared by ``motif_ai.feedback`` and ``motif-ai feedback``); returns the score as a float."""
+    if not isinstance(key, str) or not _KEY.fullmatch(key):
+        raise ValueError(f"feedback key {key!r}: use 1-64 letters, digits and _ . : -")
+    if score is not None:
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or score != score or abs(score) == float("inf"):
+            raise ValueError(f"feedback score {score!r} must be a finite number (a bool is not one: use 1 or 0)")
+        score = float(score)
+    if comment is not None and (not isinstance(comment, str) or len(comment) > MAX_COMMENT_CHARS):
+        raise ValueError(f"feedback comment must be text of at most {MAX_COMMENT_CHARS} characters")
+    if score is None and not comment:
+        raise ValueError("feedback needs a score or a comment")
+    return score
+
+
+def feedback(key: str, score: Optional[float] = None, comment: Optional[str] = None,
+             op: Optional[str] = None) -> None:
+    """Record how good an answer was, with the op it is about, under the runtime (ignored outside it)::
+
+        motif_ai.feedback("helpful", 1, comment="solved it")           # the turn or service call running now
+        motif_ai.feedback("helpful", 0, op="3f2a...")                  # an op of this run, by its id
+
+    ``key`` is 1-64 letters, digits and ``_ . : -``; ``score`` a finite number (use 1/0 for thumbs); a comment
+    up to 2000 characters, redacted like the rest of the record.  A wrong value is a ``ValueError`` at once;
+    feedback with no op to name (outside an op) is ignored; at most 1000 pieces per run are kept.  Read it with
+    ``motif-ai inspect`` and ``motif-ai stats``; feedback on a finished run: ``motif-ai feedback RUN OP``."""
+    score = check_feedback(key, score, comment)
+    sink = _sink_of_ops()
+    if sink is None or not hasattr(sink, "feedback"):
+        return
+    if op is None:
+        from motif_ai.core.observability import current_call
+        from motif_ai.core.provenance_sink import current_service_op
+        call = current_call()
+        op = call.span_id if call is not None else current_service_op()
+    if op:
+        sink.feedback(op, key, score, comment)
 
 
 def _sink_of_ops():

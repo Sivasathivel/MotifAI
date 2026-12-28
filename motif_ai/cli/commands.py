@@ -34,7 +34,7 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
-               "export": _export, "media": _media}.get(ns.command)
+               "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -317,7 +317,12 @@ def _runs_list(ns) -> int:
     rows: List[Dict[str, Any]] = []
     for store in open_all(ns.app):
         try:
-            rows.extend(store.list_runs())
+            if ns.session:
+                from motif_ai.runtime.sessions import runs_of_session
+                keep = set(runs_of_session(store, ns.session))
+                rows.extend(r for r in store.list_runs() if r["run_id"] in keep)
+            else:
+                rows.extend(store.list_runs())
         finally:
             store.close()
     if wanted:
@@ -490,9 +495,75 @@ def _trace(ns) -> int:
     try:
         render = {"text": views.trace_text, "chrome": views.trace_chrome,
                   "otlp": views.trace_otlp}[ns.format]
-        _write_lines(render(store, row, ns.workflow, ns.agent, ns.node))
+        _write_lines(render(store, row, ns.workflow, ns.agent, ns.node, ns.session))
     finally:
         store.close()
+    return 0
+
+
+def _feedback(ns) -> int:
+    from motif_ai.events import check_feedback
+    from motif_ai.runtime import inspection
+    try:
+        score = check_feedback(ns.key, ns.score, ns.comment)
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+    store, row = _open(ns.run)
+    try:
+        try:
+            ops = inspection.find_by_op(store, row["run_id"], ns.op)
+        except inspection.InspectError as exc:
+            raise CliError(str(exc)) from None
+        if len(ops) != 1:
+            raise CliError(f"op {ns.op!r} matches {len(ops)} ops of run {row['run_id']}; "
+                           "give one op id or a longer prefix")
+        fid = store.add_feedback(row["run_id"], ops[0]["op_id"], ns.key, score, ns.comment)
+        if not store.available:
+            raise CliError("the run store could not be written; the feedback was not saved", 5)
+    finally:
+        store.close()
+    payload = {"run_id": row["run_id"], "op_id": ops[0]["op_id"], "feedback": fid, "key": ns.key,
+               "score": score, "comment": ns.comment}
+    if ns.json:
+        _emit(payload)
+    else:
+        print(f"saved {ns.key}" + (f" {score:g}" if score is not None else "") + f" on op {ops[0]['op_id']} of run {row['run_id']}")
+    return 0
+
+
+def _sessions(ns) -> int:
+    from motif_ai.runtime.runstore import open_all
+    from motif_ai.runtime.sessions import list_sessions
+    if ns.limit < 1:
+        raise CliError("--limit must be at least 1")
+    found: List[Dict[str, Any]] = []
+    for store in open_all(ns.app):
+        try:
+            found.extend(list_sessions(store))
+        finally:
+            store.close()
+    if ns.session:
+        found = [e for e in found if e["session"] == ns.session]
+        if not found:
+            raise CliError(f"no session {ns.session!r} recorded")
+    found.sort(key=lambda e: e["last"], reverse=True)
+    found = found[:ns.limit]
+    if ns.json:
+        _emit({"sessions": found})
+        return 0
+    if not found:
+        print("no sessions recorded")
+        return 0
+    if not ns.session:
+        print(f"{'SESSION':40}  {'RUNS':>4}  {'TURNS':>5}  LAST")
+        for e in found:
+            print(f"{e['session'][:40]:40}  {len(e['runs']):>4}  {e['turns']:>5}  {_fmt_time(e['last'])}")
+        return 0
+    for e in found:
+        print(f"session {e['session']}: {len(e['runs'])} run(s), {e['turns']} turn(s)")
+        for r in e["runs"]:
+            note = f"  replay of {r['replay_of']}" if r["replay_of"] else ""
+            print(f"  {r['run_id']}  {_fmt_time(r['started'])}  {r['turns']} turn(s){note}")
     return 0
 
 

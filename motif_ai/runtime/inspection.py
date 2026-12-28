@@ -165,6 +165,9 @@ def build(store: RunStore, run_id: str, op: Dict[str, Any]) -> Dict[str, Any]:
                          (run_id, op_id))
     if notes:                                    # labels from motif_ai.annotate
         view["annotations"] = {n["key"]: _json(store, n["value"]) for n in notes}
+    given = store.feedback_of(run_id, op_id)
+    if given:
+        view["feedback"] = [{k: f[k] for k in ("key", "score", "comment", "ts", "source")} for f in given]
     if op["kind"] == "service":
         rows = store._query("SELECT * FROM service_io WHERE run_id=? AND op_id=?",
                             (run_id, op_id))
@@ -237,6 +240,9 @@ def render(view: Dict[str, Any], full: bool = False) -> Tuple[str, int]:
         cpu = view["cpu_time_s"]
         out.append(f"latency   {view['ended'] - view['started']:.3f}s"
                    + (f"   cpu {cpu:.3f}s" if cpu is not None else ""))
+    for f in view.get("feedback") or ():
+        out.append("feedback  " + f["key"] + ("" if f["score"] is None else f" {f['score']:g}")
+                   + (f"  {f['comment']!r}" if f["comment"] else "") + f"  ({f['source']})")
     if view.get("annotations"):
         out.append("labels    " + "  ".join(f"{k}={json.dumps(v)}" for k, v in view["annotations"].items()))
     turn = view.get("turn")

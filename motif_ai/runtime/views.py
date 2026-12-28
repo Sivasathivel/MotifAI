@@ -55,9 +55,14 @@ _ISSUE_ORDER = "COALESCE(issued, started, ended), seq, op_id"
 
 def iter_ops(store: RunStore, run_id: str, workflow: Optional[str] = None,
              agent: Optional[str] = None, node: Optional[str] = None,
-             order: str = _ISSUE_ORDER) -> Iterator[Dict[str, Any]]:
+             order: str = _ISSUE_ORDER, session: Optional[str] = None) -> Iterator[Dict[str, Any]]:
     where, params = _filters(run_id, workflow, agent, node)
-    return store.iter_query(f"SELECT * FROM ops WHERE {where} ORDER BY {order}", params)
+    rows = store.iter_query(f"SELECT * FROM ops WHERE {where} ORDER BY {order}", params)
+    if session is None:
+        return rows
+    from motif_ai.runtime.sessions import ops_of_session
+    keep = set(ops_of_session(store, run_id, session))
+    return (op for op in rows if op["op_id"] in keep)
 
 
 def _turn(store: RunStore, run_id: str, op_id: str) -> Optional[Dict[str, Any]]:
@@ -137,12 +142,12 @@ def _spans(store: RunStore, run_id: str, op: Dict[str, Any]) -> List[Dict[str, A
     return spans
 
 
-def trace_text(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None
+def trace_text(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None, session=None
                ) -> Iterator[str]:
     t0 = run["started"]
     yield (f"run {run['run_id']}  {run['status']}  started "
            f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t0))}")
-    for op in iter_ops(store, run["run_id"], workflow, agent, node):
+    for op in iter_ops(store, run["run_id"], workflow, agent, node, session=session):
         spans = _spans(store, run["run_id"], op)
         top = spans[0]
         error = _error_type(store, op)
@@ -157,7 +162,7 @@ def trace_text(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, 
                    f"{span['end'] - span['start']:.3f}s")
 
 
-def trace_chrome(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None
+def trace_chrome(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None, session=None
                  ) -> Iterator[str]:
     """Chrome trace-event JSON (opens in Perfetto), written as it is read."""
     t0 = run["started"]
@@ -165,7 +170,7 @@ def trace_chrome(store: RunStore, run: Dict[str, Any], workflow=None, agent=None
     tids: Dict[Tuple[int, str], int] = {}
     yield '{"displayTimeUnit":"ms","traceEvents":[\n'
     first = True
-    for op in iter_ops(store, run["run_id"], workflow, agent, node):
+    for op in iter_ops(store, run["run_id"], workflow, agent, node, session=session):
         for span in _spans(store, run["run_id"], op):
             wf = span["workflow"] or "-"
             pid = pids.setdefault(wf, len(pids) + 1)
@@ -203,7 +208,7 @@ def _otlp_value(value: Any) -> Dict[str, Any]:
     return {"stringValue": str(value)}
 
 
-def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None
+def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, node=None, session=None
                ) -> Iterator[str]:
     """OTLP/JSON spans: one root span for the run, a span per op under it, model requests and
     tool calls under their op.  Trace id: the run's own (the OTel trace of the run, FR-OBS-01)."""
@@ -232,7 +237,7 @@ def trace_otlp(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, 
     end = run.get("ended") or run["started"]
     yield span(root, None, f"run {run['application_id']}", run["started"], end,
                {"motif.run.status": run["status"]})
-    for op in iter_ops(store, run_id, workflow, agent, node):
+    for op in iter_ops(store, run_id, workflow, agent, node, session=session):
         spans = _spans(store, run_id, op)
         op_span = _hex_id(run_id, op["op_id"], size=16)
         for index, item in enumerate(spans):

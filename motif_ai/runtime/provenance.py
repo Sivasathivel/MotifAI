@@ -26,6 +26,7 @@ import importlib
 import itertools
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,6 +46,7 @@ from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 log = logging.getLogger("motif_ai.runtime.provenance")
 OBJECTIVE_CHARS = 200
 MAX_NOTES = 20
+MAX_FEEDBACK = 1000
 
 STATE_CAP = 64 * 1024            # FR-OBS-05: snapshot size cap (bytes of JSON)
 LOSSY_CHARS = 2000               # an object that is not JSON is stored as its repr, this long
@@ -111,6 +113,7 @@ class ProvenanceRecorder:
         self._objective_fn: Any = None                  # loaded on first use, on the writer thread
         self._objective_failed = False
         self._notes: Dict[str, int] = {}                # annotations written per op
+        self._feedback_count = 0
         self._notes_lock = threading.Lock()
         self.cost_usd = 0.0                              # estimated, from the prices there are
         self.unpriced: Dict[str, int] = {}               # model -> requests with tokens and no price
@@ -475,6 +478,29 @@ class ProvenanceRecorder:
                                         "value": json.dumps(redact(value), default=str)})
                     for key, value in take.items()]
         self.store.enqueue_job(job)
+
+    def feedback(self, op_id: str, key: str, score: Optional[float], comment: Optional[str]) -> None:
+        """Feedback from ``motif_ai.feedback`` on an op of this run: written with the run (comment redacted),
+        and published as a ``feedback`` event.  At most ``MAX_FEEDBACK`` pieces per run; more are dropped."""
+        run_id = self.run_id
+        with self._notes_lock:
+            if self._feedback_count >= MAX_FEEDBACK:
+                over = True
+            else:
+                over = False
+                self._feedback_count += 1
+        if over:
+            log.warning("feedback: a run keeps at most %d pieces; the rest are dropped", MAX_FEEDBACK)
+            return
+        redact = self.redactor.redact
+        ts = time.time()
+        fid = f"{time.time_ns():x}{os.urandom(3).hex()}"
+
+        def job():
+            return [("feedback", {"run_id": run_id, "fid": fid, "op_id": op_id, "key": key, "score": score,
+                                  "comment": redact(comment) if comment else None, "ts": ts, "source": "code"})]
+        self.store.enqueue_job(job)
+        _events.publish("feedback", data={"key": key, "score": score}, **(self.identity(op_id) or {"op_id": op_id}))
 
     def _objective(self, user_input: Optional[str], written: Any, full: bool) -> Optional[Dict[str, Any]]:
         """What the turn was for: the user's own words (not the prompt the SDK builds around them), cut, with

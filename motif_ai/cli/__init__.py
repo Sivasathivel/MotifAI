@@ -166,8 +166,28 @@ def _build_parser() -> argparse.ArgumentParser:
 
     trc = sub.add_parser("trace", help="timeline of the ops of a run")
     scoped(trc)
+    trc.add_argument("--session", metavar="ID", help="only the ops of this session (see `sessions`)")
     trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
                      help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
+
+    fbk = sub.add_parser("feedback", help="record feedback on an op of a finished run",
+                         description="Feedback on how good an answer was: a score, a comment or both, kept with "
+                                     "the run (code can do the same with motif_ai.feedback).")
+    fbk.add_argument("run", metavar="RUN")
+    fbk.add_argument("op", metavar="OP", help="an op id or a unique prefix of it")
+    fbk.add_argument("--key", default="rating", metavar="NAME", help="what is rated (default rating)")
+    fbk.add_argument("--score", type=float, metavar="N", help="a number (1/0 for thumbs up/down)")
+    fbk.add_argument("--comment", metavar="TEXT")
+    fbk.add_argument("--json", action="store_true")
+
+    ses = sub.add_parser("sessions", help="conversations across runs, replays marked",
+                         description="A session is the conversation an agent turn belongs to (or the label "
+                                     "`session` given with motif_ai.annotate). A replay or resume is a run of the "
+                                     "same session and is marked `replay of RUN`.")
+    ses.add_argument("--app", metavar="APPLICATION_ID")
+    ses.add_argument("--session", metavar="ID", help="only this session, with each run")
+    ses.add_argument("--limit", type=int, default=20)
+    ses.add_argument("--json", action="store_true")
 
     med = sub.add_parser("media", help="write the media of one call of a run to a folder",
                          description="The pictures, documents, sound or video a call was sent and made, as the run "
@@ -290,6 +310,7 @@ def _build_parser() -> argparse.ArgumentParser:
     lst.add_argument("--app", metavar="APPLICATION_ID")
     lst.add_argument("--tag", action="append", default=[], metavar="KEY=VALUE",
                      help="only runs with this tag (repeatable: all must match)")
+    lst.add_argument("--session", metavar="ID", help="only runs with ops of this session")
     lst.add_argument("--limit", type=int, default=20)
     lst.add_argument("--json", action="store_true")
     show = runs_sub.add_parser("show", help="show one run")
