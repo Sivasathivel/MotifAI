@@ -4,9 +4,9 @@ Every HTTP model API describes the same things: a system prompt, ordered turns o
 assistant, and in a turn text, tool calls and tool results.  What differs is the *spelling*.  This module
 holds the part that is the same, once, so a format only writes its spelling:
 
-* ``TextPart`` / ``ToolUsePart`` / ``ToolResultPart``: the three things a turn can hold today.  Tool
-  arguments are an object here (a format that wants a JSON string dumps it).  Parts for images and
-  documents are added here (M7b-6), without changing the base class of a format.
+* ``TextPart`` / ``ToolUsePart`` / ``ToolResultPart`` / ``MediaPart`` (``media.py``: pictures, documents, sound,
+  video): what a turn can hold.  Tool
+  arguments are an object here (a format that wants a JSON string dumps it).
 * ``Turn.state``: what a provider handed back with an assistant reply and wants sent back unchanged
   (Anthropic's signed ``thinking`` blocks, OpenAI's encrypted reasoning items, Gemini's thought
   signatures).  It is opaque: the SDK carries it, never reads it.
@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
 from motif_ai.core.exceptions import LLMError
+from motif_ai.core.providers.media import MediaPart
 
 
 @dataclass
@@ -40,7 +41,7 @@ class ToolResultPart:
     content: str
 
 
-Part = Union[TextPart, ToolUsePart, ToolResultPart]
+Part = Union[TextPart, ToolUsePart, ToolResultPart, MediaPart]
 
 
 @dataclass
@@ -85,12 +86,13 @@ def conversation_from_wire(messages: List[Dict[str, Any]], *, start_with_user: b
             add("user", [ToolResultPart(m.get("tool_call_id", ""), _text(content))])
         elif role == "assistant":
             parts: List[Part] = [TextPart(_text(content))] if content else []
+            parts.extend(m.get("parts") or [])
             for call in m.get("tool_calls") or []:
                 parts.append(ToolUsePart(call["id"], call["function"]["name"],
                                          json.loads(call["function"]["arguments"] or "{}")))
             add("assistant", parts, m.get("provider_state") or [])
-        elif content:
-            add("user", [TextPart(_text(content))])
+        elif content or m.get("parts"):
+            add("user", ([TextPart(_text(content))] if content else []) + list(m.get("parts") or []))
     if not turns:
         raise LLMError("the conversation has no user message; a model API needs at least one")
     if start_with_user and turns[0].role != "user":

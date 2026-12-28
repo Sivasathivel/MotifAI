@@ -21,6 +21,7 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured, sse_events
+from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _meta
 
 _REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
@@ -43,18 +44,45 @@ def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _text_block(role: str, text: str) -> Dict[str, Any]:
+    return {"type": "output_text" if role == "assistant" else "input_text", "text": text}
+
+
 class OpenAIResponses(Provider):
     name = "openai-responses"
     carries_state = True
     #: stream event types that carry a server-side failure
     error_events = ("response.failed", "error")
 
+    # -- media: input_image and input_file items; a model's own media is not sent back ---------------------
+
+    def encode_image(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        if part.file_id:
+            return {"type": "input_image", "file_id": part.file_id}
+        return {"type": "input_image", "image_url": part.url or part.data_url()}
+
+    def encode_document(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        if part.file_id:
+            return {"type": "input_file", "file_id": part.file_id}
+        if part.url:
+            return {"type": "input_file", "file_url": part.url}
+        return {"type": "input_file", "filename": part.name or "document", "file_data": part.data_url()}
+
+    def with_media(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The messages with each ``parts`` list folded into ``content``."""
+        return [{**{k: v for k, v in m.items() if k != "parts"}, "content": self.message_content(m, _text_block)}
+                if m.get("parts") else m for m in messages]
+
     def url(self, llm: Any) -> str:
         return f"{llm.endpoint}/v1/responses"
 
     def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"model": llm.model, "input": _items(messages)}
+        payload: Dict[str, Any] = {"model": llm.model, "input": _items(self.with_media(messages))}
         extra = {k: v for k, v in kwargs.items() if not k.startswith("_")}
         for chat_name in ("max_tokens", "max_completion_tokens"):
             if chat_name in extra:
@@ -83,6 +111,7 @@ class OpenAIResponses(Provider):
         text: List[str] = []
         calls: List[Any] = []
         state: List[Any] = []
+        images: List[Any] = []
         for item in body.get("output") or []:
             kind = item.get("type")
             if kind == "reasoning":
@@ -93,6 +122,8 @@ class OpenAIResponses(Provider):
                         text.append(part.get("text") or "")
                     elif part.get("type") == "refusal":
                         text.append(part.get("refusal") or "")
+            elif kind == "image_generation_call" and item.get("result"):      # a picture the model drew
+                images.append(decode_media(item["result"], None, kind=ImagePart))
             elif kind == "function_call":
                 calls.append(ToolCallRequest(tool_call_id=item["call_id"], tool_name=item["name"],
                                              arguments=json.loads(item.get("arguments") or "{}")))
@@ -106,7 +137,7 @@ class OpenAIResponses(Provider):
         return Reply(text="".join(text), tool_calls=calls, finish_reason=reason,
                      prompt_tokens=int(usage.get("input_tokens") or 0),
                      completion_tokens=int(usage.get("output_tokens") or 0),
-                     meta=_meta(self.name, llm, body, headers), state=state)
+                     meta=_meta(self.name, llm, body, headers), state=state, parts=images)
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[str, None, StreamEnd]:

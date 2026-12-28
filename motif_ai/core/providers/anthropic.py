@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
 from motif_ai.core.providers.structured import native_schema, state_as_object, state_as_text
@@ -96,7 +97,36 @@ class AnthropicMessages(WireFormat):
                 blocks.append({"type": "tool_use", "id": part.id, "name": part.name, "input": part.input})
             elif isinstance(part, ToolResultPart):
                 blocks.append({"type": "tool_result", "tool_use_id": part.id, "content": part.content})
+            elif isinstance(part, MediaPart):
+                block = self.encode_media(part, turn.role)
+                if block is not None:
+                    blocks.append(block)
         return {"role": turn.role, "content": blocks}
+
+    # -- media: image and document blocks (no audio or video); a model's own media is not sent back ---------
+
+    def _source(self, part: Any) -> Dict[str, Any]:
+        if part.file_id:
+            raise LLMError("a file id needs Anthropic's Files API (a beta with its own header, not in this "
+                           "format yet); send the bytes or an address")
+        if part.url:
+            return {"type": "url", "url": part.url}
+        return {"type": "base64", "media_type": part.mime_type, "data": part.b64()}
+
+    def encode_image(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        return {"type": "image", "source": self._source(part)} if role == "user" else None
+
+    def encode_document(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        if part.data is not None and (part.mime_type or "").startswith("text/"):
+            source = {"type": "text", "media_type": "text/plain", "data": part.data.decode("utf-8", "replace")}
+        else:
+            source = self._source(part)
+        block: Dict[str, Any] = {"type": "document", "source": source}
+        if part.name:
+            block["title"] = part.name
+        return block
 
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}

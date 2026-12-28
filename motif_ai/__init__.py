@@ -44,6 +44,15 @@ from motif_ai.core.providers import (
     provider_names,
     register_provider,
 )
+from motif_ai.core.providers.media import (
+    AudioPart,
+    DocumentPart,
+    ImagePart,
+    MediaLimits,
+    MediaPart,
+    VideoPart,
+    set_media_limits,
+)
 from motif_ai.core.exceptions import (
     MotifError,
     PoisonTurnError,
@@ -161,6 +170,14 @@ __all__ = [
     "get_provider",
     "provider_names",
     "register_provider",
+    # Media in messages (images, documents, sound, video; in and out)
+    "MediaPart",
+    "ImagePart",
+    "DocumentPart",
+    "AudioPart",
+    "VideoPart",
+    "MediaLimits",
+    "set_media_limits",
     "IsolationUnavailableError",
     "AgentNotFoundError",
     "AgentQueueTimeoutError",

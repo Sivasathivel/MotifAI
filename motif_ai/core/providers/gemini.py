@@ -52,6 +52,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.media import MediaPart, decode_media
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
 from motif_ai.core.providers.structured import inline_refs, state_as_object, state_as_text
@@ -149,6 +150,8 @@ class Gemini(WireFormat):
         for part in turn.parts:
             if isinstance(part, TextPart):
                 parts.append({"text": part.text})
+            elif isinstance(part, MediaPart):
+                parts.append(self.encode_media(part, turn.role))
             elif isinstance(part, ToolUsePart):
                 call: Dict[str, Any] = {"name": part.name, "args": part.input}
                 if not part.id.startswith(DERIVED_ID):
@@ -164,6 +167,20 @@ class Gemini(WireFormat):
                     reply["id"] = part.id
                 parts.append({"functionResponse": reply})
         return {"role": "user" if turn.role == "user" else "model", "parts": parts}
+
+    # -- media: inlineData for bytes, fileData for an address; every kind (the model decides what it takes) --
+
+    def _media(self, part: Any, role: str) -> Dict[str, Any]:
+        if part.file_id:
+            raise LLMError("Gemini takes media as bytes or as the address (uri) its Files API gave; "
+                           "pass the uri with from_url")
+        if not part.mime_type:
+            raise LLMError("Gemini needs the mime_type of a media part (pass mime_type=)")
+        if part.url:
+            return {"fileData": {"mimeType": part.mime_type, "fileUri": part.url}}
+        return {"inlineData": {"mimeType": part.mime_type, "data": part.b64()}}
+
+    encode_image = encode_document = encode_audio = encode_video = _media
 
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         return {"name": tool.name, "description": tool.description,
@@ -215,6 +232,15 @@ class Gemini(WireFormat):
 
     # -- reply -----------------------------------------------------------------------------------
 
+    @staticmethod
+    def _made(part: Dict[str, Any]) -> MediaPart:
+        """A media part the model made: ``inlineData`` (bytes) or ``fileData`` (an address)."""
+        if "inlineData" in part:
+            blob = part["inlineData"] or {}
+            return decode_media(blob.get("data") or "", blob.get("mimeType"))
+        ref = part["fileData"] or {}
+        return MediaPart.from_url(ref.get("fileUri") or "", ref.get("mimeType"))
+
     def decode(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         from motif_ai.core.llm import ToolCallRequest
         if body.get("error"):
@@ -245,10 +271,13 @@ class Gemini(WireFormat):
         other: Dict[str, int] = {}
         forced: Optional[Dict[str, Any]] = None
         thoughts = 0
+        made: List[Any] = []
         for part in parts:
             call = part.get("functionCall")
             if part.get("thought"):
                 thoughts += 1
+            elif "inlineData" in part or "fileData" in part:           # media the model made
+                made.append(self._made(part))
             elif "text" in part:
                 text.append(part.get("text") or "")
             elif call:
@@ -277,7 +306,8 @@ class Gemini(WireFormat):
             meta["ignored_parts"] = other
         signed = forced is None and any("thoughtSignature" in p for p in parts)
         return Reply(text=joined, tool_calls=calls, finish_reason=reason, prompt_tokens=prompt,
-                     completion_tokens=completion, meta=meta, state=list(parts) if signed else [])
+                     completion_tokens=completion, meta=meta, state=list(parts) if signed else [],
+                     parts=made)
 
     def decode_event(self, llm: Any, event: Dict[str, Any], state: StreamState) -> Optional[str]:
         end = state.end

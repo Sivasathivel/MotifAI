@@ -8,7 +8,9 @@ import json
 from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 
 from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.exceptions import LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, current_structured)
+from motif_ai.core.providers.media import AudioPart, decode_media
 
 
 def _response_format() -> Optional[Dict[str, Any]]:
@@ -25,8 +27,48 @@ class OpenAIChat(Provider):
     def url(self, llm: Any) -> str:
         return f"{llm.endpoint}/v1/chat/completions"
 
+    # -- media: image_url, file and input_audio content parts; a model's own media is not sent back --------
+
+    _AUDIO_FORMATS = {"audio/wav": "wav", "audio/mpeg": "mp3"}
+
+    def encode_image(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        if part.file_id:
+            raise LLMError("Chat Completions takes an image as bytes or an address, not a file id "
+                           "(the Responses format takes file ids)")
+        return {"type": "image_url", "image_url": {"url": part.url or part.data_url()}}
+
+    def encode_document(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        if part.file_id:
+            return {"type": "file", "file": {"file_id": part.file_id}}
+        if part.url:
+            raise LLMError("Chat Completions takes a document as bytes or a file id, not an address")
+        return {"type": "file", "file": {"filename": part.name or "document", "file_data": part.data_url()}}
+
+    def encode_audio(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        fmt = self._AUDIO_FORMATS.get(part.mime_type or "")
+        if part.data is None or fmt is None:
+            raise LLMError("Chat Completions takes audio as wav or mp3 bytes")
+        return {"type": "input_audio", "input_audio": {"data": part.b64(), "format": fmt}}
+
+    def with_media(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The messages with each ``parts`` list folded into ``content``."""
+        out = []
+        for m in messages:
+            if m.get("parts"):
+                m = {**{k: v for k, v in m.items() if k != "parts"},
+                     "content": self.message_content(m, lambda role, text: {"type": "text", "text": text})}
+            out.append(m)
+        return out
+
     def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
+        messages = self.with_media(messages)
         if stream:
             payload: Dict[str, Any] = {"model": llm.model, "messages": messages, "stream": True,
                                        **kwargs}
@@ -58,6 +100,11 @@ class OpenAIChat(Provider):
                 ToolCallRequest(tool_call_id=tc["id"], tool_name=tc["function"]["name"],
                                 arguments=json.loads(tc["function"]["arguments"]))
                 for tc in msg.get("tool_calls", [])]
+        audio = msg.get("audio")
+        if isinstance(audio, dict) and audio.get("data"):          # a spoken reply: the sound and its words
+            reply.parts = [decode_media(audio["data"], None, kind=AudioPart)]
+            if msg.get("content") is None:
+                reply.text = audio.get("transcript") or ""
         elif msg.get("content") is None:
             reply.text = None                                  # type: ignore[assignment]
         return reply

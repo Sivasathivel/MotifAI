@@ -61,6 +61,8 @@ class Reply:
     #: What the provider wants sent back unchanged with the next request of the same tool loop
     #: (signed thinking blocks, encrypted reasoning items).  Opaque: carried, never read.
     state: List[Any] = field(default_factory=list)
+    #: Media the model made (``media.MediaPart``): pictures, sound...  Empty for a text reply.
+    parts: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -115,6 +117,33 @@ class Provider:
 
     def url(self, llm: Any) -> str:
         raise NotImplementedError
+
+    # -- media (M7b-6a) --------------------------------------------------------------------------------
+
+    def encode_media(self, part: Any, role: str = "user") -> Optional[Dict[str, Any]]:
+        """The wire block of a media part (``media.MediaPart``), by its kind: ``encode_image``,
+        ``encode_document``, ``encode_audio`` or ``encode_video``.  A provider whose format has no such
+        block does not define it, and the request is refused with a clear error; a provider that must not
+        send a part back (a model's own media in a later turn) returns ``None`` and the part is left out.
+        To teach a provider a kind, subclass it and define the method."""
+        encoder = getattr(self, f"encode_{part.kind}", None)
+        if encoder is None:
+            raise LLMError(f"the {self.name!r} wire format has no {part.kind} input (a subclass of the provider "
+                           f"can add encode_{part.kind})")
+        return encoder(part, role)
+
+    def message_content(self, message: Dict[str, Any], text_block: Any) -> Any:
+        """``content`` of a wire message that has media (``parts``): a list of blocks, the text first
+        (``text_block(role, text)`` makes its block), then each part as ``encode_media`` says.  A message without
+        media keeps its plain ``content``."""
+        parts = message.get("parts")
+        if not parts:
+            return message.get("content")
+        role = message.get("role", "user")
+        media = [b for b in (self.encode_media(part, role) for part in parts) if b is not None]
+        if not media:                                       # all left out (a model's own media in history)
+            return message.get("content")
+        return ([text_block(role, message["content"])] if message.get("content") else []) + media
 
     def default_endpoint(self) -> Optional[str]:
         """The address ``LLM`` uses when none is given (a provider with one well-known host says it)."""

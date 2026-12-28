@@ -57,6 +57,7 @@ from motif_ai.core.providers.aws import AwsCredentials, find_region, sign_v4
 from motif_ai.core.providers.awscreds import AwsCredentialChain
 from motif_ai.core.providers.credentials import CredentialSource
 from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured, header_value
+from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
 from motif_ai.core.providers.eventstream import EventStreamError, decode_events
@@ -192,7 +193,48 @@ class BedrockConverse(WireFormat):
                 blocks.append({"toolUse": {"toolUseId": part.id, "name": part.name, "input": part.input}})
             elif isinstance(part, ToolResultPart):
                 blocks.append({"toolResult": {"toolUseId": part.id, "content": [{"text": part.content}]}})
+            elif isinstance(part, MediaPart):
+                block = self.encode_media(part, turn.role)
+                if block is not None:
+                    blocks.append(block)
         return {"role": turn.role, "content": blocks}
+
+    # -- media: image, document and video blocks (no audio); a model's own media is not sent back -----------
+
+    _IMAGE = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
+    _DOCUMENT = {"application/pdf": "pdf", "text/csv": "csv", "application/msword": "doc",
+                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+                 "application/vnd.ms-excel": "xls",
+                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+                 "text/html": "html", "text/plain": "txt", "text/markdown": "md"}
+    _VIDEO = {"video/x-matroska": "mkv", "video/quicktime": "mov", "video/mp4": "mp4", "video/webm": "webm",
+              "video/x-flv": "flv", "video/mpeg": "mpeg", "video/x-ms-wmv": "wmv", "video/3gpp": "three_gp"}
+
+    def _media_block(self, key: str, formats: Dict[str, str], part: Any, extra: Dict[str, Any]) -> Dict[str, Any]:
+        if part.file_id:
+            raise LLMError("Converse takes media as bytes or an s3:// address, not a file id")
+        fmt = formats.get(part.mime_type or "")
+        if fmt is None:
+            raise LLMError(f"Converse takes this kind of media as {', '.join(formats)}; got {part.mime_type!r}")
+        if part.url:
+            if not part.url.startswith("s3://"):
+                raise LLMError("Converse reads media from s3:// addresses only (or send the bytes)")
+            source: Dict[str, Any] = {"s3Location": {"uri": part.url}}
+        else:
+            source = {"bytes": part.b64()}
+        return {key: {"format": fmt, "source": source, **extra}}
+
+    def encode_image(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        return self._media_block("image", self._IMAGE, part, {}) if role == "user" else None
+
+    def encode_document(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        if role != "user":
+            return None
+        stem = re.sub(r"[^A-Za-z0-9 \-()\[\]]", " ", (part.name or "document").rsplit(".", 1)[0]).strip()
+        return self._media_block("document", self._DOCUMENT, part, {"name": re.sub(r" +", " ", stem) or "document"})
+
+    def encode_video(self, part: Any, role: str) -> Optional[Dict[str, Any]]:
+        return self._media_block("video", self._VIDEO, part, {}) if role == "user" else None
 
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         spec: Dict[str, Any] = {"name": tool.name, "inputSchema": {"json": tool.input_schema}}

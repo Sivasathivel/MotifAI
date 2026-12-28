@@ -69,6 +69,9 @@ class Message:
     #: results (signed thinking blocks, encrypted reasoning).  Opaque; only a provider that carries it
     #: sends it.  Not part of equality.
     provider_state: Optional[List[Any]] = field(default=None, compare=False)
+    #: Pictures, documents, sound and video that go with ``content`` (or, on a reply, that the model made):
+    #: :class:`~motif_ai.core.providers.media.MediaPart` objects, the same for every provider.
+    parts: Optional[List[Any]] = None
 
 
 def _with_state_block(text: str) -> str:
@@ -85,10 +88,13 @@ class ReplyText(str):
     """The text of a reply, with the ``meta`` of the answer.  A plain ``str`` in every other way."""
 
     meta: Dict[str, Any]
+    parts: Optional[List[Any]]
 
-    def __new__(cls, text: str, meta: Optional[Dict[str, Any]] = None) -> "ReplyText":
+    def __new__(cls, text: str, meta: Optional[Dict[str, Any]] = None,
+                parts: Optional[List[Any]] = None) -> "ReplyText":
         obj = super().__new__(cls, text)
         obj.meta = meta or {}
+        obj.parts = parts or None
         return obj
 
 
@@ -104,7 +110,18 @@ def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
             for c in message.tool_calls]
     if message.tool_call_id:
         sent["tool_call_id"] = message.tool_call_id
+    if message.parts:
+        sent["parts"] = list(message.parts)
     return sent
+
+
+def _wire_all(messages: List[Message], keep_state: bool = False) -> List[Dict[str, Any]]:
+    """The wire form of a conversation; the limits of media that concern the whole request are checked here."""
+    wired = [_wire(m, keep_state) for m in messages]
+    if any("parts" in w for w in wired):
+        from motif_ai.core.providers.media import check_request_media, parts_of
+        check_request_media(parts_of(wired))
+    return wired
 
 
 @dataclass
@@ -134,6 +151,8 @@ class ToolCallMessage:
     content: str = ""
     meta: Optional[Dict[str, Any]] = field(default=None, compare=False)
     provider_state: Optional[List[Any]] = field(default=None, compare=False)
+    #: media the model made along with the tool request (see ``Message.parts``)
+    parts: Optional[List[Any]] = field(default=None, compare=False)
 
 
 class LLM:
@@ -418,10 +437,10 @@ class LLM:
         if reply.tool_calls:
             return ToolCallMessage(role="assistant", tool_calls=reply.tool_calls,
                                    content=reply.text or "", meta=meta,
-                                   provider_state=reply.state or None)
+                                   provider_state=reply.state or None, parts=reply.parts or None)
         if reply.text is None:
             return None                                   # type: ignore[return-value]
-        return ReplyText(_with_state_block(reply.text), meta)
+        return ReplyText(_with_state_block(reply.text), meta, reply.parts)
 
     def generate(
         self,
@@ -442,7 +461,7 @@ class LLM:
                 "LLM.generate() requires 'endpoint' to be set. "
                 "Use CustomLLM for callable-based models with no HTTP endpoint."
             )
-        messages = [_wire(m, self.provider.carries_state) for m in (context or [])]
+        messages = _wire_all(list(context or []), self.provider.carries_state)
         messages.append({"role": "user", "content": prompt})
         return self._post(messages, **kwargs)
 
@@ -462,7 +481,7 @@ class LLM:
             yield self.generate(prompt, context=context, **kwargs)
             return
 
-        messages = [_wire(m, self.provider.carries_state) for m in (context or [])]
+        messages = _wire_all(list(context or []), self.provider.carries_state)
         messages.append({"role": "user", "content": prompt})
         yield from self._stream_messages(messages, **kwargs)
 
@@ -482,7 +501,7 @@ class LLM:
             yield self.chat(messages, **kwargs).content or ""
             return
         yield from self._stream_messages(
-            [_wire(m, self.provider.carries_state) for m in messages], **kwargs)
+            _wire_all(messages, self.provider.carries_state), **kwargs)
 
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
@@ -606,11 +625,12 @@ class LLM:
             prompt_parts = [m.content for m in messages if m.role in ("system", "user") and m.content]
             prompt = "\n".join(prompt_parts)
             return Message(role="assistant", content=self.generate(prompt, context=messages, **kwargs))
-        payload_messages = [_wire(m, self.provider.carries_state) for m in messages]
+        payload_messages = _wire_all(messages, self.provider.carries_state)
         result = self._post(payload_messages, tools=tools, **kwargs)
         if isinstance(result, ToolCallMessage):
             return result
-        return Message(role="assistant", content=result, meta=getattr(result, "meta", None) or None)
+        return Message(role="assistant", content=result, meta=getattr(result, "meta", None) or None,
+                       parts=getattr(result, "parts", None))
 
     async def chat_async(
         self,
