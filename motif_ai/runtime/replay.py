@@ -35,6 +35,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from motif_ai.core.llm import Message
+from motif_ai.core.providers.media import MediaPart, marker_suffix, media_key as _media_key, media_key_of as _media_key_of
 from motif_ai.core.replay_hook import LIVE, Live, supersede
 from motif_ai.runtime import codec
 from motif_ai.runtime.inspection import _json, _text
@@ -611,7 +612,11 @@ class Replayer:
         turn = (store._query("SELECT phases_json, reply_text FROM turn_provenance WHERE "
                              "run_id=? AND op_id=?", (run_id, op_id)) or [{}])[0]
         phases = _json(store, turn.get("phases_json")) or {}
-        row["input"] = row["input_norm"] = row["input_show"] = phases.get("input")
+        row["input"] = row["input_show"] = phases.get("input")
+        row["input_norm"] = phases.get("input")
+        if phases.get("media_digest") and phases.get("input") is not None:
+            row["input_norm"] = phases["input"] + _media_key_of(phases["media_digest"])
+        row["parts"] = phases.get("media_out")
         row["reply"] = _text(store, turn.get("reply_text"))
         row["store_seq"] = phases.get("store_seq")
         return row
@@ -673,11 +678,15 @@ class Replayer:
                                 workflow_id, who, expected={"op_id": op_id}) from None
         raise exc
 
-    def answer(self, workflow, kind: str, agent_name: str, user_input: str):
-        """The reply to a call to an agent: a ``Message``, a raised error, or ``Live``."""
-        redacted = self._text(user_input)
+    def answer(self, workflow, kind: str, agent_name: str, user_input: str, parts=None):
+        """The reply to a call to an agent: a ``Message``, a raised error, or ``Live``.  ``parts``: the
+        media the call was made with; the record holds the input as the turn stored it (the words and a
+        marker per part) and a digest of the media, and both must match."""
+        marked = user_input + marker_suffix(parts)
+        redacted = self._text(marked)
         taken, live = self._take(kind, workflow, agent_name,
-                                 {"input_norm": redacted, "input_show": redacted}, user_input)
+                                 {"input_norm": redacted + _media_key(parts), "input_show": redacted},
+                                 user_input)
         if live is not None:
             return live
         op_id, state, row = taken
@@ -686,13 +695,37 @@ class Replayer:
                            agent_name, op_id)
             self._raise_recorded(row, workflow.workflow_id, agent_name, op_id)
         self._unmasked(row.get("reply"), workflow.workflow_id, agent_name, op_id)
-        message = Message(role="assistant", content=row.get("reply"), call_id=op_id)
+        message = Message(role="assistant", content=row.get("reply"), call_id=op_id,
+                          parts=self._recorded_parts(row, workflow.workflow_id, agent_name, op_id))
         if self.feeds_history:                # the agent's own history, for the live part to read
             agent = workflow._get_agent_state(agent_name)
             if agent.memory is None:
-                agent.history.append(Message(role="user", content=user_input))
+                agent.history.append(Message(role="user", content=marked))
                 agent.record_response(message, 0.0, 0.0)
         return message
+
+    def _recorded_parts(self, row: Dict[str, Any], workflow_id: str, agent: str, op_id: str):
+        """The media the model made in a recorded reply, given back whole; a reply whose media the run did
+        not keep (``runs.media=drop`` or over the cap) cannot be replayed exactly, and the replay stops."""
+        records = row.get("parts")
+        if not records:
+            return None
+        out = []
+        for record in records:
+            if record.get("stored") is not True:
+                raise self._diverge(
+                    "the recorded reply holds media the run did not keep "
+                    f"({record.get('stored')}: set runs.media=store and runs.media_cap_mb to keep it), so it "
+                    "cannot be replayed exactly", workflow_id, agent, expected={"op_id": op_id})
+            data = record.get("data")
+            if data is None and record.get("ref"):
+                try:
+                    data = self.store.read_media(record["ref"])
+                except OSError as exc:
+                    raise self._diverge(f"the recorded media cannot be read ({exc})", workflow_id, agent,
+                                        expected={"op_id": op_id}) from None
+            out.append(MediaPart.from_record({**record, "data": data}))
+        return out
 
     def service(self, workflow, kind: str, node, args: tuple, kwargs: dict) -> Any:
         encoded = self._value(codec.encode({"args": list(args), "kwargs": dict(kwargs)}))
@@ -963,6 +996,11 @@ class Resumer(Replayer):
         else:
             row["input"] = row["input_norm"] = row["input_show"] = issue["in"]
             row["reply"] = (outcome.get("out") or {}).get("text")
+            made = (outcome.get("out") or {}).get("parts")
+            row["parts"] = None
+            if made:
+                decoded = codec.decode(made) if isinstance(made, (dict, list)) else None
+                row["parts"] = [dict(r, stored=r.get("stored", True)) for r in decoded or []]
         return row
 
     def finish(self, status: str, exit_code: int) -> Optional[Dict[str, Any]]:

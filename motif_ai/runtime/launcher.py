@@ -732,7 +732,8 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
     recorder = None
     if store.available:
         journal = _open_journal(store, identity.run_id, config, identity.application_id)
-        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, journal)
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, journal,
+                                     media=config.media, media_cap=config.media_cap_mb << 20)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
@@ -1095,7 +1096,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     guard = None if allow_network else rp.NetworkGuard(replayer.blocked)
     recorder = None
     if replayer.plan.wanted and store.available:       # the live part is a run: record it
-        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture)
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture,
+                                     media=config.media, media_cap=config.media_cap_mb << 20)
 
     def went_live(info) -> None:
         if guard is not None:                          # models and tools are called from here on
@@ -1257,7 +1259,8 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
                      {"app": identity.application_id, "parent": source["run_id"]})
     recorder = None
     if store.available:
-        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, out)
+        recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, out,
+                                     media=config.media, media_cap=config.media_cap_mb << 20)
     log.info("resuming run %s as %s: %d call(s) finished, %d to run", source["run_id"],
              identity.run_id, sum(1 for e in journal.ops if e["outcome"]),
              sum(1 for e in journal.ops if not e["outcome"]))

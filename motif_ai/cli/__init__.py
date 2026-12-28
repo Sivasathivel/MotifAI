@@ -166,6 +166,14 @@ def _build_parser() -> argparse.ArgumentParser:
     trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
                      help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
 
+    med = sub.add_parser("media", help="write the media of one call of a run to a folder",
+                         description="The pictures, documents, sound or video a call was sent and made, as the run "
+                                     "kept them (runs.media=store). The folder is made if missing and nothing in it "
+                                     "is overwritten. Parts the run did not keep are listed with why.")
+    med.add_argument("run", metavar="RUN")
+    med.add_argument("call", metavar="CALL", help="the op id of the call (or its start)")
+    med.add_argument("--out", required=True, metavar="DIR")
+
     grp = sub.add_parser("graph", help="the ops of a run and what each came after")
     grp.add_argument("run", metavar="RUN")
     grp.add_argument("--format", choices=("mermaid", "dot", "json"), default="mermaid")

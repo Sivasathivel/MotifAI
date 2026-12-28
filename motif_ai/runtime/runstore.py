@@ -84,6 +84,7 @@ BLOB_GRACE_S = 600.0       # an unreferenced blob younger than this may belong t
 WRITE_ATTEMPTS = 2
 DISABLE_AFTER = 5          # consecutive failed batches before the store stops recording
 BLOB_PREFIX = "blob:sha256:"
+MEDIA_PREFIX = "media:sha256:"     # the bytes of a picture, a sound...: a file named by its hash, kept with the run
 _OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "TEXT"}
 _PROVENANCE_ADDED_COLUMNS = {"reply_text": "TEXT", "written_json": "TEXT"}
 _JOB = "\0job"
@@ -490,6 +491,39 @@ class RunStore:
         self._guard("run blob", lambda: self._conn.execute(
             "INSERT OR IGNORE INTO run_blobs(run_id, sha256) VALUES (?,?)", (run_id, digest)))
         return ref
+
+    def put_media(self, data: bytes) -> str:
+        """Store bytes (a media part) as a file named by their hash (once, whatever its users); returns
+        ``media:sha256:<hash>``.  The caller records that the run uses it (``run_blobs``)."""
+        digest = hashlib.sha256(data).hexdigest()
+        dest = os.path.join(self.blob_dir, digest)
+        if not os.path.exists(dest):
+            os.makedirs(self.blob_dir, mode=0o700, exist_ok=True)
+            tmp = f"{dest}.{os.getpid()}.{threading.get_ident()}.tmp"
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        return MEDIA_PREFIX + digest
+
+    def read_media(self, ref: str) -> bytes:
+        """The bytes a media reference stands for.  Raises ``OSError`` for a file that is gone or whose
+        content is not what its name says."""
+        digest = ref[len(MEDIA_PREFIX):] if isinstance(ref, str) and ref.startswith(MEDIA_PREFIX) else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise OSError(f"bad media reference {ref!r}")
+        with open(os.path.join(self.blob_dir, digest), "rb") as handle:
+            data = handle.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise OSError("a stored media file does not match its hash")
+        return data
 
     def read_blob(self, ref: str) -> str:
         """The text a blob reference stands for; a value that is not a reference is returned

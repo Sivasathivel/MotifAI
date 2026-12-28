@@ -18,7 +18,9 @@ import gzip
 import hashlib
 import itertools
 import json
+import mimetypes
 import os
+import re
 import sys
 import tempfile
 import time
@@ -121,6 +123,10 @@ def _spans(store: RunStore, run_id: str, op: Dict[str, Any]) -> List[Dict[str, A
                                      ("model", "attempt", "status", "prompt_tokens",
                                       "completion_tokens", "finish_reason", "ttft_s")}))
         phases = _json(store, turn.get("phases_json")) or {}
+        sent, made = phases.get("media_in") or [], phases.get("media_out") or []
+        if sent or made:                       # what went in and came out as media, never the bytes
+            spans[0]["attrs"]["media_in"] = len(sent)
+            spans[0]["attrs"]["media_out"] = len(made)
         for tool in phases.get("tools") or []:
             at = tool.get("started")
             if at is None:
@@ -141,9 +147,11 @@ def trace_text(store: RunStore, run: Dict[str, Any], workflow=None, agent=None, 
         top = spans[0]
         error = _error_type(store, op)
         note = "" if top["attrs"]["finished"] else "  (not finished)"
+        media = top["attrs"].get("media_in") or top["attrs"].get("media_out")
         yield (f"+{top['start'] - t0:9.3f}s  {op['kind']:<8} {op.get('workflow_id') or '-'}:"
                f"{_who(op)}  {op['state']}  {top['end'] - top['start']:.3f}s  "
-               f"op:{op['op_id']}" + (f"  {error}" if error else "") + note)
+               f"op:{op['op_id']}" + (f"  {error}" if error else "") + note
+               + (f"  media:{top['attrs']['media_in']}in/{top['attrs']['media_out']}out" if media else ""))
         for span in spans[1:]:
             yield (f"  +{span['start'] - t0:9.3f}s  {span['cat']:<6} {span['name']}  "
                    f"{span['end'] - span['start']:.3f}s")
@@ -675,3 +683,48 @@ def export_run(store: RunStore, run: Dict[str, Any], dest: Optional[str], *,
         handle.flush()
     return {"run_id": run_id, "counts": counts, "sha256": end["sha256"], **stats,
             "path": target}
+
+
+# -- media ---------------------------------------------------------------------------------------
+def _file_name(index: int, direction: str, record: Dict[str, Any]) -> str:
+    """A name for a stored media file that cannot leave its folder: the position, the direction, the
+    start of the hash and an extension from the type; the recorded name only as a cleaned suffix."""
+    ext = mimetypes.guess_extension(record.get("mime_type") or "") or ".bin"
+    stem = os.path.splitext(os.path.basename(str(record.get("name") or "")))[0]
+    label = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)[:60].strip("._")
+    return f"{index:02d}-{direction}-{(record.get('sha256') or 'x')[:12]}" + (f"-{label}" if label else "") + ext
+
+
+def export_media(store: RunStore, run: Dict[str, Any], call: str, out_dir: str) -> List[Dict[str, Any]]:
+    """Write the media a turn was sent and made into ``out_dir`` (made if missing; nothing is overwritten).
+    Returns one entry per part: ``direction``, ``file`` (or ``None``) and why not (``stored``)."""
+    ops = [o for o in iter_ops(store, run["run_id"]) if o["op_id"] == call or o["op_id"].startswith(call)]
+    if len(ops) != 1:
+        raise ViewError(f"no single op of this run starts with {call!r}" if not ops else
+                        f"{call!r} matches {len(ops)} ops; give more of its id")
+    turn = _turn(store, run["run_id"], ops[0]["op_id"])
+    phases = _json(store, turn.get("phases_json")) if turn else None
+    if not phases or not (phases.get("media_in") or phases.get("media_out")):
+        raise ViewError("this op has no recorded media")
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    listed: List[Dict[str, Any]] = []
+    for direction, key in (("in", "media_in"), ("out", "media_out")):
+        for index, record in enumerate(phases.get(key) or []):
+            entry: Dict[str, Any] = {"direction": direction, "kind": record.get("kind"),
+                                     "mime_type": record.get("mime_type"), "stored": record.get("stored"),
+                                     "file": None}
+            if record.get("url"):
+                entry["url"] = record["url"]
+            if record.get("ref"):
+                path = os.path.join(out_dir, _file_name(index, direction, record))
+                try:
+                    data = store.read_media(record["ref"])
+                    with open(path, "xb") as handle:
+                        handle.write(data)
+                    entry["file"] = path
+                except FileExistsError:
+                    raise ViewError(f"{path} exists; use an empty folder") from None
+                except OSError as exc:
+                    entry["stored"] = f"unreadable: {exc}"
+            listed.append(entry)
+    return listed

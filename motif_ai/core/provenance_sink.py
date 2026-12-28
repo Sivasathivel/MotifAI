@@ -304,6 +304,16 @@ def op_prepared(token: Optional[OpToken], prepared: Any) -> None:
         _failed("prepared")
 
 
+def op_media(token: Optional[OpToken], media: Any) -> None:
+    """The media parts sent with the turn (before its input is reported)."""
+    if token is None or not media:
+        return
+    try:
+        token.sink.op_media(token.inner, media)
+    except Exception:                           # noqa: BLE001
+        _failed("media")
+
+
 def op_input(token: Optional[OpToken], user_input: str) -> None:
     """The input of a turn that has no memory (a turn with memory reports it in ``op_prepared``)."""
     if token is None:

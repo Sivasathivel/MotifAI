@@ -59,6 +59,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
     "runs.keep": ("int", 1, "MOTIF_AI_RUNS_KEEP"),
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
+    "runs.media": ("enum", ("store", "drop"), "MOTIF_AI_RUNS_MEDIA"),
+    "runs.media_cap_mb": ("int", 0, "MOTIF_AI_RUNS_MEDIA_CAP_MB"),
     "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
     "runs.nondeterminism_cap": ("int", 1, "MOTIF_AI_RUNS_NONDETERMINISM_CAP"),
     "guardrails.prompt": ("guards", "prompt", None),
@@ -109,6 +111,8 @@ class Config:
     redact_patterns: Tuple[str, ...] = ()
     runs_keep: int = 100
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
+    media: str = "store"                   # store: keep the bytes of media (exact replay); drop: kind, size and hash only
+    media_cap_mb: int = 256                # media bytes one run may keep; beyond it media is recorded as dropped
     journal_fsync: str = "never"           # never: survives the process; op: survives the machine
     nondeterminism_cap: int = 15000        # recorded clock/random/uuid calls per run (FR-RSM-04)
     gr_prompt: Tuple[str, ...] = ()        # guardrails declared for the whole application
@@ -177,6 +181,7 @@ class Config:
                               "redact_patterns": list(self.redact_patterns)},
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
                      "journal": self.journal, "fsync": self.journal_fsync,
+                     "media": self.media, "media_cap_mb": self.media_cap_mb,
                      "nondeterminism_cap": self.nondeterminism_cap},
             "guardrails": self.guardrails_spec(),
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
@@ -205,6 +210,7 @@ _FIELD_OF_KEY = {
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "observability.events": "events",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
+    "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
     "runs.nondeterminism_cap": "nondeterminism_cap",
     "guardrails.prompt": "gr_prompt", "guardrails.input_guardrails": "gr_input",
     "guardrails.output_guardrails": "gr_output", "guardrails.tool_guardrails": "gr_tool",

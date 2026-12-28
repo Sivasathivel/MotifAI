@@ -34,7 +34,7 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _inspect(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
-               "export": _export}.get(ns.command)
+               "export": _export, "media": _media}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -474,6 +474,22 @@ def _trace(ns) -> int:
         _write_lines(render(store, row, ns.workflow, ns.agent, ns.node))
     finally:
         store.close()
+    return 0
+
+
+def _media(ns) -> int:
+    from motif_ai.runtime import views
+    store, row = _open(ns.run)
+    try:
+        try:
+            listed = views.export_media(store, row, ns.call, ns.out)
+        except views.ViewError as exc:
+            raise CliError(str(exc)) from None
+        except OSError as exc:
+            raise CliError(f"cannot write the media: {exc}", 5) from None
+    finally:
+        store.close()
+    _emit({"run_id": row["run_id"], "call": ns.call, "media": listed})
     return 0
 
 

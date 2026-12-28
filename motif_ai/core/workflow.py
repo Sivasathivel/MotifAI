@@ -90,7 +90,7 @@ from motif_ai.core.exceptions import (
     WorkflowError,
 )
 from motif_ai.core.provenance_sink import (
-    CpuAccount, cpu_timed, current_sink, mark_returned, op_begin, op_end, op_input, op_prepared,
+    CpuAccount, cpu_timed, current_sink, mark_returned, op_begin, op_end, op_input, op_media, op_prepared,
     op_state_stored, store_opened)
 from motif_ai.core.observability import (
     bind_call,
@@ -183,6 +183,11 @@ def _streams(state: "AgentState") -> bool:
     """Whether an agent's reply is read as it is written (its model can stream and the agent is
     not ``buffered``); otherwise a stream is one send whose whole reply is yielded at once."""
     return state.agent.can_stream and state.agent.response_mode != "buffered"
+
+
+def _with(media: Optional[List[Any]]) -> Dict[str, Any]:
+    """The keyword a replayer is given when a call has media (a replayer written before media is not)."""
+    return {"parts": media} if media else {}
 
 
 def _unanswer(state: "AgentState", user_input: str) -> None:
@@ -710,7 +715,7 @@ class Workflow:
         with agent_turn(self._get_agent_state(agent_name).fifo):
             replayer = current_replayer()
             if replayer is not None:             # a replay: answered from the record, or live
-                answer = replayer.answer(self, "send", agent_name, user_input)
+                answer = replayer.answer(self, "send", agent_name, user_input, **_with(media))
                 if not isinstance(answer, Live):
                     return answer
                 user_input = answer.user_input
@@ -732,6 +737,7 @@ class Workflow:
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
         op = op_begin(self, "send", agent_name, span_id, _parent_span_id)
+        op_media(op, media)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -952,7 +958,7 @@ class Workflow:
         async with agent_turn_async(self._get_agent_state(agent_name).fifo):
             replayer = current_replayer()
             if replayer is not None:             # a replay: answered from the record, or live
-                answer = replayer.answer(self, "send_async", agent_name, user_input)
+                answer = replayer.answer(self, "send_async", agent_name, user_input, **_with(media))
                 if not isinstance(answer, Live):
                     return answer
                 user_input = answer.user_input
@@ -972,6 +978,7 @@ class Workflow:
         span_id = new_span_id()
         call = bind_call(self._observability, self.trace_id, span_id)
         op = op_begin(self, "send_async", agent_name, span_id, _parent_span_id)
+        op_media(op, media)
 
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
@@ -1191,7 +1198,7 @@ class Workflow:
         if replayer is not None:                     # a replay: answered from the record, or live
             # an agent that cannot stream (or is buffered) answers a stream with a send
             kind = "stream" if self._streams(state) else "send"
-            answer = replayer.answer(self, kind, agent_name, user_input)
+            answer = replayer.answer(self, kind, agent_name, user_input, **_with(media))
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
@@ -1235,6 +1242,7 @@ class Workflow:
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
         op = op_begin(self, "stream", agent_name, span_id, _parent_span_id)
+        op_media(op, media)
         if _held:
             context.run(mark_inside)        # calls made by this turn are nested in it
         done = object()
@@ -1310,7 +1318,7 @@ class Workflow:
         replayer = current_replayer()
         if replayer is not None:                     # a replay: answered from the record, or live
             kind = "stream_async" if self._streams(state) else "send_async"
-            answer = replayer.answer(self, kind, agent_name, user_input)
+            answer = replayer.answer(self, kind, agent_name, user_input, **_with(media))
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
@@ -1356,6 +1364,7 @@ class Workflow:
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
         op = op_begin(self, "stream_async", agent_name, span_id, _parent_span_id)
+        op_media(op, media)
         if _held:
             context.run(mark_inside)        # calls made by this turn are nested in it
         loop = asyncio.get_running_loop()

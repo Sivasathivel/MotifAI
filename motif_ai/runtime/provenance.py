@@ -37,6 +37,7 @@ from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.replay_hook import take_superseded
 from motif_ai.runtime import codec, nondet
 from motif_ai.runtime.redact import SafeRedactor
+from motif_ai.core.providers.media import media_key as _media_key, parts_digest
 from motif_ai.runtime.runstore import BLOB_LIMIT, RunStore
 
 log = logging.getLogger("motif_ai.runtime.provenance")
@@ -44,6 +45,7 @@ log = logging.getLogger("motif_ai.runtime.provenance")
 STATE_CAP = 64 * 1024            # FR-OBS-05: snapshot size cap (bytes of JSON)
 LOSSY_CHARS = 2000               # an object that is not JSON is stored as its repr, this long
 CAPTURE_MODES = ("full", "refs")
+
 
 
 def _note(value: Any) -> str:
@@ -55,13 +57,14 @@ class _Op:
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
                  "first", "lock", "ended", "late", "late_written", "service", "started", "ticket",
-                 "nested")
+                 "nested", "media")
 
     def __init__(self, call_id, seq, kind, workflow, agent, issued, worker,
                  started=None, ticket=None) -> None:
         self.started = issued if started is None else started
         self.ticket = ticket
         self.nested: Optional[str] = None             # the op whose code made this call
+        self.media: Optional[List[Any]] = None        # the media parts sent with the turn (immutable objects)
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
         self.call_id, self.seq = call_id, seq
         self.kind = "service" if self.service else kind
@@ -77,13 +80,20 @@ class _Op:
 
 class ProvenanceRecorder:
     def __init__(self, store: RunStore, run_id: str, redactor: SafeRedactor,
-                 capture: str = "full", journal: Any = None) -> None:
+                 capture: str = "full", journal: Any = None, media: str = "store",
+                 media_cap: int = 256 << 20) -> None:
         if capture not in CAPTURE_MODES:
             raise ValueError(f"capture must be one of {CAPTURE_MODES}")
+        if media not in ("store", "drop"):
+            raise ValueError("media must be 'store' or 'drop'")
         self.store = store
         self.run_id = run_id
         self.redactor = redactor
         self.capture = capture
+        self.media = media                               # store: keep the bytes of media; drop: summaries only
+        self.media_cap = media_cap                       # bytes of media one run keeps
+        self.media_bytes = 0                             # writer thread only
+        self.media_dropped = 0
         self.journal = journal                           # FR-RSM-02: written on the caller's thread
         self.errors = 0
         self.snapshots_skipped = 0
@@ -117,6 +127,8 @@ class ProvenanceRecorder:
                 "dropped": self.store.dropped, "degraded": self.store.degraded,
                 "failed_records": self.store.failed_jobs, "recorder_errors": self.errors,
                 "in_flight_at_end": len(self._open),
+                "media": {"mode": self.media, "stored_bytes": self.media_bytes,
+                          "not_stored": self.media_dropped},
                 "complete": not (self.store.dropped or self.store.degraded
                                  or self.store.failed_jobs or self.errors)}
 
@@ -262,14 +274,19 @@ class ProvenanceRecorder:
             "store_seq": getattr(prepared, "store_seq", 0),
         }
         if self.journal is not None:
-            self._journal_issue(op, prepared.user_input)
+            self._journal_issue(op, prepared.user_input + _media_key(op.media))
+
+    def op_media(self, op: _Op, media: List[Any]) -> None:
+        """The media sent with the turn: kept by reference (the parts are immutable) and written when the turn
+        ends, on the writer thread.  Called before the turn's input, so the journal can tell it apart."""
+        op.media = list(media)
 
     def op_input(self, op: _Op, user_input: str) -> None:
         """A turn without memory: its input is all there is to take (no prompt, no notes)."""
         if op.first is None:
             op.first = {"user_input": user_input}
             if self.journal is not None:
-                self._journal_issue(op, user_input)
+                self._journal_issue(op, user_input + _media_key(op.media))
 
     def _memory_ends(self) -> Dict[str, int]:
         """Where each store stood at the end of the run (a live replay that starts after the last
@@ -317,8 +334,12 @@ class ProvenanceRecorder:
             elif op.service:
                 self.journal.outcome(op.call_id, "completed", out=codec.encode(response))
             else:
-                self.journal.outcome(op.call_id, "completed",
-                                     out={"text": getattr(response, "content", None)})
+                out: Dict[str, Any] = {"text": getattr(response, "content", None)}
+                made = getattr(response, "parts", None)
+                if made:                                  # media the model made, whole (or what was kept of it)
+                    out["parts"] = codec.encode([p.to_record() for p in made]) if self.media == "store" \
+                        else [dict(p.summary(), stored="dropped") for p in made]
+                self.journal.outcome(op.call_id, "completed", out=out)
         except Exception:                               # noqa: BLE001
             self.errors += 1
 
@@ -347,6 +368,8 @@ class ProvenanceRecorder:
                      "recall_prompt": prepared.system_prompt if prepared.recalls else None}
         events = tuple(op.events)
         reply = getattr(response, "content", None)       # the visible reply, without the block
+        media = (op.media, getattr(response, "parts", None)) if (op.media or getattr(response, "parts", None)) \
+            else None
         written = self._take_written(prepared)
         failure = None if error is None else (type(error).__name__, str(error),
                                               codec.error_record(error) if text else None)
@@ -366,7 +389,7 @@ class ProvenanceRecorder:
                 written = op.late_written or written
             self.store.enqueue_job(lambda: self._end_rows(
                 run_id, op, started, ended, text, state_text, usage, first, final, events,
-                failure, cpu, reply, written))
+                failure, cpu, reply, written, media))
         self._open.pop(op.call_id, None)
 
     def state_stored(self, call_id: str, usable: bool, recalled: bool, prompt_tokens: int,
@@ -592,8 +615,38 @@ class ProvenanceRecorder:
             "codec": codec.CODEC}))
         return rows
 
+    def _media_records(self, rows: List[tuple], parts: List[Any], full: bool, whole: bool) -> List[Dict[str, Any]]:
+        """What the record holds of media parts: each part's summary and, where the run keeps the bytes,
+        the reference to the file that holds them (``stored``: ``true``, or why not).  ``whole`` also keeps a
+        url or file id as it is (a reply's, which a replay must give back)."""
+        out: List[Dict[str, Any]] = []
+        for part in parts:
+            record = part.summary()
+            if whole:
+                record.update(url=part.url, file_id=part.file_id)
+            if part.data is None:
+                record["stored"] = True                      # nothing to keep: it is an address
+            elif not full or self.media == "drop":
+                record["stored"] = "dropped"
+            elif self.media_bytes + len(part.data) > self.media_cap:
+                record["stored"] = "over_cap"
+            else:
+                try:
+                    ref = self.store.put_media(part.data)
+                except OSError as exc:
+                    self.store.failed_jobs += 1
+                    record["stored"] = f"failed: {type(exc).__name__}"
+                else:
+                    rows.append(("run_blobs", {"run_id": self.run_id, "sha256": ref.rsplit(":", 1)[1]}))
+                    self.media_bytes += len(part.data)
+                    record.update(stored=True, ref=ref)
+            if record["stored"] is not True:
+                self.media_dropped += 1
+            out.append(record)
+        return out
+
     def _end_rows(self, run_id, op, started, ended, text, state_text, usage, first, final,
-                  events, failure, cpu, reply=None, written=None) -> List[tuple]:
+                  events, failure, cpu, reply=None, written=None, media=None) -> List[tuple]:
         rows: List[tuple] = []
         error_json = None
         if failure is not None:
@@ -631,6 +684,13 @@ class ProvenanceRecorder:
                   "recall_system_prompt": final.get("recall_prompt") if full else None,
                   "input": first.get("user_input") if full else None,
                   "store_seq": first.get("store_seq")}
+        if media is not None:
+            sent, made = media
+            if sent:                                       # what went in, and a digest a replay matches on
+                phases["media_in"] = self._media_records(rows, sent, full, False)
+                phases["media_digest"] = parts_digest(sent)
+            if made:                                       # what the model made: a replay gives it back
+                phases["media_out"] = self._media_records(rows, made, full, True)
         rows.append(("turn_provenance", {
             "run_id": run_id, "op_id": op.call_id, "workflow_id": op.workflow,
             "agent_id": op.agent, "conversation_id": final.get("conversation_id")

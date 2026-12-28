@@ -5,10 +5,12 @@ plain mode and ``motif-ai run`` keep ``None``, and each entry point pays one rea
 
 The replayer contract (``motif_ai.runtime.replay.Replayer`` implements it):
 
-``answer(workflow, kind, agent_name, user_input) -> Message | Live``
+``answer(workflow, kind, agent_name, user_input[, parts=...]) -> Message | Live``
     A call to an agent (``send``, ``send_async``, ``stream`` or ``stream_async``) was made;
     return the recorded reply, raise the recorded error, or return :class:`Live` when this and
     the calls after it run for real (a live replay; ``Live.user_input`` is the text to send).
+    ``parts`` (media parts) is passed only when the call has media; a replayer must match the
+    media as well as the words, and give back the media of a recorded reply (``Message.parts``).
 ``service(workflow, kind, node, args, kwargs) -> Any | LIVE``
     A call to a service node; return the recorded result, raise the recorded error, or return
     :data:`LIVE` to call the function.

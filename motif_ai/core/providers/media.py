@@ -346,5 +346,14 @@ def parts_digest(parts: Optional[Sequence[MediaPart]]) -> str:
     return h.hexdigest()
 
 
+def media_key_of(digest: str) -> str:
+    return "\n#media:" + digest
+
+
+def media_key(parts: Optional[Sequence[MediaPart]]) -> str:
+    """What tells one call's media from another's in a turn's recorded input (nothing for no media)."""
+    return media_key_of(parts_digest(parts)) if parts else ""
+
+
 def summaries(parts: Optional[Sequence[MediaPart]]) -> Optional[List[Dict[str, Any]]]:
     return [p.summary() for p in parts] if parts else None
