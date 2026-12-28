@@ -366,6 +366,13 @@ class LLMPool:
         yield from self._stream_with_fallback(
             lambda llm: llm.stream_chat(messages, **kwargs))
 
+    def stream_events(self, messages: List[Message], tools: Any = None,
+                      **kwargs: Any) -> Generator[Any, None, None]:
+        """:meth:`LLM.stream_events` through the pool.  Failover rules as for :meth:`stream`: a candidate that fails
+        before it has sent anything is replaced by the next; one that fails midway is not."""
+        yield from self._stream_with_fallback(
+            lambda llm: llm.stream_events(messages, tools=tools, **kwargs))
+
     @property
     def supports_streaming(self) -> bool:
         """Whether any candidate can really stream."""

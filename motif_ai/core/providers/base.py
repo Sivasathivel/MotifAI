@@ -74,6 +74,92 @@ class StreamEnd:
     completion_tokens: int = 0
     complete: bool = False
     meta: Dict[str, Any] = field(default_factory=dict)
+    #: the tool calls the model made (``ToolCallRequest``), whole, once the stream is over
+    tool_calls: List[Any] = field(default_factory=list)
+    #: what the provider wants sent back with the next request of the same tool loop (see ``Reply.state``)
+    state: List[Any] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """A stream event: a piece of the reply's text."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCallStart:
+    """A stream event: the model began call number ``index`` of this reply."""
+
+    index: int
+    tool_call_id: str
+    tool_name: str
+
+
+@dataclass(frozen=True)
+class ToolCallArgs:
+    """A stream event: a piece of the JSON arguments of call ``index`` (the pieces join into the object)."""
+
+    index: int
+    fragment: str
+
+
+class ToolCallBuilder:
+    """Puts a stream's tool calls together, for every provider alike.  A parser calls :meth:`start` when
+    a call begins, :meth:`add` for each piece of its arguments (or :meth:`whole` for a provider that sends a
+    call in one piece), yields what :meth:`drain` returns, and at the end :meth:`calls` has the calls."""
+
+    def __init__(self) -> None:
+        self._slots: Dict[Any, List[Any]] = {}              # key -> [index, id, name, fragments, whole]
+        self._events: List[Any] = []
+
+    def __len__(self) -> int:
+        return len(self._slots)
+
+    @property
+    def pending(self) -> bool:
+        """Whether there are events not yet taken with :meth:`drain`."""
+        return bool(self._events)
+
+    def start(self, key: Any, call_id: str, name: str) -> None:
+        if key in self._slots:
+            return
+        index = len(self._slots)
+        self._slots[key] = [index, call_id or "", name or "", [], None]
+        self._events.append(ToolCallStart(index, call_id or "", name or ""))
+
+    def add(self, key: Any, fragment: str) -> None:
+        slot = self._slots.get(key)
+        if slot is None or not fragment:
+            return
+        slot[3].append(fragment)
+        self._events.append(ToolCallArgs(slot[0], fragment))
+
+    def whole(self, call_id: str, name: str, arguments: Dict[str, Any]) -> None:
+        key = object()
+        self.start(key, call_id, name)
+        self._slots[key][4] = arguments
+        self._events.append(ToolCallArgs(self._slots[key][0], json.dumps(arguments)))
+
+    def drain(self) -> List[Any]:
+        events, self._events = self._events, []
+        return events
+
+    def calls(self) -> List[Any]:
+        from motif_ai.core.llm import ToolCallRequest
+        made = []
+        for index, call_id, name, fragments, whole in self._slots.values():
+            if whole is None:
+                raw = "".join(fragments).strip() or "{}"
+                try:
+                    whole = json.loads(raw)
+                except ValueError as exc:
+                    raise LLMError(f"the arguments of the tool call {name!r} did not arrive as JSON ({exc}); "
+                                   f"they began {raw[:80]!r}") from exc
+                if not isinstance(whole, dict):
+                    raise LLMError(f"the arguments of the tool call {name!r} are not a JSON object")
+            made.append(ToolCallRequest(tool_call_id=call_id, tool_name=name, arguments=whole))
+        return made
 
 
 def sse_events(lines: Iterable[Union[str, bytes]]) -> Generator[Dict[str, Any], None, None]:
@@ -206,9 +292,11 @@ class Provider:
         raise NotImplementedError
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
-                     ) -> Generator[str, None, StreamEnd]:
-        """Yield text deltas; return a :class:`StreamEnd`.  Raise ``IncompleteReplyError`` for an
-        error the server reported inside the stream."""
+                     ) -> Generator[Any, None, StreamEnd]:
+        """Yield text deltas (``str``) and, when the model calls tools, ``ToolCallStart`` / ``ToolCallArgs``
+        events (a :class:`ToolCallBuilder` puts them together); return a :class:`StreamEnd` with the whole
+        ``tool_calls`` and ``state``.  Raise ``IncompleteReplyError`` for an error the server reported inside
+        the stream."""
         raise NotImplementedError
         yield ""                                                         # pragma: no cover
 

@@ -74,6 +74,7 @@ class AnthropicMessages(WireFormat):
         said = (header_value(headers, "x-should-retry") or "").strip().lower()
         return {"true": True, "false": False}.get(said)
     carries_state = True
+    forced_with_tools = True
 
     def __init__(self, default_max_tokens: int = 4096, version: str = API_VERSION,
                  cache: Optional[str] = None, cache_ttl: str = "5m") -> None:
@@ -179,8 +180,11 @@ class AnthropicMessages(WireFormat):
 
     def force_tool(self, payload: Dict[str, Any], name: str, description: str,
                    schema: Dict[str, Any]) -> None:
-        payload["tools"] = [{"name": FORCED_TOOL, "description": description, "input_schema": schema}]
-        payload.setdefault("tool_choice", {"type": "tool", "name": FORCED_TOOL})
+        own = list(payload.get("tools") or [])
+        payload["tools"] = own + [{"name": FORCED_TOOL, "description": description, "input_schema": schema}]
+        # alone: that tool must be called; next to the request's own tools: the model must call one of them
+        # (its own, while it works, then this one with the answer)
+        payload.setdefault("tool_choice", {"type": "any"} if own else {"type": "tool", "name": FORCED_TOOL})
 
     def decode(self, llm: Any, body: Dict[str, Any], headers: Mapping[str, str]) -> Reply:
         from motif_ai.core.llm import ToolCallRequest
@@ -213,7 +217,7 @@ class AnthropicMessages(WireFormat):
         joined = "".join(text)
         if forced is not None:
             joined = json.dumps(forced)
-            reason = "stop" if raw == "tool_use" else reason
+            reason = "stop" if raw == "tool_use" and not calls else reason
         elif want is not None and want.with_state and joined:
             joined = state_as_object(joined)
         prompt, completion, cache = _usage(body.get("usage") or {})
@@ -241,21 +245,34 @@ class AnthropicMessages(WireFormat):
             end.prompt_tokens = _usage(message.get("usage") or {})[0]
             if message.get("model"):
                 end.meta["model"] = message["model"]
+            if message.get("id"):
+                end.meta["id"] = message["id"]
         elif kind == "content_block_start":
             block = event.get("content_block") or {}
-            if block.get("type") == "tool_use" and block.get("name") == FORCED_TOOL:
-                forced_blocks.add(event.get("index", -1))
+            if block.get("type") == "tool_use":
+                if block.get("name") == FORCED_TOOL:
+                    forced_blocks.add(event.get("index", -1))
+                else:
+                    state.tools.start(event.get("index"), block.get("id") or "", block.get("name") or "")
+            elif block.get("type") in ("thinking", "redacted_thinking"):
+                state.scratch.setdefault("thinking", {})[event.get("index", -1)] = dict(block)
         elif kind == "content_block_delta":
             delta = event.get("delta") or {}
             if delta.get("type") == "text_delta" and delta.get("text"):
                 return delta["text"]
-            if (delta.get("type") == "input_json_delta" and event.get("index") in forced_blocks
-                    and delta.get("partial_json")):
-                return delta["partial_json"]                # the forced tool's input is the object
+            if delta.get("type") == "input_json_delta" and delta.get("partial_json"):
+                if event.get("index") in forced_blocks:
+                    return delta["partial_json"]            # the forced tool's input is the object
+                state.tools.add(event.get("index"), delta["partial_json"])
+            elif delta.get("type") in ("thinking_delta", "signature_delta"):
+                block = state.scratch.get("thinking", {}).get(event.get("index", -1))
+                if block is not None:
+                    field = "thinking" if delta["type"] == "thinking_delta" else "signature"
+                    block[field] = block.get(field, "") + (delta.get(field) or "")
         elif kind == "message_delta":
             raw = (event.get("delta") or {}).get("stop_reason")
             if raw:
-                end.reason = "stop" if raw == "tool_use" and forced_blocks else self.stop_reason(raw)
+                end.reason = "stop" if raw == "tool_use" and forced_blocks and not len(state.tools) else self.stop_reason(raw)
             usage = event.get("usage") or {}
             if usage.get("output_tokens") is not None:
                 end.completion_tokens = int(usage["output_tokens"])        # cumulative
@@ -263,6 +280,10 @@ class AnthropicMessages(WireFormat):
                 end.prompt_tokens = _usage(usage)[0]
         elif kind == "message_stop":
             end.complete = bool(end.reason) and end.reason not in self.cut_reasons
+            blocks = state.scratch.get("thinking")
+            if blocks:                                   # whole, in order: the API checks the signature
+                end.state = [blocks[i] for i in sorted(blocks)]
+                end.meta["thinking_blocks"] = len(blocks)
             state.done = True
         elif kind == "error":
             raise IncompleteReplyError(

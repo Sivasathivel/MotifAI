@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 
-from motif_ai.core.exceptions import StructuredOutputError
+from motif_ai.core.exceptions import LLMError, StructuredOutputError
 from motif_ai.core.providers.base import STATE_KEY, StructuredRequest
 
 _FENCE = re.compile(r"\A\s*```[A-Za-z]*\s*(.*?)\s*```\s*\Z", re.DOTALL)
@@ -250,3 +250,43 @@ def native_schema(schema: Mapping[str, Any], also_drop: Iterable[str] = ()) -> O
         return walk(root)
     except _Inexpressible:
         return None
+
+
+def strict_form(schema: Mapping[str, Any]) -> Dict[str, Any]:
+    """The schema as OpenAI's ``strict`` mode takes it (``LLM(strict_schema=True)``): what :func:`native_schema`
+    makes (objects closed, rejected keywords left out) with every property required.  A schema that cannot be
+    said that way raises ``LLMError`` naming what to change: a property that is optional (strict mode has no
+    optional property; make it required, or let it be ``null``), or an open object (a map, a free-form object) or a
+    recursive reference.  The memory-state property the SDK adds is made required and asked for as JSON text."""
+    sent = native_schema(state_as_text(schema))
+    if sent is None:
+        raise LLMError("strict_schema=True needs a schema whose objects are all closed: it has an open object "
+                       "(a dict / free-form object) or a recursive reference. Describe the keys, or leave "
+                       "strict_schema off for this schema")
+
+    def close(node: Any, where: str) -> None:
+        if isinstance(node, list):
+            for item in node:
+                close(item, where)
+            return
+        if not isinstance(node, dict):
+            return
+        props = node.get("properties")
+        if isinstance(props, dict):
+            required = set(node.get("required") or ())
+            for name in props:
+                if name not in required and name != STATE_KEY:
+                    raise LLMError(f"strict_schema=True needs every property required, and {where}{name!r} is "
+                                   "optional: make it required (for a value that may be missing, allow null: "
+                                   "Optional[X] with no default), or leave strict_schema off")
+            node["required"] = list(props)
+            for name, sub in props.items():
+                close(sub, f"{where}{name}.")
+        for key in ("items", "anyOf", "allOf"):
+            close(node.get(key), where)
+        for key in ("$defs", "definitions"):
+            for name, sub in (node.get(key) or {}).items():
+                close(sub, f"{name}.")
+
+    close(sent, "")
+    return sent

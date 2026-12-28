@@ -9,14 +9,18 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.exceptions import LLMError
-from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, current_structured)
+from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, current_structured)
 from motif_ai.core.providers.media import AudioPart, decode_media
+from motif_ai.core.providers.structured import state_as_object, strict_form
 
 
-def _response_format() -> Optional[Dict[str, Any]]:
+def _response_format(llm: Any = None) -> Optional[Dict[str, Any]]:
     want = current_structured()
     if want is None:
         return None
+    if getattr(llm, "strict_schema", False):
+        return {"type": "json_schema",
+                "json_schema": {"name": want.name, "schema": strict_form(want.schema), "strict": True}}
     return {"type": "json_schema",
             "json_schema": {"name": want.name, "schema": want.schema, "strict": False}}
 
@@ -74,12 +78,14 @@ class OpenAIChat(Provider):
                                        **kwargs}
             if llm._wants_stream_usage():
                 payload.setdefault("stream_options", {"include_usage": True})
+            if tools:
+                payload["tools"] = llm._serialize_tools(tools)
         else:
             payload = {"model": llm.model, "messages": messages}
             payload.update({k: v for k, v in kwargs.items() if not k.startswith("_")})
             if tools:
                 payload["tools"] = llm._serialize_tools(tools)
-        fmt = _response_format()
+        fmt = _response_format(llm)
         if fmt is not None:
             payload.setdefault("response_format", fmt)
         return payload
@@ -107,11 +113,15 @@ class OpenAIChat(Provider):
                 reply.text = audio.get("transcript") or ""
         elif msg.get("content") is None:
             reply.text = None                                  # type: ignore[assignment]
+        want = current_structured()
+        if reply.text and want is not None and want.with_state and getattr(llm, "strict_schema", False):
+            reply.text = state_as_object(reply.text)           # asked for as JSON text in strict mode
         return reply
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
-                     ) -> Generator[str, None, StreamEnd]:
+                     ) -> Generator[Any, None, StreamEnd]:
         end = StreamEnd()
+        tools = ToolCallBuilder()
         for raw_line in lines:
             if not raw_line:
                 continue
@@ -134,10 +144,20 @@ class OpenAIChat(Provider):
                     end.completion_tokens = int(usage.get("completion_tokens") or 0)
                 if isinstance(chunk, dict) and chunk.get("model") and "model" not in end.meta:
                     end.meta["model"] = chunk["model"]
+                if chunk.get("id") and "id" not in end.meta:
+                    end.meta["id"] = chunk["id"]
                 choice = chunk["choices"][0]
-                text = choice.get("delta", {}).get("content")
+                delta = choice.get("delta", {})
+                text = delta.get("content")
                 if text:
                     yield text
+                for piece in delta.get("tool_calls") or ():
+                    function = piece.get("function") or {}
+                    key = piece.get("index", 0)
+                    tools.start(key, piece.get("id") or "", function.get("name") or "")
+                    tools.add(key, function.get("arguments") or "")
+                if tools.pending:
+                    yield from tools.drain()
                 end.reason = choice.get("finish_reason") or end.reason
                 if end.reason in self.cut_reasons:
                     return end
@@ -145,6 +165,8 @@ class OpenAIChat(Provider):
                     end.complete = True
             except (json.JSONDecodeError, KeyError, IndexError):
                 continue
+        if len(tools):
+            end.tool_calls = tools.calls()
         return end
 
 

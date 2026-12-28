@@ -25,7 +25,7 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, StructuredRequest,
-                                          current_structured, sse_events)
+                                          ToolCallBuilder, current_structured, sse_events)
 from motif_ai.core.providers.conversation import Conversation, Turn, conversation_from_wire
 
 _TOKEN_ALIASES = ("max_tokens", "max_completion_tokens", "max_output_tokens")
@@ -49,6 +49,8 @@ class StreamState:
     end: StreamEnd = field(default_factory=StreamEnd)
     scratch: Dict[str, Any] = field(default_factory=dict)       # the format's own bookkeeping
     done: bool = False
+    #: the tool calls of the stream, put together (``decode_event`` feeds it; see ``ToolCallBuilder``)
+    tools: ToolCallBuilder = field(default_factory=ToolCallBuilder)
 
 
 class WireFormat(Provider):
@@ -62,6 +64,9 @@ class WireFormat(Provider):
     #: ``True``: a finish reason that is not in ``stop_map`` (or is missing) is a cut named
     #: ``unknown_finish:<VALUE>``; ``False``: it is passed through as it is.  Pair with ``UnknownIsCut``.
     unknown_is_cut = False
+    #: ``True`` when ``force_tool`` can add its tool next to the request's own tools (and lets the model pick
+    #: either); otherwise a schema that needs the forced-tool fallback cannot go with tools
+    forced_with_tools = False
 
     # -- what a format says ---------------------------------------------------------------------
 
@@ -140,7 +145,7 @@ class WireFormat(Provider):
                                 self.params(kwargs))
         want = current_structured()
         if want is not None and not self.native_structured(payload, want):
-            if tools:
+            if tools and not self.forced_with_tools:
                 raise LLMError(
                     f"this schema cannot be sent to {self.name!r} in its native structured output "
                     "mode, and the fallback (a forced tool call) cannot be combined with the "
@@ -176,12 +181,16 @@ class WireFormat(Provider):
         return sse_events(source)
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
-                     ) -> Generator[str, None, StreamEnd]:
+                     ) -> Generator[Any, None, StreamEnd]:
         state = StreamState()
         for event in self.events(lines):
             text = self.decode_event(llm, event, state)
             if text:
                 yield text
+            if state.tools.pending:
+                yield from state.tools.drain()
             if state.done:
                 break
+        if len(state.tools):
+            state.end.tool_calls = state.tools.calls()
         return state.end

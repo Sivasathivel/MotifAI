@@ -20,9 +20,11 @@ import json
 from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Provider, Reply, StreamEnd, current_structured, sse_events
+from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, current_structured,
+                                          sse_events)
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _meta
+from motif_ai.core.providers.structured import state_as_object, strict_form
 
 _REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
 
@@ -95,8 +97,10 @@ class OpenAIResponses(Provider):
         want = current_structured()
         if want is not None:
             text = dict(payload.get("text") or {})
+            strict = getattr(llm, "strict_schema", False)
             text.setdefault("format", {"type": "json_schema", "name": want.name,
-                                       "schema": want.schema, "strict": False})
+                                       "schema": strict_form(want.schema) if strict else want.schema,
+                                       "strict": bool(strict)})
             payload["text"] = text
         if stream:
             payload["stream"] = True
@@ -134,19 +138,33 @@ class OpenAIResponses(Provider):
             reason = _REASON.get(raw, raw)
         elif calls:
             reason = "tool_calls"
-        return Reply(text="".join(text), tool_calls=calls, finish_reason=reason,
+        joined = "".join(text)
+        want = current_structured()
+        if joined and want is not None and want.with_state and getattr(llm, "strict_schema", False):
+            joined = state_as_object(joined)                   # asked for as JSON text in strict mode
+        return Reply(text=joined, tool_calls=calls, finish_reason=reason,
                      prompt_tokens=int(usage.get("input_tokens") or 0),
                      completion_tokens=int(usage.get("output_tokens") or 0),
                      meta=_meta(self.name, llm, body, headers), state=state, parts=images)
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
-                     ) -> Generator[str, None, StreamEnd]:
+                     ) -> Generator[Any, None, StreamEnd]:
         end = StreamEnd()
+        tools = ToolCallBuilder()                    # the events; the whole calls are read from the final response
         for event in sse_events(lines):
             kind = event.get("type")
             if kind == "response.output_text.delta":
                 if event.get("delta"):
                     yield event["delta"]
+            elif kind == "response.output_item.added":
+                item = event.get("item") or {}
+                if item.get("type") == "function_call":
+                    tools.start(event.get("output_index"), item.get("call_id") or "", item.get("name") or "")
+                    tools.add(event.get("output_index"), item.get("arguments") or "")
+                    yield from tools.drain()
+            elif kind == "response.function_call_arguments.delta":
+                tools.add(event.get("output_index"), event.get("delta") or "")
+                yield from tools.drain()
             elif kind in ("response.completed", "response.incomplete"):
                 response = event.get("response") or {}
                 usage = response.get("usage") or {}
@@ -154,11 +172,16 @@ class OpenAIResponses(Provider):
                 end.completion_tokens = int(usage.get("output_tokens") or 0)
                 if response.get("model"):
                     end.meta["model"] = response["model"]
+                if response.get("id"):
+                    end.meta["id"] = response["id"]
+                if kind == "response.completed":
+                    whole = self.parse_reply(llm, response, {})
+                    end.tool_calls, end.state = whole.tool_calls, whole.state
                 if kind == "response.incomplete":
                     raw = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
                     end.reason = _REASON.get(raw, raw)
                     return end
-                end.reason, end.complete = "stop", True
+                end.reason, end.complete = ("tool_calls" if end.tool_calls else "stop"), True
                 return end
             elif kind in self.error_events:
                 detail = event.get("error") or (event.get("response") or {}).get("error") or event

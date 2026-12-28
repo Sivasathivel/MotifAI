@@ -345,16 +345,27 @@ class Gemini(WireFormat):
         candidate = candidates[0]
         want = current_structured()
         text: List[str] = []
+        seen = state.scratch.setdefault("parts", [])
         for part in (candidate.get("content") or {}).get("parts") or []:
             call = part.get("functionCall")
+            seen.append(part)
             if part.get("thought"):
                 continue
             if "text" in part:
                 text.append(part.get("text") or "")
             elif call and call.get("name") == FORCED_TOOL and want is not None:
                 text.append(json.dumps(call.get("args") or {}))      # the forced tool's args are the object
+                state.scratch["forced"] = True
+            elif call:
+                name = call.get("name") or ""
+                state.tools.whole(call.get("id") or f"{DERIVED_ID}{len(state.tools)}-{name}", name,
+                                  call.get("args") or {})
         raw = candidate.get("finishReason")
         if raw:
             end.reason = self.stop_reason(raw)
             end.complete = end.reason not in self.cut_reasons
+            if len(state.tools) and end.reason == "stop":
+                end.reason = "tool_calls"
+            if not state.scratch.get("forced") and any("thoughtSignature" in p for p in seen):
+                end.state = list(seen)                       # as the API gave them: it checks the signatures
         return "".join(text) or None

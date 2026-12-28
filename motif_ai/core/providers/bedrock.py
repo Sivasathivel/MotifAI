@@ -374,17 +374,35 @@ class BedrockConverse(WireFormat):
             use = ((event.get("start") or {}).get("toolUse") or {})
             if use.get("name") == FORCED_TOOL:
                 forced.add(event.get("contentBlockIndex"))
+            elif use:
+                state.tools.start(event.get("contentBlockIndex"), use.get("toolUseId") or "", use.get("name") or "")
         elif kind == "contentBlockDelta":
             delta = event.get("delta") or {}
             if delta.get("text"):
                 return delta["text"]
             partial = (delta.get("toolUse") or {}).get("input")
-            if partial and event.get("contentBlockIndex") in forced:
-                return partial                                       # the forced tool's input is the object
+            if partial:
+                if event.get("contentBlockIndex") in forced:
+                    return partial                                   # the forced tool's input is the object
+                state.tools.add(event.get("contentBlockIndex"), partial)
+            reasoning = delta.get("reasoningContent")
+            if isinstance(reasoning, dict):
+                block = state.scratch.setdefault("reasoning", {}).setdefault(event.get("contentBlockIndex", 0), {})
+                if "redactedContent" in reasoning:
+                    block["redactedContent"] = reasoning["redactedContent"]
+                else:
+                    text = block.setdefault("reasoningText", {"text": ""})
+                    text["text"] += reasoning.get("text") or ""
+                    if reasoning.get("signature"):
+                        text["signature"] = reasoning["signature"]
         elif kind == "messageStop":
             raw = event.get("stopReason") or ""
             end.reason = "stop" if raw == "tool_use" and forced else self.stop_reason(raw)
             end.complete = end.reason not in self.cut_reasons
+            blocks = state.scratch.get("reasoning")
+            if blocks:                                           # whole, in order: the signature is checked
+                end.state = [{"reasoningContent": blocks[i]} for i in sorted(blocks)]
+                end.meta["reasoning_blocks"] = len(blocks)
         elif kind == "metadata":
             end.prompt_tokens, end.completion_tokens, extra = _usage(event.get("usage") or {})
             end.meta.update(extra)

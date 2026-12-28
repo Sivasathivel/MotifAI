@@ -24,7 +24,8 @@ import requests
 from motif_ai.core.executor import offload_model
 from motif_ai.core.permits import provider_feedback, provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError
-from motif_ai.core.providers.base import Provider, check_meta, get_provider, current_structured
+from motif_ai.core.providers.base import (Provider, TextDelta, ToolCallArgs, ToolCallStart, check_meta,
+                                          current_structured, get_provider)
 
 # Observability is imported lazily-ish to avoid a circular import:
 # observability.py does not import llm.py, so this is safe.
@@ -90,19 +91,23 @@ class ReplyText(str):
 
     meta: Dict[str, Any]
     parts: Optional[List[Any]]
+    #: what the provider wants kept with this reply (signed thinking blocks...): opaque, never sent back
+    #: with a plain reply, only inside a tool loop (see ``Message.provider_state``)
+    provider_state: Optional[List[Any]]
 
     def __new__(cls, text: str, meta: Optional[Dict[str, Any]] = None,
-                parts: Optional[List[Any]] = None) -> "ReplyText":
+                parts: Optional[List[Any]] = None, provider_state: Optional[List[Any]] = None) -> "ReplyText":
         obj = super().__new__(cls, text)
         obj.meta = meta or {}
         obj.parts = parts or None
+        obj.provider_state = provider_state or None
         return obj
 
 
 def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
     """A message as an OpenAI-compatible API takes it (``provider_state`` only for a provider that carries it)."""
     sent: Dict[str, Any] = {"role": message.role, "content": message.content}
-    if keep_state and message.provider_state:
+    if keep_state and message.provider_state and message.tool_calls:      # only inside a tool loop
         sent["provider_state"] = message.provider_state
     if message.tool_calls:
         sent["tool_calls"] = [
@@ -156,6 +161,23 @@ class ToolCallMessage:
     parts: Optional[List[Any]] = field(default=None, compare=False)
 
 
+def _whole_reply_events(reply: Any) -> Generator[Any, None, None]:
+    """The events of a reply that arrived whole (a model that does not stream): its text and calls in one go."""
+    if reply.content:
+        yield TextDelta(reply.content)
+    for index, req in enumerate(getattr(reply, "tool_calls", None) or ()):
+        yield ToolCallStart(index, req.tool_call_id, req.tool_name)
+        yield ToolCallArgs(index, json.dumps(req.arguments))
+    yield StreamFinished(reply)
+
+
+@dataclass(frozen=True)
+class StreamFinished:
+    """The last event of :meth:`LLM.stream_events`: the reply whole (a ``Message`` or a ``ToolCallMessage``)."""
+
+    message: Any
+
+
 class LLM:
     """HTTP client for any OpenAI-compatible chat-completions endpoint.
 
@@ -186,6 +208,7 @@ class LLM:
         stream_usage: Optional[bool] = None,
         provider: Union[str, Provider, None] = None,
         retry_max_delay: float = 60.0,
+        strict_schema: bool = False,
         **kwargs: Any,
     ) -> None:
         #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
@@ -204,6 +227,9 @@ class LLM:
         if not (isinstance(retry_max_delay, (int, float)) and retry_max_delay >= 0):
             raise ValueError("retry_max_delay must be a number of seconds, 0 or more")
         self.retry_max_delay = float(retry_max_delay)
+        #: ``True``: a schema goes to OpenAI's native ``strict`` mode (see ``providers.structured.strict_form``).
+        #: Off by default: the request then is as it always was.
+        self.strict_schema = bool(strict_schema)
         self.endpoint = endpoint or self.provider.default_endpoint() or None
         self.model = model
         self._extra_headers = headers or {}
@@ -484,7 +510,7 @@ class LLM:
                                    provider_state=reply.state or None, parts=reply.parts or None)
         if reply.text is None:
             return None                                   # type: ignore[return-value]
-        return ReplyText(_with_state_block(reply.text), meta, reply.parts)
+        return ReplyText(_with_state_block(reply.text), meta, reply.parts, reply.state)
 
     def generate(
         self,
@@ -547,6 +573,44 @@ class LLM:
         yield from self._stream_messages(
             _wire_all(messages, self.provider.carries_state), **kwargs)
 
+    def stream_events(self, messages: List[Message], tools: Optional[List[ToolSchema]] = None,
+                      **kwargs: Any) -> Generator[Any, None, None]:
+        """Stream a reply that may call tools: events as they arrive, then the reply whole.
+
+        Yields :class:`TextDelta` (a piece of text), :class:`ToolCallStart` (the model began a call) and
+        :class:`ToolCallArgs` (a piece of that call's JSON arguments), and last :class:`StreamFinished`, whose
+        ``message`` is what :meth:`chat` would have returned: a ``ToolCallMessage`` with the calls whole (the
+        pieces already put together and parsed) or a ``Message`` with the text, ``meta`` and ``provider_state``.
+        :meth:`stream_chat` is unchanged and yields text only.  Without an ``endpoint`` the reply is one
+        piece.  The tool loop (run the calls, send the results) is the caller's.
+        """
+        if self.endpoint is None:
+            yield from _whole_reply_events(
+                self.chat(messages, tools=tools, **kwargs) if tools else self.chat(messages, **kwargs))
+            return
+        wire = _wire_all(messages, self.provider.carries_state)
+        text: List[str] = []
+        with provider_permit(self.endpoint):
+            core = self._stream_core(wire, tools, kwargs)
+            while True:
+                try:
+                    item = next(core)
+                except StopIteration as stop:
+                    end = stop.value
+                    break
+                if isinstance(item, str):
+                    text.append(item)
+                    yield TextDelta(item)
+                else:
+                    yield item
+        joined = "".join(text)
+        if end.tool_calls:
+            yield StreamFinished(ToolCallMessage(role="assistant", tool_calls=end.tool_calls, content=joined,
+                                                 meta=end.meta, provider_state=end.state or None))
+        else:
+            yield StreamFinished(Message(role="assistant", content=joined, meta=end.meta,
+                                         provider_state=end.state or None))
+
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any
     ) -> Generator[str, None, None]:
@@ -558,8 +622,18 @@ class LLM:
     def _stream_send(
         self, messages: List[Dict[str, Any]], **kwargs: Any
     ) -> Generator[str, None, None]:
+        """The text of a streamed reply (what :meth:`stream_chat` yields)."""
+        for item in self._stream_core(messages, None, kwargs):
+            if isinstance(item, str):
+                yield item
+
+    def _stream_core(
+        self, messages: List[Dict[str, Any]], tools: Optional[List[ToolSchema]], kwargs: Dict[str, Any]
+    ) -> Generator[Any, None, Any]:
+        """One streamed request: yields the parser's items (text as ``str``, tool-call events) and returns the
+        :class:`~motif_ai.core.providers.base.StreamEnd`.  Retries, events and cut replies as for :meth:`_send`."""
         hooks, trace_id, span_id, call = self._hooks("", "")
-        payload = self.provider.build_request(self, messages, None, kwargs, stream=True)
+        payload = self.provider.build_request(self, messages, tools, kwargs, stream=True)
         url = self.provider.stream_url(self)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
@@ -612,6 +686,7 @@ class LLM:
         first_text: Optional[float] = None
         reason = ""
         prompt_tokens = completion_tokens = 0
+        meta: Dict[str, Any] = {}
 
         def finished(status: int = 200) -> None:
             if call is not None:
@@ -622,7 +697,7 @@ class LLM:
                     attempt=attempt, status_code=status, latency_s=time.time() - started,
                     prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                     finish_reason=reason, stream=True,
-                    ttft_s=(first_text - started) if first_text else 0.0))
+                    ttft_s=(first_text - started) if first_text else 0.0, meta=meta))
 
         end = None
         with resp:
@@ -633,11 +708,13 @@ class LLM:
                 except StopIteration as stop:
                     end = stop.value
                     break
-                if first_text is None:
+                if first_text is None and isinstance(text, str):
                     first_text = time.time()
                 yield text
         reason = end.reason
         prompt_tokens, completion_tokens = end.prompt_tokens, end.completion_tokens
+        meta = check_meta({"provider": self.provider.name, "model": self.model, **end.meta})
+        end.meta = meta
         if reason in self.provider.cut_reasons:
             finished()
             raise IncompleteReplyError(
@@ -647,6 +724,7 @@ class LLM:
             raise IncompleteReplyError(
                 "The stream closed before the reply was finished", endpoint=url, model=self.model)
         finished()
+        return end
 
     def chat(
         self,
@@ -673,7 +751,7 @@ class LLM:
         if isinstance(result, ToolCallMessage):
             return result
         return Message(role="assistant", content=result, meta=getattr(result, "meta", None) or None,
-                       parts=getattr(result, "parts", None))
+                       parts=getattr(result, "parts", None), provider_state=getattr(result, "provider_state", None))
 
     async def chat_async(
         self,
@@ -720,6 +798,11 @@ class CustomLLM:
 
     def stream_chat(self, messages: List[Message], **kwargs: Any) -> Generator[str, None, None]:
         yield self.chat(messages, **kwargs).content or ""
+
+    def stream_events(self, messages: List[Message], tools: Optional[List[ToolSchema]] = None,
+                      **kwargs: Any) -> Generator[Any, None, None]:
+        """As :meth:`LLM.stream_events`: the whole reply as one piece."""
+        yield from _whole_reply_events(self.chat(messages, tools=tools, **kwargs))
 
     def chat(
         self,

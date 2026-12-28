@@ -3,7 +3,9 @@
 from motif_ai.core.belief import Belief, BeliefState
 from motif_ai.core.workflow import Workflow, AgentState
 from motif_ai.core.nodes import AgentNode, ServiceNode
-from motif_ai.core.llm import LLM, CustomLLM, Message, ToolSchema, ToolCallRequest, ToolCallMessage
+from motif_ai.core.llm import (LLM, CustomLLM, Message, StreamFinished, ToolSchema, ToolCallRequest,
+                               ToolCallMessage)
+from motif_ai.core.providers.base import TextDelta, ToolCallArgs, ToolCallStart
 from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detector, max_rounds_terminator
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
@@ -106,6 +108,10 @@ __all__ = [
     "Message",
     "ToolSchema",
     "ToolCallRequest",
+    "StreamFinished",
+    "TextDelta",
+    "ToolCallArgs",
+    "ToolCallStart",
     "ToolCallMessage",
     # Belief
     "Belief",

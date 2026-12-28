@@ -238,9 +238,20 @@ def test_a_map_schema_falls_back_to_a_forced_tool_and_is_still_validated(server)
     assert "output_config" not in sent and sent["tools"][0]["input_schema"]["properties"]["counts"]
 
 
-def test_a_map_schema_with_the_calls_own_tools_is_an_error_not_a_guess(server):
+def test_a_map_schema_with_the_calls_own_tools_adds_the_forced_tool_next_to_them(server):
     tool = ToolSchema("lookup", "x", {"type": "object", "properties": {}})
     from motif_ai.core.providers.base import StructuredRequest, structured_scope
     with structured_scope(StructuredRequest("Tally", Tally.model_json_schema())):
-        with pytest.raises(LLMError, match="cannot be sent to .anthropic."):
-            AnthropicMessages().build_request(llm_for(server), [{"role": "user", "content": "x"}], [tool], {})
+        sent = AnthropicMessages().build_request(llm_for(server), [{"role": "user", "content": "x"}], [tool], {})
+    assert [t["name"] for t in sent["tools"]] == ["lookup", "motif_structured_output"]
+    assert sent["tool_choice"] == {"type": "any"}                 # one of them: its own while it works, then this
+
+
+def test_a_wire_format_that_cannot_do_that_still_says_so(server):
+    from motif_ai.core.providers import BedrockConverse
+    tool = ToolSchema("lookup", "x", {"type": "object", "properties": {}})
+    from motif_ai.core.providers.base import StructuredRequest, structured_scope
+    with structured_scope(StructuredRequest("Tally", Tally.model_json_schema())):
+        with pytest.raises(LLMError, match="cannot be sent to .bedrock."):
+            BedrockConverse(region="us-east-1", source=None).build_request(llm_for(server), [{"role": "user", "content": "x"}], [tool], {})
+
