@@ -36,7 +36,7 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured, header_value
+from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured, header_value
 from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -137,6 +137,12 @@ class AnthropicMessages(WireFormat):
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
 
+    hosted_kinds = ("web_search",)
+
+    def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        options = dict(tool.options)
+        return {"type": options.pop("type", "web_search_20250305"), "name": "web_search", **options}
+
     def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
         value = header_value(headers, "request-id") if headers else None
         return value if isinstance(value, str) and value else None
@@ -202,10 +208,19 @@ class AnthropicMessages(WireFormat):
         state: List[Any] = []
         other: Dict[str, int] = {}
         forced: Optional[Dict[str, Any]] = None
+        sources: Dict[str, Any] = {}
+        searched, errors = 0, []
         for block in body.get("content") or []:
             kind = block.get("type")
             if kind == "text":
                 text.append(block.get("text") or "")
+                for note in block.get("citations") or ():
+                    cite(sources, note.get("url"), note.get("title"), note.get("cited_text"))
+            elif kind in ("server_tool_use", "web_search_tool_result"):
+                searched += kind == "server_tool_use"           # the provider ran a tool: nothing for us to call
+                result = block.get("content")
+                if isinstance(result, dict) and result.get("error_code"):
+                    errors.append(result["error_code"])
             elif kind == "tool_use":
                 if block.get("name") == FORCED_TOOL and want is not None:
                     forced = block.get("input") or {}
@@ -233,6 +248,11 @@ class AnthropicMessages(WireFormat):
         if request_id:
             meta["request_id"] = request_id
         meta.update(cache)
+        meta.update(sources)
+        if searched:
+            meta["hosted_tool_uses"] = searched
+        if errors:
+            meta["hosted_tool_errors"] = errors
         if state:
             meta["thinking_blocks"] = len(state)
         if other:
@@ -268,6 +288,9 @@ class AnthropicMessages(WireFormat):
                 if event.get("index") in forced_blocks:
                     return delta["partial_json"]            # the forced tool's input is the object
                 state.tools.add(event.get("index"), delta["partial_json"])
+            elif delta.get("type") == "citations_delta":
+                note = delta.get("citation") or {}
+                cite(end.meta, note.get("url"), note.get("title"), note.get("cited_text"))
             elif delta.get("type") in ("thinking_delta", "signature_delta"):
                 block = state.scratch.get("thinking", {}).get(event.get("index", -1))
                 if block is not None:

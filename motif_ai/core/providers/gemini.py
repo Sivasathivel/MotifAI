@@ -51,7 +51,7 @@ import re
 from typing import Any, Dict, List, Mapping, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured
 from motif_ai.core.providers.media import MediaPart, decode_media
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -85,6 +85,18 @@ def _usage(usage: Mapping[str, Any]) -> "tuple[int, int, Dict[str, int]]":
     return n("promptTokenCount") + n("toolUsePromptTokenCount"), \
         n("candidatesTokenCount") + n("thoughtsTokenCount"), extra
 
+
+
+def _grounding(grounding: Any, meta: Dict[str, Any]) -> None:
+    """The sources of a Google Search answer (``groundingMetadata``) as ``meta["citations"]``, and the queries it
+    made as ``meta["search_queries"]``."""
+    if not isinstance(grounding, dict):
+        return
+    for chunk in grounding.get("groundingChunks") or ():
+        web = chunk.get("web") or {}
+        cite(meta, web.get("uri"), web.get("title"))
+    if grounding.get("webSearchQueries"):
+        meta["search_queries"] = list(grounding["webSearchQueries"])
 
 class Gemini(WireFormat):
     name = "gemini"
@@ -199,6 +211,11 @@ class Gemini(WireFormat):
         return {"name": tool.name, "description": tool.description,
                 "parametersJsonSchema": tool.input_schema}
 
+    hosted_kinds = ("google_search",)
+
+    def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        return {tool.hosted_kind: dict(tool.options)}
+
     def assemble(self, llm: Any, conversation: Conversation, tools: Optional[List[Dict[str, Any]]],
                  params: Dict[str, Any]) -> Dict[str, Any]:
         names = {p.id: p.name for t in conversation.turns for p in t.parts if isinstance(p, ToolUsePart)}
@@ -219,7 +236,9 @@ class Gemini(WireFormat):
         if config:
             payload["generationConfig"] = config
         if tools:
-            payload["tools"] = [{"functionDeclarations": tools}]
+            declared = [t for t in tools if "name" in t]
+            payload["tools"] = ([{"functionDeclarations": declared}] if declared else []) + [
+                t for t in tools if "name" not in t]                    # the provider's own tools: one entry each
         return payload
 
     def check_request(self, payload: Dict[str, Any]) -> None:
@@ -317,6 +336,7 @@ class Gemini(WireFormat):
             meta["thought_parts"] = thoughts
         if other:
             meta["ignored_parts"] = other
+        _grounding(candidate.get("groundingMetadata"), meta)
         signed = forced is None and any("thoughtSignature" in p for p in parts)
         return Reply(text=joined, tool_calls=calls, finish_reason=reason, prompt_tokens=prompt,
                      completion_tokens=completion, meta=meta, state=list(parts) if signed else [],
@@ -360,6 +380,7 @@ class Gemini(WireFormat):
                 name = call.get("name") or ""
                 state.tools.whole(call.get("id") or f"{DERIVED_ID}{len(state.tools)}-{name}", name,
                                   call.get("args") or {})
+        _grounding(candidate.get("groundingMetadata"), end.meta)
         raw = candidate.get("finishReason")
         if raw:
             end.reason = self.stop_reason(raw)

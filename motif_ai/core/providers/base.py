@@ -190,6 +190,22 @@ def header_value(headers: Optional[Mapping[str, str]], name: str) -> Optional[st
     return value
 
 
+MAX_CITATIONS = 50
+
+
+def cite(meta: Dict[str, Any], url: Any, title: Any = "", text: Any = "") -> None:
+    """Note a source the answer used in ``meta["citations"]``: ``{"url", "title", "text"}`` (the same for every
+    provider; ``text`` the passage cited, when the provider says).  One entry per url, at most ``MAX_CITATIONS``,
+    passages cut at 300 characters, so ``meta`` stays small."""
+    if not isinstance(url, str) or not url:
+        return
+    found = meta.setdefault("citations", [])
+    if len(found) >= MAX_CITATIONS or any(c["url"] == url for c in found):
+        return
+    found.append({"url": url, "title": title if isinstance(title, str) else "",
+                  "text": text[:300] if isinstance(text, str) else ""})
+
+
 class Provider:
     """An HTTP provider adapter.  Subclass, set ``name``, override what differs, register."""
 
@@ -277,6 +293,21 @@ class Provider:
         standard ``x-request-id``; a provider with its own header overrides."""
         value = header_value(headers, "x-request-id") if headers else None
         return value if isinstance(value, str) and value else None
+
+    #: kinds of provider-run tools this provider has (``ToolSchema.hosted(kind)``); see ``hosted_wire``
+    hosted_kinds: tuple = ()
+
+    def encode_hosted(self, tool: Any) -> Dict[str, Any]:
+        """The wire entry of a provider-run tool (``ToolSchema.hosted``): a clear error for a kind this provider
+        does not have, else what ``hosted_wire`` says."""
+        if tool.hosted_kind not in self.hosted_kinds:
+            have = ", ".join(self.hosted_kinds) or "none"
+            raise LLMError(f"the {self.name!r} provider has no hosted tool {tool.hosted_kind!r} (it has: {have}); "
+                           "use a provider that does, or give the model a tool of your own")
+        return self.hosted_wire(tool)
+
+    def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        raise NotImplementedError
 
     def error_detail(self, body: Any) -> Optional[str]:
         """A clearer message for an error reply's JSON body than its ``error.message``, or ``None``."""

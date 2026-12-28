@@ -79,6 +79,11 @@ class WireFormat(Provider):
     def encode_tool(self, tool: Any) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def encode_tools(self, tools: List[Any]) -> List[Dict[str, Any]]:
+        """Each tool of the call: one the SDK runs through ``encode_tool``, one the provider runs through
+        ``encode_hosted``."""
+        return [self.encode_hosted(t) if getattr(t, "hosted_kind", None) else self.encode_tool(t) for t in tools]
+
     def assemble(self, llm: Any, conversation: Conversation, tools: Optional[List[Dict[str, Any]]],
                  params: Dict[str, Any]) -> Dict[str, Any]:
         """The request body from the encoded turns and tools and the named parameters."""
@@ -141,7 +146,7 @@ class WireFormat(Provider):
     def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
         conversation = conversation_from_wire(messages, start_with_user=self.start_with_user)
-        payload = self.assemble(llm, conversation, [self.encode_tool(t) for t in tools] if tools else None,
+        payload = self.assemble(llm, conversation, self.encode_tools(tools) if tools else None,
                                 self.params(kwargs))
         want = current_structured()
         if want is not None and not self.native_structured(payload, want):

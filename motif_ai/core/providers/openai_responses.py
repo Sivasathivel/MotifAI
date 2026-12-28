@@ -20,7 +20,7 @@ import json
 from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, current_structured,
+from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, cite, current_structured,
                                           sse_events)
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _meta
@@ -79,6 +79,11 @@ class OpenAIResponses(Provider):
         return [{**{k: v for k, v in m.items() if k != "parts"}, "content": self.message_content(m, _text_block)}
                 if m.get("parts") else m for m in messages]
 
+    hosted_kinds = ("web_search", "file_search", "code_interpreter")
+
+    def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        return {"type": tool.hosted_kind, **tool.options}
+
     def url(self, llm: Any) -> str:
         return f"{llm.endpoint}/v1/responses"
 
@@ -92,7 +97,8 @@ class OpenAIResponses(Provider):
         payload.update(extra)
         payload.setdefault("store", False)
         if tools:
-            payload["tools"] = [{"type": "function", "name": t.name, "description": t.description,
+            payload["tools"] = [self.encode_hosted(t) if t.hosted_kind else
+                                {"type": "function", "name": t.name, "description": t.description,
                                  "parameters": t.input_schema} for t in tools]
         want = current_structured()
         if want is not None:
@@ -116,6 +122,7 @@ class OpenAIResponses(Provider):
         calls: List[Any] = []
         state: List[Any] = []
         images: List[Any] = []
+        sources: Dict[str, Any] = {}
         for item in body.get("output") or []:
             kind = item.get("type")
             if kind == "reasoning":
@@ -124,6 +131,9 @@ class OpenAIResponses(Provider):
                 for part in item.get("content") or []:
                     if part.get("type") == "output_text":
                         text.append(part.get("text") or "")
+                        for note in part.get("annotations") or ():
+                            if note.get("type") == "url_citation":
+                                cite(sources, note.get("url"), note.get("title"))
                     elif part.get("type") == "refusal":
                         text.append(part.get("refusal") or "")
             elif kind == "image_generation_call" and item.get("result"):      # a picture the model drew
@@ -145,7 +155,7 @@ class OpenAIResponses(Provider):
         return Reply(text=joined, tool_calls=calls, finish_reason=reason,
                      prompt_tokens=int(usage.get("input_tokens") or 0),
                      completion_tokens=int(usage.get("output_tokens") or 0),
-                     meta=_meta(self.name, llm, body, headers), state=state, parts=images)
+                     meta={**_meta(self.name, llm, body, headers), **sources}, state=state, parts=images)
 
     def parse_stream(self, llm: Any, lines: Iterable[Union[str, bytes]]
                      ) -> Generator[Any, None, StreamEnd]:
@@ -177,6 +187,8 @@ class OpenAIResponses(Provider):
                 if kind == "response.completed":
                     whole = self.parse_reply(llm, response, {})
                     end.tool_calls, end.state = whole.tool_calls, whole.state
+                    if whole.meta.get("citations"):
+                        end.meta["citations"] = whole.meta["citations"]
                 if kind == "response.incomplete":
                     raw = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
                     end.reason = _REASON.get(raw, raw)

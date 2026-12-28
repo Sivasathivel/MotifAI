@@ -137,6 +137,23 @@ class ToolSchema:
     name: str
     description: str
     input_schema: Dict[str, Any] = field(default_factory=dict)
+    #: ``None`` for an ordinary tool (the SDK runs it).  A kind such as ``"web_search"`` for a tool the *provider*
+    #: runs (see :meth:`hosted`): nothing comes back to be called, the answer already used it.
+    hosted_kind: Optional[str] = None
+    #: options of a hosted tool, as the provider documents them (``max_uses``, ``allowed_domains``...)
+    options: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def hosted(cls, kind: str, **options: Any) -> "ToolSchema":
+        """A tool the provider runs for the model (search the web...), in the same ``tools=`` list as your own::
+
+            llm.chat(messages, tools=[ToolSchema.hosted("web_search", max_uses=3), my_tool])
+
+        A provider that has no such tool raises an ``LLMError`` naming the kinds it has.  The sources the answer
+        used are in ``reply.meta["citations"]``."""
+        if not (isinstance(kind, str) and kind.strip()):
+            raise ValueError("a hosted tool needs a kind, e.g. 'web_search'")
+        return cls(name=kind, description="", hosted_kind=kind.strip(), options=dict(options))
 
 
 @dataclass
@@ -283,6 +300,7 @@ class LLM:
 
     def _serialize_tools(self, tools: List[ToolSchema]) -> List[Dict[str, Any]]:
         return [
+            self.provider.encode_hosted(t) if t.hosted_kind else
             {
                 "type": "function",
                 "function": {
