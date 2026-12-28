@@ -33,6 +33,7 @@ from urllib.parse import urlparse
 
 from motif_ai import events as _events
 from motif_ai.core import policy as _policy
+from motif_ai.core import pricing as _pricing
 from motif_ai.core.provenance_sink import configure_sink, workflow_label
 from motif_ai.core.interrupts import RunSuspended
 from motif_ai.core.replay_hook import take_superseded
@@ -84,7 +85,8 @@ class _Op:
 class ProvenanceRecorder:
     def __init__(self, store: RunStore, run_id: str, redactor: SafeRedactor,
                  capture: str = "full", journal: Any = None, media: str = "store",
-                 media_cap: int = 256 << 20, objective: Optional[str] = None) -> None:
+                 media_cap: int = 256 << 20, objective: Optional[str] = None,
+                 prices: Optional[Dict[str, Any]] = None) -> None:
         if capture not in CAPTURE_MODES:
             raise ValueError(f"capture must be one of {CAPTURE_MODES}")
         if media not in ("store", "drop"):
@@ -110,6 +112,9 @@ class ProvenanceRecorder:
         self._objective_failed = False
         self._notes: Dict[str, int] = {}                # annotations written per op
         self._notes_lock = threading.Lock()
+        self.cost_usd = 0.0                              # estimated, from the prices there are
+        self.unpriced: Dict[str, int] = {}               # model -> requests with tokens and no price
+        self._prices = prices
         self._expected: Dict[Tuple[str, str], str] = {}  # replay/resume: the version of the recorded calls
         self._noted: set = set()
         self.version_changes: List[Dict[str, Any]] = []
@@ -118,10 +123,12 @@ class ProvenanceRecorder:
 
     # -- install ---------------------------------------------------------------------------
     def install(self) -> None:
+        _pricing.set_default_prices(self._prices)       # the models the configuration prices
         configure_sink(self)
 
     def uninstall(self) -> None:
         configure_sink(None)
+        _pricing.set_default_prices(None)
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop recording, let the writer finish, and note on the run what was recorded."""
@@ -139,6 +146,8 @@ class ProvenanceRecorder:
                 "failed_records": self.store.failed_jobs, "recorder_errors": self.errors,
                 "in_flight_at_end": len(self._open),
                 "model_version_changes": list(self.version_changes),
+                "cost_usd": round(self.cost_usd, 8) if (self.cost_usd or not self.unpriced) else None,
+                "unpriced_models": dict(self.unpriced),
                 "media": {"mode": self.media, "stored_bytes": self.media_bytes,
                           "not_stored": self.media_dropped},
                 "complete": not (self.store.dropped or self.store.degraded
@@ -494,6 +503,15 @@ class ProvenanceRecorder:
                             self._objective_spec, type(exc).__name__, exc)
         return out
 
+    def _tally_cost(self, event) -> None:
+        """The run's estimated cost so far, and the models that have tokens but no price."""
+        with self._notes_lock:
+            if event.cost_usd is not None:
+                self.cost_usd += event.cost_usd
+            elif (event.prompt_tokens or event.completion_tokens):
+                name = event.served_model or event.model or "?"
+                self.unpriced[name] = self.unpriced.get(name, 0) + 1
+
     def expect_models(self, models: Dict[Tuple[str, str], str]) -> None:
         """The model version each agent of the run being replayed or resumed was answered by (workflow, agent ->
         the server's name for it).  A live call of that agent that is answered by another is noted once."""
@@ -523,7 +541,9 @@ class ProvenanceRecorder:
                 _policy.charge((event.prompt_tokens or 0) + (event.completion_tokens or 0))
             op.events.append(("req_end", event.timestamp, event.attempt, event.status_code,
                               event.latency_s, event.prompt_tokens, event.completion_tokens,
-                              event.finish_reason, event.stream, event.ttft_s, event.served_model))
+                              event.finish_reason, event.stream, event.ttft_s, event.served_model,
+                              event.cost_usd))
+            self._tally_cost(event)
             self._check_version(op, event.served_model)
         elif kind == "llm_retry":
             op.events.append(("retry", event.timestamp, event.attempt, event.status_code,
@@ -864,7 +884,8 @@ class ProvenanceRecorder:
             elif out and kind == "req_end":
                 out[-1].update(status=e[3], latency_s=e[4], prompt_tokens=e[5],
                                completion_tokens=e[6], finish_reason=e[7], stream=e[8],
-                               ttft_s=e[9], served=e[10] if len(e) > 10 else "")
+                               ttft_s=e[9], served=e[10] if len(e) > 10 else "",
+                               cost_usd=e[11] if len(e) > 11 else None)
             elif out and kind == "retry":
                 out[-1].update(failed_status=e[3], retry_reason=e[4], delay_s=e[5])
         return out

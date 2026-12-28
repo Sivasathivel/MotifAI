@@ -14,6 +14,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from motif_ai.core.pricing import validate_price
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - exercised on 3.10 only
@@ -78,6 +80,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.adaptive_providers": ("strs", None, None),
     "observability.capture": ("enum", ("full", "refs"), "MOTIF_AI_CAPTURE"),
     "observability.redact_patterns": ("regexes", None, None),
+    "prices": ("prices", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
     "observability.objective": ("hook", None, "MOTIF_AI_OBJECTIVE"),
     "observability.tags": ("tags", None, "MOTIF_AI_TAGS"),
@@ -132,6 +135,7 @@ class Config:
     adaptive_providers: Tuple[str, ...] = ()   # endpoints whose limit follows 429/Retry-After (ceiling: max_concurrency)
     capture: str = "full"
     events: str = "on"                   # keep the event stream of a run in the store
+    prices: Mapping[str, Mapping[str, float]] = field(default_factory=dict)   # [prices."model"]: USD per 1M tokens
     objective: Optional[str] = None      # "module:function": names a turn's objective (opt-in; see provenance)
     tags: Tuple[str, ...] = ()           # "key=value" labels of the run (``runs list --tag``)
     redact_patterns: Tuple[str, ...] = ()
@@ -203,6 +207,7 @@ class Config:
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
                 "adaptive_providers": list(self.adaptive_providers),
             },
+            "prices": {k: dict(v) for k, v in self.prices.items()},
             "observability": {"capture": self.capture, "events": self.events,
                               "redact_patterns": list(self.redact_patterns),
                               "objective": self.objective, "tags": list(self.tags)},
@@ -235,7 +240,7 @@ _FIELD_OF_KEY = {
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "observability.events": "events", "observability.objective": "objective",
+    "prices": "prices", "observability.events": "events", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
@@ -342,6 +347,13 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
         elif not all(isinstance(v, (dict, str)) for v in value):
             raise bad("expected a list of guardrail entries (tables)")
         return tuple(value)
+    if kind == "prices":
+        if not isinstance(value, dict):
+            raise bad('expected tables such as [prices."gpt-4o"] with input and output (USD per million tokens)')
+        try:
+            return {str(model): validate_price(entry, f"[prices.{model!r}]") for model, entry in value.items()}
+        except ValueError as exc:
+            raise bad(str(exc)) from None
     if kind == "hook":
         if not isinstance(value, str) or not _HOOK.fullmatch(value.strip()):
             raise bad('expected "module:function"')

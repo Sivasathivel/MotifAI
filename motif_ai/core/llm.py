@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Union
 import requests
 
 from motif_ai.core.executor import offload_model
+from motif_ai.core.pricing import cost_usd, default_price, validate_price
 from motif_ai.core.permits import provider_feedback, provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (Provider, TextDelta, ToolCallArgs, ToolCallStart, check_meta,
@@ -227,6 +228,7 @@ class LLM:
         retry_max_delay: float = 60.0,
         strict_schema: bool = False,
         model_version: Optional[str] = None,
+        price: Optional[Dict[str, float]] = None,
         **kwargs: Any,
     ) -> None:
         #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
@@ -251,6 +253,9 @@ class LLM:
         #: The version the server must answer with (``meta['model']``, e.g. ``"gpt-4o-2024-08-06"``): a reply from
         #: another one is an ``LLMError`` naming both.  ``None``: any (a different version is then only noted
         #: by the runtime when a replayed run goes live).
+        #: USD per million tokens, ``{"input": 2.5, "output": 10.0}`` (see ``motif_ai.core.pricing``): each request
+        #: then carries its estimated ``cost_usd``.  ``None``: the runtime's ``[prices]`` for the model, if any.
+        self.price = validate_price(price, "LLM(price=)") if price is not None else None
         if model_version is not None and not (isinstance(model_version, str) and model_version.strip()):
             raise ValueError("model_version must be a non-empty string")
         self.model_version = model_version.strip() if model_version else None
@@ -363,6 +368,14 @@ class LLM:
     # ------------------------------------------------------------------
 
     _PROSE_HINT = re.compile(r"(?:try again|retry|wait)[^.]{0,20}\b(?:in|after|for)\b\s*\d", re.IGNORECASE)
+
+    def _cost(self, served: str, prompt_tokens: int, completion_tokens: int, meta: Dict[str, Any]) -> Optional[float]:
+        """The estimated cost of a request: from ``price=``, else the runtime's price for the model; ``None`` when
+        there is no price (or the server counted no tokens)."""
+        if not (prompt_tokens or completion_tokens):
+            return None
+        price = self.price or default_price(served) or default_price(self.model)
+        return cost_usd(price, prompt_tokens, completion_tokens, meta) if price else None
 
     def _check_version(self, served: str) -> None:
         """``model_version=`` is a pin: the server's own name for the model must be exactly it."""
@@ -532,7 +545,8 @@ class LLM:
                 trace_id=_trace_id, span_id=_span_id, endpoint=url, model=model_name,
                 attempt=attempt, status_code=resp.status_code, latency_s=req_latency,
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                finish_reason=reason or "", served_model=served))
+                finish_reason=reason or "", served_model=served,
+                cost_usd=self._cost(served, prompt_tokens, completion_tokens, reply.meta or {})))
         self._check_version(served)
         if reason in self.provider.cut_reasons:
             raise IncompleteReplyError(
@@ -734,7 +748,7 @@ class LLM:
                     prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                     finish_reason=reason, stream=True,
                     ttft_s=(first_text - started) if first_text else 0.0, meta=meta,
-                    served_model=said))
+                    served_model=said, cost_usd=self._cost(said, prompt_tokens, completion_tokens, meta)))
 
         end = None
         with resp:

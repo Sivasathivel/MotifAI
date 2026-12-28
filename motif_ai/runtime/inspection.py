@@ -242,6 +242,11 @@ def render(view: Dict[str, Any], full: bool = False) -> Tuple[str, int]:
     turn = view.get("turn")
     if turn:
         out.append(f"turn      {turn['turn']}   conversation {turn['conversation_id']}")
+        requests = turn["model_requests"] or []
+        priced = [r["cost_usd"] for r in requests if r.get("cost_usd") is not None]
+        if priced or any(r.get("prompt_tokens") for r in requests):
+            out.append("cost      " + (f"${sum(priced):.6f} (an estimate from the prices given)"
+                                       if priced else "n/a (no price for this model: LLM(price=...) or [prices])"))
         objective = (turn["phases"] or {}).get("objective")
         if objective:
             out.append(f"objective {objective['text']}   [{objective['source']}]"

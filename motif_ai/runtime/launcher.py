@@ -37,6 +37,7 @@ from motif_ai.core.permits import configure_provider_limits
 from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
+from motif_ai.core.pricing import validate_price
 from motif_ai.runtime.provenance import ProvenanceRecorder
 from motif_ai.runtime.runjournal import RunJournal, rebuild_rows, unanswered
 from motif_ai.runtime.ordering import build_rule
@@ -734,7 +735,7 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
         journal = _open_journal(store, identity.run_id, config, identity.application_id)
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, journal,
                                      media=config.media, media_cap=config.media_cap_mb << 20,
-                                     objective=config.objective)
+                                     objective=config.objective, prices=config.prices)
 
     saved_argv, saved_path = sys.argv, list(sys.path)
     hook = None
@@ -796,6 +797,7 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
         _stop_hitl()
         if recorder is not None:
             recorder.close()
+            _price_notice(recorder, root)
             _note_code(store, identity.run_id, root, script)
             _close_journal(recorder.journal, status, store, identity.run_id)
         _disable_faulthandler(fault_file, store.fault_path(identity.run_id))
@@ -807,6 +809,48 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
         store.close()
         log.info("run %s: %s (exit %d)", identity.run_id, status, code)
     return code
+
+
+def _price_notice(recorder: ProvenanceRecorder, root: str) -> None:
+    """After a run: models that were called but have no price are named, and on a terminal the person is asked
+    for one (blank skips; nothing is asked when input or output is not a terminal).  An answer is appended to
+    ``motif-ai.toml`` as ``[prices."MODEL"]``, so the next run has a cost.  A cost is never made up."""
+    if not recorder.unpriced:
+        return
+    names = sorted(recorder.unpriced)
+    sys.stderr.write(f"motif-ai: no price for {', '.join(names)}: its cost is not shown (give "
+                     "LLM(price={'input': ..., 'output': ...}) or [prices.\"MODEL\"] in motif-ai.toml; USD per "
+                     "million tokens)\n")
+    sys.stderr.flush()
+    try:
+        interactive = sys.stdin.isatty() and sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        return
+    path = os.path.join(root, "motif-ai.toml")
+    for model in names:
+        if not model.isprintable() or '"' in model or "\\" in model:
+            continue
+        try:
+            given = []
+            for key in ("input", "output"):
+                answer = input(f"price of {model}, {key} (USD per million tokens, blank to skip): ").strip()
+                if not answer:
+                    break
+                given.append(float(answer))
+            if len(given) < 2:
+                continue
+            price = validate_price({"input": given[0], "output": given[1]})
+            with open(path, "a+", encoding="utf-8") as handle:
+                handle.seek(0)
+                if f'[prices."{model}"]' in handle.read():
+                    continue
+                handle.write(f'\n[prices."{model}"]\ninput = {price["input"]}\noutput = {price["output"]}\n')
+            sys.stderr.write(f"motif-ai: saved the price of {model} in {path}\n")
+        except (ValueError, EOFError, OSError) as exc:
+            sys.stderr.write(f"motif-ai: price of {model} not saved ({exc})\n")
+            break
 
 
 # -- recorded replay (FR-REP-02) -------------------------------------------------------------------
@@ -1099,7 +1143,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     if replayer.plan.wanted and store.available:       # the live part is a run: record it
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture,
                                      media=config.media, media_cap=config.media_cap_mb << 20,
-                                     objective=config.objective)
+                                     objective=config.objective, prices=config.prices)
 
     def went_live(info) -> None:
         if guard is not None:                          # models and tools are called from here on
@@ -1265,7 +1309,7 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
     if store.available:
         recorder = ProvenanceRecorder(store, identity.run_id, redactor, config.capture, out,
                                      media=config.media, media_cap=config.media_cap_mb << 20,
-                                     objective=config.objective)
+                                     objective=config.objective, prices=config.prices)
     log.info("resuming run %s as %s: %d call(s) finished, %d to run", source["run_id"],
              identity.run_id, sum(1 for e in journal.ops if e["outcome"]),
              sum(1 for e in journal.ops if not e["outcome"]))
