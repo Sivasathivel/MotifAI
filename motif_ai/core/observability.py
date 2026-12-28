@@ -172,6 +172,8 @@ class AgentCallStart(ObservabilityEvent):
     workflow_name: str = ""
     agent_name: str = ""
     prompt_preview: str = ""   # first 200 chars of the user turn
+    #: The media sent with the turn, as ``MediaPart.summary()`` (kind, type, size, hash, name): never the bytes.
+    media: Optional[List[Dict[str, Any]]] = None
 
 
 @dataclass
@@ -736,6 +738,9 @@ class OTLPHook:
                 span.set_attribute("workflow.name", event.workflow_name)
                 if event.prompt_preview and self._previews:
                     span.set_attribute("prompt.preview", event.prompt_preview)
+                if event.media:
+                    span.set_attribute("prompt.media.count", len(event.media))
+                    span.set_attribute("prompt.media.kinds", sorted({m["kind"] for m in event.media}))
             else:
                 span.set_attribute("round", event.round_number)
 

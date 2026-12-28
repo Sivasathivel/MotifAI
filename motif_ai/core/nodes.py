@@ -35,6 +35,7 @@ from motif_ai.core.exceptions import (
     IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, ToolCallMessage, ToolSchema
 from motif_ai.core.providers.base import check_meta
+from motif_ai.core.providers.media import MediaPart, parts_digest
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_add_cpu, op_begin, op_end, op_service_inputs, service_scope,
     mark_returned, tool_io)
@@ -66,6 +67,7 @@ def _model_payload(step: int, messages: List[Message], tools: Any) -> Dict[str, 
     last = max((i for i, m in enumerate(messages) if m.role == "user"), default=0)
     local = [[m.role, m.content, m.tool_call_id,
               [(c.tool_call_id, c.tool_name, c.arguments) for c in (m.tool_calls or [])]]
+             + ([parts_digest(m.parts)] if m.parts else [])       # other media, another turn
              for m in messages[last:]]
     names = sorted(getattr(t, "name", str(t)) for t in (tools or []))
     text = json.dumps([local, names], default=str, sort_keys=True)
@@ -84,7 +86,13 @@ def _encode_reply(reply: Any) -> Dict[str, Any]:
                "tool_call_id": getattr(reply, "tool_call_id", None)}
     if meta:
         out["meta"] = meta
+    if getattr(reply, "parts", None):                  # media the model made
+        out["parts"] = [p.to_record() for p in reply.parts]
     return out
+
+
+def _decode_parts(data: Dict[str, Any]) -> Optional[List[Any]]:
+    return [MediaPart.from_record(p) for p in data["parts"]] if data.get("parts") else None
 
 
 def _decode_reply(data: Dict[str, Any]) -> Any:
@@ -92,9 +100,9 @@ def _decode_reply(data: Dict[str, Any]) -> Any:
         from motif_ai.core.llm import ToolCallRequest
         return ToolCallMessage(role=data["role"], content=data["content"], tool_calls=[
             ToolCallRequest(i, n, a) for i, n, a in data["calls"]], meta=data.get("meta"),
-            provider_state=data.get("provider_state"))
+            provider_state=data.get("provider_state"), parts=_decode_parts(data))
     return Message(role=data["role"], content=data["content"], tool_call_id=data.get("tool_call_id"),
-                   meta=data.get("meta"))
+                   meta=data.get("meta"), parts=_decode_parts(data))
 
 
 class BaseNode:

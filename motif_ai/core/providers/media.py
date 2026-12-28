@@ -21,6 +21,8 @@ refused).  Bytes are not copied or encoded until a request is made, and a part's
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import mimetypes
 import os
 from dataclasses import dataclass, field, replace
@@ -204,6 +206,49 @@ class MediaPart:
             raise LLMError("this media part has no mime_type")
         return f"data:{self.mime_type};base64,{self.b64()}"
 
+    # -- what is recorded and shown: never the bytes ---------------------------------------------------
+
+    @property
+    def sha256(self) -> Optional[str]:
+        """The hash of the bytes (``None`` for a url or a file id)."""
+        return hashlib.sha256(self.data).hexdigest() if self.data is not None else None
+
+    def summary(self) -> Dict[str, Any]:
+        """What events, traces and the run record show of this part: kind, type, size, hash, name, and where it
+        lives (a url without its query string, which may hold a signature)."""
+        out: Dict[str, Any] = {"kind": self.kind, "mime_type": self.mime_type}
+        if self.data is not None:
+            out.update(size=len(self.data), sha256=self.sha256)
+        if self.url:
+            parts = urlsplit(self.url)
+            out["url"] = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+        if self.file_id:
+            out["file_id"] = self.file_id
+        if self.name:
+            out["name"] = self.name
+        return out
+
+    def marker(self) -> str:
+        """One line that stands for this part in text (what memory keeps of it): ``[image: cat.png, 41 KB]``."""
+        label = self.name or (urlsplit(self.url).path.rsplit("/", 1)[-1] if self.url else None) or self.file_id or ""
+        size = ""
+        if self.data is not None:
+            size = f"{len(self.data) / 1024:.0f} KB" if len(self.data) >= 1024 else f"{len(self.data)} B"
+        return "[" + self.kind + (": " + ", ".join(x for x in (label, size) if x) if label or size else "") + "]"
+
+    def to_record(self) -> Dict[str, Any]:
+        """The whole part as plain data (bytes stay bytes: the run record's codec writes them), for a record
+        that must give the part back exactly."""
+        return {"kind": self.kind, "mime_type": self.mime_type, "data": self.data, "url": self.url,
+                "file_id": self.file_id, "name": self.name}
+
+    @staticmethod
+    def from_record(data: Dict[str, Any]) -> "MediaPart":
+        cls = {"image": ImagePart, "document": DocumentPart, "audio": AudioPart, "video": VideoPart}.get(
+            data.get("kind", ""), MediaPart)
+        return cls(mime_type=data.get("mime_type"), data=data.get("data"), url=data.get("url"),
+                   file_id=data.get("file_id"), name=data.get("name"))
+
     def with_limits_checked(self, limits: Optional[MediaLimits] = None) -> "MediaPart":
         lim = limits or _limits
         if self.size > lim.max_part_bytes:
@@ -272,3 +317,34 @@ def decode_media(b64: str, mime_type: Optional[str], *, kind: Optional[Type[Medi
         raise LLMError("the model sent media that is not valid base64") from None
     return (kind or MediaPart).from_bytes(data, mime_type or sniff_mime(data) or "application/octet-stream",
                                           name=name, limits=replace(lim, mime_types=None, check_content=False))
+
+
+def prepare_parts(parts: Optional[Iterable[Any]], limits: Optional[MediaLimits] = None) -> Optional[List[MediaPart]]:
+    """The parts of a call, checked: a list of :class:`MediaPart` within the request limits, or ``None`` for none."""
+    if not parts:
+        return None
+    out = list(parts)
+    for part in out:
+        if not isinstance(part, MediaPart):
+            raise TypeError(f"parts must be MediaPart objects (ImagePart, DocumentPart, ...); got {type(part).__name__}")
+    check_request_media(out, limits)
+    return out
+
+
+def marker_suffix(parts: Optional[Sequence[MediaPart]]) -> str:
+    """The text that stands for ``parts`` after the user's words (empty for none)."""
+    return "".join("\n" + p.marker() for p in parts) if parts else ""
+
+
+def parts_digest(parts: Optional[Sequence[MediaPart]]) -> str:
+    """A hash of what the parts hold, to tell one call's media from another's (empty for none)."""
+    if not parts:
+        return ""
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(json.dumps(p.summary(), sort_keys=True, default=str).encode())
+    return h.hexdigest()
+
+
+def summaries(parts: Optional[Sequence[MediaPart]]) -> Optional[List[Dict[str, Any]]]:
+    return [p.summary() for p in parts] if parts else None

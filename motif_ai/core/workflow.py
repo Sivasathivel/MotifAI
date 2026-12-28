@@ -71,6 +71,7 @@ from motif_ai.core.context import next_episode_tag
 from motif_ai.core import instances as _instances
 from motif_ai.core.providers import structured as _structured
 from motif_ai.core.providers.base import current_structured, structured_scope as _structured_scope
+from motif_ai.core.providers.media import marker_suffix, prepare_parts, summaries
 from motif_ai.core.exceptions import StructuredOutputError as _StructuredOutputError
 from motif_ai.core.replay_hook import Live, current_replayer
 from motif_ai.core.datadir import workflow_db_path
@@ -158,7 +159,9 @@ class AgentState:
 
     def record_response(self, response: Message, latency: float, memory: float) -> None:
         with self._counters_lock:
-            self.history.append(response)
+            # Media goes with the turn it was sent in (and the reply to it): history keeps the words.
+            self.history[:] = [replace(m, parts=None) if m.parts else m for m in self.history]
+            self.history.append(replace(response, parts=None) if response.parts else response)
             self.call_count += 1
             self.total_latency += latency
             self.total_memory += memory
@@ -661,6 +664,7 @@ class Workflow:
         *,
         refs: Optional[Sequence[Any]] = None,
         schema: Any = None,
+        parts: Optional[Sequence[Any]] = None,
     ) -> Message:
         """Send a message to a named agent and return the reply.
 
@@ -677,6 +681,12 @@ class Workflow:
             an agent's name (its newest note), a node from :meth:`latest_node`, or a
             ``StateNode``.  They are shown in their own section, always, and count against the
             memory budget.  Only within one workflow.
+        parts:
+            Pictures, documents, sound or video that go with this message
+            (:class:`~motif_ai.core.providers.media.MediaPart`, e.g. ``ImagePart.from_file("a.png")``),
+            the same for every provider.  They go to the model with this turn only; the agent's memory
+            and history keep your words and a one-line marker (``[image: a.png, 41 KB]``).  Media the
+            model makes is in ``reply.parts``.  See ``motif_ai.core.providers.media``.
         schema:
             A Pydantic model class or a JSON Schema dict: the reply is then an object of it,
             validated and returned as ``Message.parsed`` (``content`` holds the JSON text).  One
@@ -684,17 +694,18 @@ class Workflow:
             The repair is a second turn of the conversation.  See
             ``motif_ai.core.providers.structured``.
         """
+        parts = prepare_parts(parts)
         if schema is not None:
-            return self._send_structured(agent_name, user_input, _parent_span_id, refs, schema)
+            return self._send_structured(agent_name, user_input, _parent_span_id, refs, schema, parts)
         # In a context of its own: what is bound for this call (see observability.bind_call)
         # does not leak into the caller's.
         response = contextvars.copy_context().run(
-            self._send_in_turn, agent_name, user_input, _parent_span_id, refs)
+            self._send_in_turn, agent_name, user_input, _parent_span_id, refs, parts)
         mark_returned(getattr(response, "call_id", None))     # in the caller's context
         return response
 
     def _send_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
-                      refs: Optional[Sequence[Any]]) -> Message:
+                      refs: Optional[Sequence[Any]], media: Optional[List[Any]] = None) -> Message:
         """:meth:`_send` in this agent's turn (a no-op unless the runtime orders turns)."""
         with agent_turn(self._get_agent_state(agent_name).fifo):
             replayer = current_replayer()
@@ -703,10 +714,10 @@ class Workflow:
                 if not isinstance(answer, Live):
                     return answer
                 user_input = answer.user_input
-            return self._send(agent_name, user_input, _parent_span_id, refs)
+            return self._send(agent_name, user_input, _parent_span_id, refs, media)
 
     def _send(self, agent_name: str, user_input: str, _parent_span_id: str,
-              refs: Optional[Sequence[Any]]) -> Message:
+              refs: Optional[Sequence[Any]], media: Optional[List[Any]] = None) -> Message:
         state = self._get_agent_state(agent_name)
         refs = self._expand_refs(refs) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
@@ -730,6 +741,7 @@ class Workflow:
                 workflow_name=self.name,
                 agent_name=agent_name,
                 prompt_preview=user_input[:200],
+                media=summaries(media),
             ))
 
         in_guards = self._guard_list(state, "input")
@@ -740,14 +752,15 @@ class Workflow:
                 self._guard_failed(op, call, agent_name, span_id, _parent_span_id, time.time(), exc)
                 raise
         out_guards = self._guard_list(state, "output")
+        user_input += marker_suffix(media)         # what is remembered of the media: a line of text
 
         prepared = None
         if state.memory is not None:
-            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
+            prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs, media)
             op_prepared(op, prepared)
             context = prepared.context
         else:
-            state.history.append(Message(role="user", content=user_input))
+            state.history.append(Message(role="user", content=user_input, parts=media))
             op_input(op, user_input)
             context = state.history.copy()
 
@@ -881,30 +894,30 @@ class Workflow:
         return None
 
     def _send_structured(self, agent_name: str, user_input: str, parent: str, refs: Any,
-                         schema: Any) -> Message:
+                         schema: Any, parts: Any = None) -> Message:
         compiled, request = self._structured_plan(agent_name, schema)
         text, tries = user_input, 0
         while True:
             with _structured_scope(request):
-                reply = self.send(agent_name, text, parent, refs=refs)
+                reply = self.send(agent_name, text, parent, refs=refs, parts=parts)
             done = self._structured_result(compiled, reply, tries)
             if done is not None:
                 return done
             problem = _structured.parse_reply(compiled, reply.content or "")[1]
-            text, tries, refs = self._REPAIR.format(problem=problem), tries + 1, None
+            text, tries, refs, parts = self._REPAIR.format(problem=problem), tries + 1, None, None
 
     async def _send_structured_async(self, agent_name: str, user_input: str, parent: str, refs: Any,
-                                     schema: Any) -> Message:
+                                     schema: Any, parts: Any = None) -> Message:
         compiled, request = self._structured_plan(agent_name, schema)
         text, tries = user_input, 0
         while True:
             with _structured_scope(request):
-                reply = await self.send_async(agent_name, text, parent, refs=refs)
+                reply = await self.send_async(agent_name, text, parent, refs=refs, parts=parts)
             done = self._structured_result(compiled, reply, tries)
             if done is not None:
                 return done
             problem = _structured.parse_reply(compiled, reply.content or "")[1]
-            text, tries, refs = self._REPAIR.format(problem=problem), tries + 1, None
+            text, tries, refs, parts = self._REPAIR.format(problem=problem), tries + 1, None, None
 
     async def send_async(
         self,
@@ -914,18 +927,20 @@ class Workflow:
         *,
         refs: Optional[Sequence[Any]] = None,
         schema: Any = None,
+        parts: Optional[Sequence[Any]] = None,
     ) -> Message:
         """Async variant of :meth:`send` with full tool-use loop support.
 
         Identical to :meth:`send` except that
         :meth:`~motif_ai.core.nodes.AgentNode.execute_async` is called,
-        which resolves tool calls when the agent has a ``toolset`` configured.  ``refs`` as for
-        :meth:`send`; ``schema`` as for :meth:`send`.
+        which resolves tool calls when the agent has a ``toolset`` configured.  ``refs``, ``schema`` and
+        ``parts`` as for :meth:`send`.
         """
+        parts = prepare_parts(parts)
         if schema is not None:
-            return await self._send_structured_async(agent_name, user_input, _parent_span_id, refs, schema)
+            return await self._send_structured_async(agent_name, user_input, _parent_span_id, refs, schema, parts)
         # A task copies the context: what is bound for this call does not leak into the caller's.
-        turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs)
+        turn = self._send_async_in_turn(agent_name, user_input, _parent_span_id, refs, parts)
         if current_sink() is not None:      # the runtime counts the CPU time of the op (TD-1)
             turn = cpu_timed(turn, CpuAccount())
         response = await asyncio.create_task(turn)
@@ -933,7 +948,7 @@ class Workflow:
         return response
 
     async def _send_async_in_turn(self, agent_name: str, user_input: str, _parent_span_id: str,
-                                  refs: Optional[Sequence[Any]]) -> Message:
+                                  refs: Optional[Sequence[Any]], media: Optional[List[Any]] = None) -> Message:
         async with agent_turn_async(self._get_agent_state(agent_name).fifo):
             replayer = current_replayer()
             if replayer is not None:             # a replay: answered from the record, or live
@@ -941,10 +956,10 @@ class Workflow:
                 if not isinstance(answer, Live):
                     return answer
                 user_input = answer.user_input
-            return await self._send_async(agent_name, user_input, _parent_span_id, refs)
+            return await self._send_async(agent_name, user_input, _parent_span_id, refs, media)
 
     async def _send_async(self, agent_name: str, user_input: str, _parent_span_id: str,
-                          refs: Optional[Sequence[Any]]) -> Message:
+                          refs: Optional[Sequence[Any]], media: Optional[List[Any]] = None) -> Message:
         state = self._get_agent_state(agent_name)
         refs = (await offload(self._expand_refs, refs)) if refs else None
         tag = next_episode_tag() if state.memory is not None else None
@@ -966,6 +981,7 @@ class Workflow:
                 workflow_name=self.name,
                 agent_name=agent_name,
                 prompt_preview=user_input[:200],
+                media=summaries(media),
             ))
 
         in_guards = self._guard_list(state, "input")
@@ -977,17 +993,18 @@ class Workflow:
                 self._guard_failed(op, call, agent_name, span_id, _parent_span_id, time.time(), exc)
                 raise
         out_guards = self._guard_list(state, "output")
+        user_input += marker_suffix(media)         # what is remembered of the media: a line of text
 
         prepared = None
         transcript: List[Message] = []
         if state.memory is not None:
             # Off the event loop: the search and the embedding must not stall other agents.
             prepared = await offload(
-                state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
+                state.memory.prepare, user_input, state.agent.system_prompt, tag, refs, media)
             op_prepared(op, prepared)
             context = prepared.context
         else:
-            state.history.append(Message(role="user", content=user_input))
+            state.history.append(Message(role="user", content=user_input, parts=media))
             op_input(op, user_input)
             context = state.history.copy()
 
@@ -1158,14 +1175,17 @@ class Workflow:
         _parent_span_id: str = "",
         *,
         refs: Optional[Sequence[Any]] = None,
+        parts: Optional[Sequence[Any]] = None,
     ) -> Generator[str, None, Message]:
-        """Like :meth:`send`, but yields the reply as it is written.
+        """Like :meth:`send`, but yields the reply as it is written.  ``parts`` as for :meth:`send`
+        (the reply is text only: media a model makes is not streamed).
 
         The state block is never shown.  The generator's return value (``StopIteration.value``,
         or the result of ``yield from``) is the reply :class:`~motif_ai.core.llm.Message`.
         A model that cannot stream yields the whole reply as one piece.  With memory on, the
         state block is read after the visible reply is complete; see ``early_return``.
         """
+        media = prepare_parts(parts)
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
         if replayer is not None:                     # a replay: answered from the record, or live
@@ -1179,13 +1199,13 @@ class Workflow:
             user_input = answer.user_input
         if not self._streams(state):
             return (yield from _tapped(self, agent_name, self._stream(
-                agent_name, user_input, _parent_span_id, refs)))
+                agent_name, user_input, _parent_span_id, refs, media)))
         # With the runtime, the agent's turn is held while the caller reads, and given back when
         # the stream ends, is closed, fails, or is dropped.
         turn = acquire_turn(state.fifo)
         try:
             return (yield from _tapped(self, agent_name, self._stream(
-                agent_name, user_input, _parent_span_id, refs, _held=turn is not None)))
+                agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None)))
         finally:
             if turn is not None:
                 turn.release()
@@ -1196,11 +1216,12 @@ class Workflow:
         user_input: str,
         _parent_span_id: str,
         refs: Optional[Sequence[Any]],
+        media: Optional[List[Any]] = None,
         _held: bool = False,
     ) -> Generator[str, None, Message]:
         state = self._get_agent_state(agent_name)
         if not self._streams(state):
-            message = self.send(agent_name, user_input, _parent_span_id, refs=refs)
+            message = self.send(agent_name, user_input, _parent_span_id, refs=refs, parts=media)
             if message.content:
                 yield message.content
             return message
@@ -1210,7 +1231,7 @@ class Workflow:
         if _policy.active():                  # a policy limit on turns (once per turn)
             _policy.gate_turn(self, agent_name)
         span_id = new_span_id()
-        self._emit_start(agent_name, span_id, _parent_span_id, user_input)
+        self._emit_start(agent_name, span_id, _parent_span_id, user_input, media)
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
         op = op_begin(self, "stream", agent_name, span_id, _parent_span_id)
@@ -1222,8 +1243,9 @@ class Workflow:
             in_guards = self._guard_list(state, "input")
             if in_guards:
                 user_input = _guardrails.run_sync(in_guards, self, agent_name, "input", user_input)
+            user_input += marker_suffix(media)
             if state.memory is None:
-                state.history.append(Message(role="user", content=user_input))
+                state.history.append(Message(role="user", content=user_input, parts=media))
                 op_input(op, user_input)
                 parts: List[str] = []
                 try:
@@ -1235,7 +1257,7 @@ class Workflow:
                     raise
                 response = Message(role="assistant", content="".join(parts))
             else:
-                prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs)
+                prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs, media)
                 op_prepared(op, prepared)
                 pieces: "queue.Queue[Any]" = queue.Queue()
                 reader = context.run(
@@ -1280,8 +1302,10 @@ class Workflow:
         _parent_span_id: str = "",
         *,
         refs: Optional[Sequence[Any]] = None,
+        parts: Optional[Sequence[Any]] = None,
     ) -> AsyncIterator[str]:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
+        media = prepare_parts(parts)
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
         if replayer is not None:                     # a replay: answered from the record, or live
@@ -1293,14 +1317,14 @@ class Workflow:
                 return
             user_input = answer.user_input
         if not self._streams(state):
-            async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs):
+            async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs, media):
                 _events.token(self, agent_name, piece)
                 yield piece
             return
         turn = await acquire_turn_async(state.fifo)
         try:
             async for piece in self._stream_async(
-                    agent_name, user_input, _parent_span_id, refs, _held=turn is not None):
+                    agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None):
                 _events.token(self, agent_name, piece)
                 yield piece
         finally:
@@ -1313,11 +1337,12 @@ class Workflow:
         user_input: str,
         _parent_span_id: str,
         refs: Optional[Sequence[Any]],
+        media: Optional[List[Any]] = None,
         _held: bool = False,
     ) -> AsyncIterator[str]:
         state = self._get_agent_state(agent_name)
         if not self._streams(state):
-            message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs)
+            message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs, parts=media)
             if message.content:
                 yield message.content
             return
@@ -1327,7 +1352,7 @@ class Workflow:
         if _policy.active():                  # a policy limit on turns (once per turn)
             await offload(_policy.gate_turn, self, agent_name)
         span_id = new_span_id()
-        self._emit_start(agent_name, span_id, _parent_span_id, user_input)
+        self._emit_start(agent_name, span_id, _parent_span_id, user_input, media)
         start = time.time()
         context, call = call_context(self._observability, self.trace_id, span_id)
         op = op_begin(self, "stream_async", agent_name, span_id, _parent_span_id)
@@ -1351,8 +1376,9 @@ class Workflow:
             if in_guards:
                 user_input = await _guardrails.run_async(
                     in_guards, self, agent_name, "input", user_input)
+            user_input += marker_suffix(media)
             if state.memory is None:
-                state.history.append(Message(role="user", content=user_input))
+                state.history.append(Message(role="user", content=user_input, parts=media))
                 op_input(op, user_input)
                 parts: List[str] = []
                 stream = state.agent.stream_execute(state.history.copy())
@@ -1369,7 +1395,7 @@ class Workflow:
                 response = Message(role="assistant", content="".join(parts))
             else:
                 prepared = await offload(
-                    state.memory.prepare, user_input, state.agent.system_prompt, tag, refs)
+                    state.memory.prepare, user_input, state.agent.system_prompt, tag, refs, media)
                 op_prepared(op, prepared)
                 reader, pieces = open_reader(prepared, state.memory.config.protocol.recall)
                 while (piece := await pieces.get()) is not done:
@@ -1424,11 +1450,12 @@ class Workflow:
 
         reader.visible.add_done_callback(store)
 
-    def _emit_start(self, agent_name, span_id, parent_span_id, user_input) -> None:
+    def _emit_start(self, agent_name, span_id, parent_span_id, user_input, media=None) -> None:
         if self._observability:
             _safe_emit(self._observability, AgentCallStart(
                 trace_id=self.trace_id, span_id=span_id, parent_span_id=parent_span_id,
-                workflow_name=self.name, agent_name=agent_name, prompt_preview=user_input[:200]))
+                workflow_name=self.name, agent_name=agent_name, prompt_preview=user_input[:200],
+                media=summaries(media)))
 
     def _emit_error(self, agent_name, span_id, parent_span_id, start, exc, op=None,
                     prepared=None) -> None:

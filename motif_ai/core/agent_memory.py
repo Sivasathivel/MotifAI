@@ -786,7 +786,8 @@ class AgentMemory:
     # ------------------------------------------------------------------
 
     def prepare(self, user_input: str, base_prompt: str, tag: Optional[str] = None,
-                refs: Optional[List[Dict[str, str]]] = None) -> PreparedTurn:
+                refs: Optional[List[Dict[str, str]]] = None,
+                parts: Optional[List[Any]] = None) -> PreparedTurn:
         store = self._get_store()  # raises if the store cannot start: a configuration error
         self._register_for_maintenance(store)
         self._ensure_resumed(store)
@@ -795,7 +796,7 @@ class AgentMemory:
         self.wait_pending()        # the previous reply's state block, if it is still arriving
         with cpu_permit(), self._foreground():     # the permit only after that wait (FR-SCH-04)
             seq = store.current_seq
-            prepared = self._prepare(store, user_input, base_prompt, tag, ref_nodes)
+            prepared = self._prepare(store, user_input, base_prompt, tag, ref_nodes, parts)
             prepared.store_seq = seq
             return prepared
 
@@ -859,7 +860,8 @@ class AgentMemory:
         return None if reply is None else strip_control_blocks(reply)
 
     def _prepare(self, store: MemoryStore, user_input: str, base_prompt: str,
-                 tag: Optional[str] = None, ref_nodes: Sequence[StateNode] = ()) -> PreparedTurn:
+                 tag: Optional[str] = None, ref_nodes: Sequence[StateNode] = (),
+                 parts: Optional[List[Any]] = None) -> PreparedTurn:
         recovered = False
         resumed_open: Optional[Dict[str, Any]] = None
         abandoned: Optional[Dict[str, Any]] = None
@@ -942,9 +944,9 @@ class AgentMemory:
             context.extend((user, assistant))
         reminder = state_reminder(self.config.protocol)
         if reminder and self.config.protocol.reminder_as == "user":
-            context.append(Message(role="user", content=f"{user_input}\n\n{reminder}"))
+            context.append(Message(role="user", content=f"{user_input}\n\n{reminder}", parts=parts))
         else:
-            context.append(Message(role="user", content=user_input))
+            context.append(Message(role="user", content=user_input, parts=parts))
             if reminder:
                 context.append(Message(role="system", content=reminder))
         return PreparedTurn(
