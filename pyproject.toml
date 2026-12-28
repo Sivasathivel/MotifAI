@@ -76,6 +76,7 @@ include = ["motif_ai", "motif_ai.*"]
 
 [tool.setuptools.package-data]
 "motif_ai.agentos.v1" = ["*.proto", "*.pyi"]
+"motif_ai.cli.ui" = ["static/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

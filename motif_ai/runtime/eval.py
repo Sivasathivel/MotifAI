@@ -634,7 +634,7 @@ class Runner:
         record: Optional[Record] = None
         needs_record = any(k in expect for k in ("trajectory", "memory", "budget")) or \
             (expect.get("output") or {}).get("agent") or self.mode == "live"
-        if needs_record and result.run_id:
+        if result.run_id:                                       # always: it names the application the eval belongs to
             try:
                 store, row = find_run(result.run_id)
             except (RunNotFound, AmbiguousRun) as exc:
@@ -643,7 +643,8 @@ class Runner:
                 try:
                     result.application_id = row["application_id"]
                     result.run_id = row["run_id"]
-                    record = read_record(store, row["run_id"], self.prices)
+                    if needs_record:
+                        record = read_record(store, row["run_id"], self.prices)
                 finally:
                     store.close()
         if record is not None:

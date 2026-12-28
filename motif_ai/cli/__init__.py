@@ -173,6 +173,13 @@ def _build_parser() -> argparse.ArgumentParser:
     trc.add_argument("--format", choices=("text", "chrome", "otlp"), default="text",
                      help="text (default); chrome (trace-event JSON for Perfetto); otlp (OTLP/JSON)")
 
+    ui = sub.add_parser("ui", help="a local, read-only web page over the run store",
+                        description="Serves runs, timeline, op graph, turn inspector, diff, stats, sessions, "
+                                    "prompts, live events and eval reports on 127.0.0.1 only. Read only. The "
+                                    "address printed holds a random token after #; open that address.")
+    ui.add_argument("--port", type=int, default=0, metavar="N", help="port (default: a free one)")
+    ui.add_argument("--ready-file", metavar="FILE", help="write the address to FILE (owner-only) once listening")
+
     evl = sub.add_parser("eval", help="check what an application does: eval cases, recorded or live",
                          usage=f"{PROG} eval SUITE [--mode recorded|live] [--case NAME] [--junit FILE] [--json] "
                                f"[--max-cost USD] [--judge MODEL]\n       {PROG} eval capture RUN [--op ID] "

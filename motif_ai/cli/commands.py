@@ -35,7 +35,7 @@ def dispatch(ns, app_args: List[str]) -> int:
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
                "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions,
-               "stats": _stats, "prompts": _prompts, "eval": _eval}.get(ns.command)
+               "stats": _stats, "prompts": _prompts, "eval": _eval, "ui": _ui}.get(ns.command)
     if handler:
         return handler(ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
@@ -508,6 +508,16 @@ def _trace(ns) -> int:
     finally:
         store.close()
     return 0
+
+
+def _ui(ns) -> int:
+    from motif_ai.cli.ui import server
+    if not 0 <= ns.port <= 65535:
+        raise CliError("--port must be 0-65535")
+    try:
+        return server.serve(ns.port, ready_file=ns.ready_file)
+    except OSError as exc:
+        raise CliError(f"cannot listen on 127.0.0.1:{ns.port}: {exc}", 5) from None
 
 
 def _eval(ns) -> int:

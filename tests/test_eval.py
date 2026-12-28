@@ -242,3 +242,10 @@ def test_eval_show_refuses_a_plain_run(tmp_path, env, recorded):
 def test_junit_cleans_control_characters():
     result = ev.CaseResult("c\x01ase", "error", "recorded", message="bad \x00 text")
     ET.fromstring(ev.junit_xml("s", [result]))
+
+
+def test_an_eval_with_only_output_checks_is_still_stored(tmp_path, env, recorded):
+    _, _, run_id = recorded
+    path = suite(tmp_path, f'[[case]]\nname = "o"\nsource = "{run_id}"\n[case.expect]\noutput = {{ contains = ["RESULT"] }}\n')
+    done = motif(tmp_path, env, "eval", path, "--json")
+    assert json.loads(done.stdout)["eval_run_id"]
