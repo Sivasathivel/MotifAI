@@ -135,6 +135,19 @@ class Gemini(WireFormat):
     def stream_url(self, llm: Any) -> str:
         return self._base(llm, "streamGenerateContent") + "?alt=sse"
 
+    _DURATION = re.compile(r"\A(\d+(?:\.\d+)?)s\Z")
+
+    def retry_hint(self, headers: Mapping[str, str], body: Any) -> Optional[float]:
+        """Google puts the wait in the error body: ``error.details[]`` has a ``RetryInfo`` with ``retryDelay``
+        (``"3.5s"``); the ``Retry-After`` header is used when there is no such detail."""
+        error = body.get("error") if isinstance(body, dict) else None
+        for detail in (error.get("details") or []) if isinstance(error, dict) else []:
+            if isinstance(detail, dict) and str(detail.get("@type", "")).endswith("RetryInfo"):
+                found = self._DURATION.match(str(detail.get("retryDelay", "")))
+                if found:
+                    return float(found.group(1))
+        return super().retry_hint(headers, body)
+
     def mark_stream(self, payload: Dict[str, Any]) -> None:
         """Streaming is the address, not a body field (the API rejects an unknown ``stream`` field)."""
 

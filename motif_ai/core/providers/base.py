@@ -174,6 +174,18 @@ class Provider:
         except (TypeError, ValueError):
             return None
 
+    def retry_hint(self, headers: Mapping[str, str], body: Any) -> Optional[float]:
+        """Seconds the server asks us to wait, from the headers or the error reply's JSON ``body`` (``None``
+        when it is not JSON).  The default is the headers' ``retry_after``; a provider that puts its hint in
+        the body (Google) overrides this, so a provider written before this hook keeps working."""
+        return self.retry_after(headers)
+
+    def should_retry(self, status: int, headers: Mapping[str, str], body: Any) -> Optional[bool]:
+        """The server's own word on whether this failed request is worth repeating: ``True`` (repeat it, even
+        on a status we would not), ``False`` (do not, even on one we would), or ``None`` (no opinion: the
+        status decides, shared 429/500/502/503/504 plus ``retry_statuses``)."""
+        return None
+
     def error_detail(self, body: Any) -> Optional[str]:
         """A clearer message for an error reply's JSON body than its ``error.message``, or ``None``."""
         return None

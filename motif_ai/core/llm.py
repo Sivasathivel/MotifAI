@@ -13,6 +13,7 @@ subclassing.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -184,6 +185,7 @@ class LLM:
         observability: Optional[ObservabilityHook] = None,
         stream_usage: Optional[bool] = None,
         provider: Union[str, Provider, None] = None,
+        retry_max_delay: float = 60.0,
         **kwargs: Any,
     ) -> None:
         #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
@@ -197,6 +199,11 @@ class LLM:
                 if endpoint.endswith(suffix):
                     endpoint = endpoint[: -len(suffix)]
                     break
+        #: The longest wait a server may ask of us before a retry; a longer one is not waited for (the call fails
+        #: at once, saying so) so that a reply like ``Retry-After: 86400`` cannot park an agent for a day.
+        if not (isinstance(retry_max_delay, (int, float)) and retry_max_delay >= 0):
+            raise ValueError("retry_max_delay must be a number of seconds, 0 or more")
+        self.retry_max_delay = float(retry_max_delay)
         self.endpoint = endpoint or self.provider.default_endpoint() or None
         self.model = model
         self._extra_headers = headers or {}
@@ -304,6 +311,42 @@ class LLM:
     # Core HTTP
     # ------------------------------------------------------------------
 
+    _PROSE_HINT = re.compile(r"(?:try again|retry|wait)[^.]{0,20}\b(?:in|after|for)\b\s*\d", re.IGNORECASE)
+
+    def _retry_plan(self, attempt: int, resp: requests.Response, detail: str
+                    ) -> "tuple[Optional[float], str, float, str]":
+        """What to do about a failed reply: ``(delay, source, hint, advice)``.  ``delay`` is the seconds to wait
+        before the next attempt, or ``None`` for no retry (the call fails with ``advice`` added to its message).
+        ``source`` is ``header`` / ``body`` (the server asked), else ``backoff``; ``hint`` what it asked."""
+        status, headers = resp.status_code, getattr(resp, "headers", None) or {}
+        try:
+            body: Any = resp.json()
+        except Exception:                                    # noqa: BLE001  (not JSON)
+            body = None
+        said = self.provider.should_retry(status, headers, body)
+        if not (self._retryable(status) if said is None else said):
+            return None, "", 0.0, " (the server said not to retry)" if said is False else ""
+        if attempt >= self.max_retries:
+            words = (" The server's message asks for a wait in words only; MotifAI does not read those."
+                     if self._PROSE_HINT.search(detail or "") else "")
+            return None, "", 0.0, (f" (gave up after {attempt + 1} attempts; raise max_retries or retry_base_delay, "
+                                   f"or put this LLM in an LLMPool with a fallback.{words})")
+        source = "header"
+        hint = self.provider.retry_after(headers)
+        if hint is None:
+            source, hint = "body", self.provider.retry_hint(headers, body)
+        if hint is None:
+            advice = ""
+            if self._PROSE_HINT.search(detail or ""):
+                advice = (" (the server's message asks for a wait in words only; MotifAI does not read those and used "
+                          f"its own back-off from retry_base_delay={self.retry_base_delay:g} s)")
+            return min(self.retry_base_delay * (2 ** attempt), 60.0), "backoff", 0.0, advice
+        if hint > self.retry_max_delay:
+            return None, source, hint, (f" (the server asked to wait {hint:g} s, over retry_max_delay="
+                                        f"{self.retry_max_delay:g} s: not waiting; raise retry_max_delay to wait that "
+                                        "long, or use a fallback provider)")
+        return hint, source, hint, ""
+
     def _report(self, resp: requests.Response) -> None:
         """Tell the provider's limit (when it is adaptive) what the provider answered."""
         status = getattr(resp, "status_code", None)
@@ -339,13 +382,14 @@ class LLM:
         """
         hooks, _trace_id, _span_id, call = self._hooks(_trace_id, _span_id)
         payload = self.provider.build_request(self, messages, tools, kwargs)
-        hdrs = self.provider.headers(self)
         url = self.provider.url(self)
-        send, hdrs = self.provider.prepare(self, url, payload, hdrs)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
 
         for attempt in range(self.max_retries + 1):
+            # A token and a signature are made for each attempt: a retry after a long wait must not send an
+            # expired one (a SigV4 signature is valid for 5 minutes).
+            send, hdrs = self.provider.prepare(self, url, payload, self.provider.headers(self))
             if hooks:
                 _emit_all(hooks, LLMRequestStart(
                     trace_id=_trace_id, span_id=_span_id,
@@ -395,24 +439,24 @@ class LLM:
                 break
 
             detail = self._error_detail(resp)
-            if self._retryable(resp.status_code) and attempt < self.max_retries:
+            delay, source, hint, advice = self._retry_plan(attempt, resp, detail)
+            if delay is not None:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
                 )
-                delay = self._retry_delay(attempt, resp)
                 if hooks:
                     _emit_all(hooks, LLMRetry(
                         trace_id=_trace_id, span_id=_span_id,
                         endpoint=url, model=model_name, attempt=attempt,
                         status_code=resp.status_code, delay_s=delay,
-                        reason=detail[:120],
+                        reason=detail[:120], hint_source=source, hint_s=hint,
                     ))
                 time.sleep(delay)
                 continue
 
-            # Permanent error — raise immediately with full detail.
+            # Permanent error, or no more retries — raise immediately with full detail.
             raise requests.HTTPError(
-                f"API error {resp.status_code}: {detail}", response=resp
+                f"API error {resp.status_code}: {detail}{advice}", response=resp
             )
         else:
             # Exhausted all retries on a retryable error.
@@ -516,14 +560,13 @@ class LLM:
     ) -> Generator[str, None, None]:
         hooks, trace_id, span_id, call = self._hooks("", "")
         payload = self.provider.build_request(self, messages, None, kwargs, stream=True)
-        hdrs = self.provider.headers(self)
         url = self.provider.stream_url(self)
-        send, hdrs = self.provider.prepare(self, url, payload, hdrs)
         model_name = self.model or ""
         last_exc: Exception = RuntimeError("No attempts made.")
         resp = None
         started = time.time()
         for attempt in range(self.max_retries + 1):
+            send, hdrs = self.provider.prepare(self, url, payload, self.provider.headers(self))   # fresh per attempt
             if hooks:
                 _emit_all(hooks, LLMRequestStart(
                     trace_id=trace_id, span_id=span_id,
@@ -548,20 +591,20 @@ class LLM:
             if resp.ok:
                 break
             detail = self._error_detail(resp)
-            if self._retryable(resp.status_code) and attempt < self.max_retries:
+            delay, source, hint, advice = self._retry_plan(attempt, resp, detail)
+            if delay is not None:
                 last_exc = requests.HTTPError(
                     f"API error {resp.status_code}: {detail}", response=resp
                 )
-                delay = self._retry_delay(attempt, resp)
                 if hooks:
                     _emit_all(hooks, LLMRetry(
                         trace_id=trace_id, span_id=span_id, endpoint=url, model=model_name,
                         attempt=attempt, status_code=resp.status_code, delay_s=delay,
-                        reason=detail[:120]))
+                        reason=detail[:120], hint_source=source, hint_s=hint))
                 time.sleep(delay)
                 continue
             raise requests.HTTPError(
-                f"API error {resp.status_code}: {detail}", response=resp
+                f"API error {resp.status_code}: {detail}{advice}", response=resp
             )
         else:
             raise last_exc

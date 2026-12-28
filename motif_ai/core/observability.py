@@ -264,6 +264,10 @@ class LLMRetry(ObservabilityEvent):
     status_code: int = 0       # 0 for connection / timeout errors
     delay_s: float = 0.0
     reason: str = ""
+    #: where ``delay_s`` came from: ``header`` or ``body`` (the server asked), ``backoff`` (our own)
+    hint_source: str = "backoff"
+    #: what the server asked for, in seconds (0 when it did not ask)
+    hint_s: float = 0.0
 
 
 # -- Tool events ---------------------------------------------------------------

@@ -36,7 +36,7 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured
+from motif_ai.core.providers.base import Reply, StructuredRequest, current_structured, header_value
 from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -68,6 +68,11 @@ class AnthropicMessages(WireFormat):
                    "schema_enforcement_failed")
     #: 529 ``overloaded_error`` is transient (Anthropic's own SDKs retry it)
     retry_statuses = (529,)
+
+    def should_retry(self, status: int, headers: Mapping[str, str], body: Any) -> Optional[bool]:
+        """Anthropic says in ``x-should-retry`` whether a repeat can help."""
+        said = (header_value(headers, "x-should-retry") or "").strip().lower()
+        return {"true": True, "false": False}.get(said)
     carries_state = True
 
     def __init__(self, default_max_tokens: int = 4096, version: str = API_VERSION,
