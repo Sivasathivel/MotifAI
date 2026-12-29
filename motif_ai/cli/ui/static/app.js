@@ -63,6 +63,11 @@ function table(cols, rows) {
   return el("table", {}, el("thead", {}, el("tr", {}, cols.map((c) => el("th", { class: c.n ? "n" : "" }, c.h)))),
     el("tbody", {}, rows.map((r) => el("tr", {}, cols.map((c) => el("td", { class: c.n ? "n" : "" }, c.f(r)))))));
 }
+const costText = (c) => (c ? fmtCost(c.cost_usd) + (c.unpriced ? " +" : "") + (c.estimated ? " ~" : "") : "-");
+function costBar(value, max) {                       // a bar as long as `value` is of `max` (nothing when unpriced)
+  const pct = value && max ? Math.max(value / max * 100, 1) : 0;
+  return el("div", { class: "bar" }, pct ? el("span", { class: "model", style: { left: "0%", width: pct.toFixed(2) + "%" } }) : "");
+}
 const status = (s) => el("span", { class: s }, s);
 const link = (href, text) => el("a", { href }, text);
 
@@ -100,20 +105,23 @@ async function pendingView() {
 
 // ---- views -------------------------------------------------------------------------------------
 async function runsView(params) {
-  const f = { kind: params.get("kind") || "", tag: params.get("tag") || "", session: params.get("session") || "", commit: params.get("commit") || "" };
+  const f = { q: params.get("q") || "", kind: params.get("kind") || "", tag: params.get("tag") || "", session: params.get("session") || "", commit: params.get("commit") || "" };
   const data = await get("/api/runs", { ...f, limit: 100 });
   const apply = () => { const p = new URLSearchParams(); for (const k of Object.keys(f)) if (inputs[k].value) p.set(k, inputs[k].value); location.hash = "#/runs?" + p; };
   const inputs = {
+    q: el("input", { placeholder: "search id, app, status, tag, error", value: f.q }),
     kind: el("select", {}, ["", "run", "eval"].map((v) => el("option", { value: v, selected: v === f.kind }, v || "any kind"))),
     tag: el("input", { placeholder: "tag K=V,K=V", value: f.tag }),
     session: el("input", { placeholder: "session id", value: f.session }),
     commit: el("input", { placeholder: "commit, branch or tag", value: f.commit }),
   };
+  const top = Math.max(0, ...data.runs.map((r) => (r.cost && r.cost.cost_usd) || 0));
   show(el("h1", {}, "Runs"), el("div", { class: "row" }, Object.values(inputs), el("button", { onclick: apply }, "filter")),
     table([
       { h: "run", f: (r) => link(`#/run/${r.run_id}`, r.run_id.slice(0, 13)) }, { h: "kind", f: (r) => r.kind || "run" },
       { h: "status", f: (r) => status(r.status) }, { h: "exit", f: (r) => r.exit_code ?? "-" },
-      { h: "started", f: (r) => fmtTime(r.started) }, { h: "code", f: (r) => codeShort(r.code) }, { h: "application", f: (r) => r.application_id },
+      { h: "started", f: (r) => fmtTime(r.started) }, { h: "cost", n: 1, f: (r) => costText(r.cost) }, { h: "", f: (r) => costBar(r.cost && r.cost.cost_usd, top) },
+      { h: "code", f: (r) => codeShort(r.code) }, { h: "application", f: (r) => r.application_id },
       { h: "of", f: (r) => (r.parent_run_id ? link(`#/run/${r.parent_run_id}`, "replay of " + r.parent_run_id.slice(0, 8)) : "") },
     ], data.runs), el("p", { class: "tag" }, `${data.runs.length} of ${data.total}`));
 }
@@ -133,7 +141,7 @@ async function versionsView() {
 async function runView(id, params) {
   const [d, tl] = await Promise.all([get(`/api/run/${enc(id)}`), get(`/api/run/${enc(id)}/timeline`)]);
   const run = d.run, t = d.totals;
-  const tabs = [...(d.pending && d.pending.length ? ["waiting"] : []), "ops", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "code", "feedback"];
+  const tabs = [...(d.pending && d.pending.length ? ["waiting"] : []), "ops", "cost", "timeline", "graph", "events", ...(d.eval_cases ? ["cases"] : []), "code", "feedback"];
   const tab = params.get("tab") || (d.pending && d.pending.length ? "waiting" : d.eval_cases ? "cases" : "ops");
   const body = el("div", {});
   show(el("h1", {}, "Run ", run.run_id), el("div", { class: "row" }, status(run.status), el("span", { class: "tag" }, run.kind || "run"),
@@ -141,10 +149,10 @@ async function runView(id, params) {
     run.parent_run_id ? link(`#/run/${run.parent_run_id}`, "replay of " + run.parent_run_id.slice(0, 8)) : ""),
     el("div", { class: "tabs" }, tabs.map((n) => el("button", { class: n === tab ? "on" : "", onclick: () => { location.hash = `#/run/${id}?tab=${n}`; } }, n))), body);
   if (tab === "waiting") body.append(...d.pending.map((a) => askView(run.run_id, a, d.answers_allowed, () => setTimeout(route, 800))));
-  if (tab === "ops") body.append(table([{ h: "workflow", f: (r) => r.workflow_id }, { h: "agent/node", f: (r) => r.agent_id || r.node_id }, { h: "ops", n: 1, f: (r) => r.ops },
-    { h: "errors", n: 1, f: (r) => r.errors }, { h: "seconds", n: 1, f: (r) => Number(r.latency_s || 0).toFixed(3) }], d.ops));
+  if (tab === "ops") body.append(await opsFilterView(id, d.ops));
+  if (tab === "cost") body.append(costView(d.cost_split));
   if (tab === "timeline") body.append(timelineView(id, tl));
-  if (tab === "graph") body.append(await graphView(id));
+  if (tab === "graph") body.append(await graphView(id, params));
   if (tab === "events") body.append(await eventsView(id, run));
   if (tab === "cases") body.append(table([{ h: "case", f: (c) => c.name }, { h: "status", f: (c) => status(c.status) }, { h: "mode", f: (c) => c.mode },
     { h: "seconds", n: 1, f: (c) => Number(c.duration_s || 0).toFixed(2) }, { h: "run", f: (c) => (c.case_run_id ? link(`#/run/${c.case_run_id}`, c.case_run_id.slice(0, 13)) : "") },
@@ -160,6 +168,36 @@ async function runView(id, params) {
     { h: "score", n: 1, f: (f) => f.score ?? "" }, { h: "comment", f: (f) => f.comment || "" }, { h: "from", f: (f) => f.source }], d.feedback) : el("p", {}, "No feedback."));
 }
 
+function costView(split) {
+  const box = el("div", {});
+  for (const [by, rows] of [["agent", split.agent], ["model", split.model]]) {
+    const top = Math.max(0, ...rows.map((g) => g.cost_usd || 0));
+    box.append(el("h2", {}, "Cost by " + by), table([{ h: by, f: (g) => g.key }, { h: "turns", n: 1, f: (g) => g.turns },
+      { h: "cost", n: 1, f: (g) => costText(g) }, { h: "", f: (g) => costBar(g.cost_usd, top) }], rows));
+  }
+  box.append(el("p", { class: "tag" }, "+ some requests have no price (left out) · ~ priced now from [prices]"));
+  return box;
+}
+
+async function opsFilterView(id, summary) {        // the per-node summary, and a searchable list of the ops
+  const q = el("input", { placeholder: "search op id, kind, agent, service, state" });
+  const st = el("select", {}, ["", "completed", "failed", "outcome_unknown", "running"].map((v) => el("option", { value: v }, v || "any state")));
+  const list = el("div", {});
+  const run = async () => {
+    const d = await get(`/api/run/${enc(id)}/ops`, { q: q.value, state: st.value, limit: 200 });
+    list.replaceChildren(table([{ h: "op", f: (o) => link(`#/run/${id}/op/${o.op_id}`, o.op_id.slice(0, 13)) }, { h: "kind", f: (o) => o.kind },
+      { h: "agent/node", f: (o) => o.who }, { h: "workflow", f: (o) => o.workflow || "-" }, { h: "state", f: (o) => status(o.state) },
+      { h: "seconds", n: 1, f: (o) => (o.started && o.ended ? (o.ended - o.started).toFixed(3) : "-") }], d.ops),
+      el("p", { class: "tag" }, `${d.ops.length} of ${d.total}`));
+  };
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter") run().catch(fail); });
+  st.addEventListener("change", () => run().catch(fail));
+  await run();
+  return el("div", {}, table([{ h: "workflow", f: (r) => r.workflow_id }, { h: "agent/node", f: (r) => r.agent_id || r.node_id }, { h: "ops", n: 1, f: (r) => r.ops },
+    { h: "errors", n: 1, f: (r) => r.errors }, { h: "seconds", n: 1, f: (r) => Number(r.latency_s || 0).toFixed(3) }], summary),
+    el("h2", {}, "Ops"), el("div", { class: "row" }, q, st, el("button", { onclick: () => run().catch(fail) }, "search")), list);
+}
+
 function timelineView(id, tl) {
   const t0 = tl.started, end = Math.max(tl.ended || 0, ...tl.spans.map((s) => s.end), t0 + 0.001), span = end - t0;
   const box = el("div", {}, tl.omitted_ops ? el("p", { class: "tag" }, `${tl.omitted_ops} more ops are not drawn`) : "");
@@ -169,11 +207,34 @@ function timelineView(id, tl) {
   return box;
 }
 
-async function graphView(id) {
-  const g = await get(`/api/run/${enc(id)}/graph`, { max_ops: 300 });
+// Columns by dependency: an op sits one column right of its latest parent and of the op before it in its lane,
+// so branches that ran side by side line up and a long run is as wide as its longest chain, not as its op count.
+function graphColumns(nodes, edges) {
+  const lane = (n) => `${n.workflow || "-"}:${n.who}`, parents = new Map(), kids = new Map(), left = new Map();
+  for (const n of nodes) { parents.set(n.id, []); kids.set(n.id, []); }
+  for (const e of edges) if (parents.has(e.to) && kids.has(e.from)) { parents.get(e.to).push(e.from); kids.get(e.from).push(e.to); }
+  for (const n of nodes) left.set(n.id, parents.get(n.id).length);
+  const col = new Map(), last = new Map(), queue = nodes.filter((n) => left.get(n.id) === 0), byId = new Map(nodes.map((n) => [n.id, n]));
+  let head = 0, width = 0;
+  const place = (n) => {
+    const c = Math.max(0, last.has(lane(n)) ? last.get(lane(n)) + 1 : 0, ...parents.get(n.id).map((p) => (col.has(p) ? col.get(p) + 1 : 0)));
+    col.set(n.id, c); last.set(lane(n), c); width = Math.max(width, c + 1);
+  };
+  while (head < queue.length) {
+    const n = queue[head++]; place(n);
+    for (const k of kids.get(n.id)) { left.set(k, left.get(k) - 1); if (left.get(k) === 0) queue.push(byId.get(k)); }
+  }
+  for (const n of nodes) if (!col.has(n.id)) place(n);          // a cycle (not expected): after everything else
+  return { col, width };
+}
+
+async function graphView(id, params) {
+  const limit = Math.min(5000, Math.max(1, Number((params && params.get("limit")) || 500) || 500));
+  const g = await get(`/api/run/${enc(id)}/graph`, { max_ops: limit });
   const lanes = [...new Set(g.nodes.map((n) => `${n.workflow || "-"}:${n.who}`))];
-  const pos = new Map(g.nodes.map((n, i) => [n.id, { x: 20 + i * 26, y: 20 + lanes.indexOf(`${n.workflow || "-"}:${n.who}`) * 34 }]));
-  const root = svg("svg", { width: 40 + g.nodes.length * 26, height: 40 + lanes.length * 34 });
+  const { col, width } = graphColumns(g.nodes, g.edges);
+  const pos = new Map(g.nodes.map((n) => [n.id, { x: 20 + col.get(n.id) * 26, y: 20 + lanes.indexOf(`${n.workflow || "-"}:${n.who}`) * 34 }]));
+  const root = svg("svg", { width: 40 + width * 26, height: 40 + lanes.length * 34 });
   for (const e of g.edges) { const a = pos.get(e.from), b = pos.get(e.to); root.append(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y })); }
   g.nodes.forEach((n) => {
     const p = pos.get(n.id);
@@ -182,7 +243,10 @@ async function graphView(id) {
     box.append(svg("title", {}, `${n.kind} ${n.workflow || "-"}:${n.who} (${n.state})`));
     root.append(box);
   });
-  return el("div", { style: { overflow: "auto" } }, el("p", {}, lanes.map((l) => el("span", { class: "tag" }, l)), g.omitted ? `${g.omitted} more ops not drawn` : ""), root);
+  const more = el("input", { value: String(limit), size: 6, title: "ops to draw (at most 5000)" });
+  const draw = () => { location.hash = `#/run/${id}?tab=graph&limit=${enc(more.value)}`; };
+  return el("div", { style: { overflow: "auto" } }, el("div", { class: "row" }, "ops drawn", more, el("button", { onclick: draw }, "draw"),
+    g.omitted ? el("span", { class: "tag" }, `${g.omitted} more ops not drawn`) : ""), el("p", {}, lanes.map((l) => el("span", { class: "tag" }, l))), root);
 }
 
 async function eventsView(id, run) {
@@ -227,11 +291,12 @@ async function diffView(params) {
 async function statsView(params) {
   const by = params.get("by") || "agent", since = params.get("since") || "";
   const d = await get("/api/stats", { by, since });
-  const sel = el("select", {}, ["agent", "model", "prompt", "day"].map((v) => el("option", { value: v, selected: v === by }, v)));
+  const sel = el("select", {}, ["agent", "model", "prompt", "day", "run"].map((v) => el("option", { value: v, selected: v === by }, v)));
   const sin = el("input", { placeholder: "since 7d, 12h, 2026-12-01", value: since });
+  const top = Math.max(0, ...d.groups.map((g) => g.cost_usd || 0));
   show(el("h1", {}, "Stats"), el("div", { class: "row" }, sel, sin, el("button", { onclick: () => { location.hash = `#/stats?by=${sel.value}&since=${enc(sin.value)}`; } }, "show")),
     table([{ h: by, f: (g) => g.key }, { h: "turns", n: 1, f: (g) => g.turns }, { h: "requests", n: 1, f: (g) => g.requests }, { h: "in tokens", n: 1, f: (g) => fmtNum(g.prompt_tokens) },
-      { h: "out tokens", n: 1, f: (g) => fmtNum(g.completion_tokens) }, { h: "cost", n: 1, f: (g) => fmtCost(g.cost_usd) + (g.unpriced ? " +" : "") + (g.estimated ? " ~" : "") },
+      { h: "out tokens", n: 1, f: (g) => fmtNum(g.completion_tokens) }, { h: "cost", n: 1, f: (g) => costText(g) }, { h: "", f: (g) => costBar(g.cost_usd, top) },
       { h: "failed", n: 1, f: (g) => g.failed }, { h: "feedback", n: 1, f: (g) => g.feedback_avg ?? "-" }], d.groups),
     el("p", { class: "tag" }, "+ some requests have no price (left out) · ~ priced now from [prices]"));
 }

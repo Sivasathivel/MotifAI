@@ -185,4 +185,44 @@ def test_every_view_of_the_page_renders(served, tmp_path):
     done = subprocess.run(["node", os.path.join(here, "ui_smoke.js"), str(ready), os.path.join(STATIC, "app.js")],
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.count("ok ") == 17 and "!! " not in done.stdout
+    assert done.stdout.count("ok ") == 21 and "!! " not in done.stdout
+
+
+def test_runs_carry_their_cost_and_can_be_searched(served):
+    server, run_id = served
+    _, data = jcall(server, "/api/runs")
+    mine = next(r for r in data["runs"] if r["run_id"] == run_id)
+    assert set(mine["cost"]) == {"turns", "cost_usd", "unpriced", "estimated"} and mine["cost"]["turns"] == 2
+    assert jcall(server, f"/api/runs?q={run_id[:10].upper()}")[1]["total"] >= 1          # case ignored
+    none = jcall(server, "/api/runs?q=no-such-text-anywhere")[1]
+    assert none["runs"] == [] and none["total"] == 0
+    assert jcall(server, "/api/runs?q=" + "x" * 201)[0] == 400
+
+
+def test_a_run_splits_its_cost_by_agent_and_model(served):
+    server, run_id = served
+    _, run = jcall(server, f"/api/run/{run_id}")
+    split = run["cost_split"]
+    assert sum(g["turns"] for g in split["agent"]) == 2 and sum(g["turns"] for g in split["model"]) == 2
+    assert jcall(server, "/api/stats?by=run")[1]["groups"][0]["key"]
+
+
+def test_the_ops_of_a_run_can_be_searched_and_filtered_by_state(served):
+    server, run_id = served
+    _, everything = jcall(server, f"/api/run/{run_id}/ops")
+    assert everything["total"] == len(everything["ops"]) == 3
+    who = everything["ops"][0]["who"]
+    _, found = jcall(server, f"/api/run/{run_id}/ops?q={who.upper()}")
+    assert found["total"] >= 1 and all(who in o["who"] for o in found["ops"])
+    assert jcall(server, f"/api/run/{run_id}/ops?q=zzzz")[1]["ops"] == []
+    assert jcall(server, f"/api/run/{run_id}/ops?state=failed")[1]["total"] == 0
+    assert len(jcall(server, f"/api/run/{run_id}/ops?limit=1")[1]["ops"]) == 1
+    assert jcall(server, f"/api/run/{run_id}/ops?limit=0")[0] == 400
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the page")
+def test_the_graph_is_laid_out_by_dependency_not_by_op_count():
+    here = os.path.dirname(os.path.abspath(__file__))
+    done = subprocess.run(["node", os.path.join(here, "ui_layout.js"), os.path.join(STATIC, "app.js")],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stdout + done.stderr

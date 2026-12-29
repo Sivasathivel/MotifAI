@@ -8,12 +8,12 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional
 
 from motif_ai.core import pricing
 from motif_ai.runtime.runstore import BLOB_PREFIX, RunStore
 
-BY = ("agent", "model", "prompt", "day")
+BY = ("agent", "model", "prompt", "day", "run")
 
 
 class StatsError(ValueError):
@@ -41,8 +41,10 @@ def _row(key: str) -> Dict[str, Any]:
 
 
 def collect(store: RunStore, by: str, since: Optional[float] = None, agent: Optional[str] = None,
-            prices: Optional[Mapping[str, Mapping[str, float]]] = None) -> List[Dict[str, Any]]:
-    """Groups of turns (and their model requests) of every run in the store, largest cost first."""
+            prices: Optional[Mapping[str, Mapping[str, float]]] = None,
+            runs: Optional[Collection[str]] = None) -> List[Dict[str, Any]]:
+    """Groups of turns (and their model requests) of every run in the store (of the runs named
+    in ``runs``, when given), largest cost first."""
     if by not in BY:
         raise StatsError(f"--by {by!r}: use one of {', '.join(BY)}")
     prices = prices or {}
@@ -55,7 +57,13 @@ def collect(store: RunStore, by: str, since: Optional[float] = None, agent: Opti
     groups: Dict[str, Dict[str, Any]] = {}
     sql = ("SELECT t.run_id, t.op_id, t.agent_id, t.phases_json, t.model_json, o.state, o.issued "
            "FROM turn_provenance t LEFT JOIN ops o ON o.run_id=t.run_id AND o.op_id=t.op_id")
-    for turn in store.iter_query(sql):
+    params: tuple = ()
+    if runs is not None and 0 < len(runs) <= 500:                      # let the store skip the other runs' turns
+        params = tuple(runs)
+        sql += f" WHERE t.run_id IN ({','.join('?' * len(params))})"
+    for turn in store.iter_query(sql, params):
+        if runs is not None and turn["run_id"] not in runs:
+            continue
         issued = turn["issued"] or 0.0
         if since is not None and issued < since:
             continue
@@ -69,6 +77,8 @@ def collect(store: RunStore, by: str, since: Optional[float] = None, agent: Opti
             keys = [turn["agent_id"] or "-"]
         elif by == "prompt":
             keys = [(phases.get("prompt_hash") or "-")[:12]]
+        elif by == "run":
+            keys = [turn["run_id"]]
         elif by == "day":
             keys = [time.strftime("%Y-%m-%d", time.localtime(issued))] if issued else ["-"]
         else:

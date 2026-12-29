@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 
 MAX_LIMIT = 500
 MAX_TIMELINE_OPS = 5000
@@ -33,6 +33,13 @@ def _int(query: Mapping[str, str], key: str, default: int, low: int = 1, high: i
     if not low <= value <= high:
         raise ApiError(400, f"{key} must be between {low} and {high}")
     return value
+
+
+def _text(query: Mapping[str, str]) -> str:
+    text = query.get("q", "").strip().lower()
+    if len(text) > 200:
+        raise ApiError(400, "q must be at most 200 characters")
+    return text
 
 
 def _open_run(prefix: str):
@@ -77,15 +84,55 @@ def runs(query: Mapping[str, str]) -> Dict[str, Any]:
     if query.get("commit"):
         from motif_ai.runtime import coderef
         rows = [r for r in rows if coderef.matches(coderef.parse(r.get("code_ref")), query["commit"])]
+    text = _text(query)
+    if text:
+        rows = [r for r in rows if _matches(r, text)]
     rows.sort(key=lambda r: r["started"], reverse=True)
-    return {"runs": [_public(r) for r in rows[:limit]], "total": len(rows)}
+    shown = [_public(r) for r in rows[:limit]]
+    costs = _run_costs(query.get("app") or None, {r["run_id"] for r in shown})
+    for row in shown:
+        row["cost"] = costs.get(row["run_id"])
+    return {"runs": shown, "total": len(rows)}
+
+
+def _matches(row: Dict[str, Any], text: str) -> bool:
+    """Whether a run row holds ``text`` (case ignored) in its id, application, status, kind, command
+    line, tags or error."""
+    try:
+        tags = json.loads(row.get("config_json") or "{}").get("observability", {}).get("tags") or []
+    except (ValueError, AttributeError):
+        tags = []
+    fields = (row.get("run_id"), row.get("application_id"), row.get("status"), row.get("kind"),
+              row.get("argv_redacted"), row.get("error_json"), " ".join(str(t) for t in tags))
+    return any(text in str(f).lower() for f in fields if f)
+
+
+def _run_costs(app: Optional[str], run_ids: Set[str]) -> Dict[str, Dict[str, Any]]:
+    """Turns, cost and unpriced requests of each of ``run_ids``, from one pass over each store's turns."""
+    from motif_ai.runtime import stats
+    from motif_ai.runtime.runstore import open_all
+    out: Dict[str, Dict[str, Any]] = {}
+    if not run_ids:
+        return out
+    for store in open_all(app):
+        try:
+            for group in stats.collect(store, "run", prices=_prices(), runs=run_ids):
+                out[group["key"]] = {k: group[k] for k in ("turns", "cost_usd", "unpriced", "estimated")}
+        finally:
+            store.close()
+    return out
 
 
 def run(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
     store, row = _open_run(prefix)
     try:
         run_id = row["run_id"]
+        from motif_ai.runtime import stats
+        split = {by: [{k: g[k] for k in ("key", "turns", "cost_usd", "unpriced", "estimated")}
+                      for g in stats.collect(store, by, prices=_prices(), runs={run_id})]
+                 for by in ("agent", "model")}
         out = {"run": _public(row), "ops": store.ops_summary(run_id), "totals": _run_totals(store, run_id),
+               "cost_split": split,
                "has_events": _has_events(store, run_id), "feedback": store.feedback_of(run_id)[:200]}
         from motif_ai.runtime import coderef
         out["history"] = coderef.history({r["run_id"]: r for r in store.list_runs()}, row)
@@ -212,6 +259,35 @@ def graph(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
     store, row = _open_run(prefix)
     try:
         return views.graph_data(store, row["run_id"], _int(query, "max_ops", 500, 1, 5000))
+    finally:
+        store.close()
+
+
+def ops_list(prefix: str, query: Mapping[str, str]) -> Dict[str, Any]:
+    """The ops of a run in issue order, narrowed by ``q`` (case ignored, in the id, kind, agent or
+    service name or state) and ``state``."""
+    from motif_ai.runtime import views
+    text, state = _text(query), query.get("state", "")
+    limit = _int(query, "limit", 200, 1, 2000)
+    store, row = _open_run(prefix)
+    try:
+        found: List[Dict[str, Any]] = []
+        total = 0
+        for item in views.iter_ops(store, row["run_id"], order="seq, op_id"):
+            if state and item.get("state") != state:
+                continue
+            who = views._who(item)
+            if text and not any(text in str(f).lower()
+                                for f in (item["op_id"], item["kind"], who, item.get("workflow_id"),
+                                          item.get("state"))):
+                continue
+            total += 1
+            if len(found) < limit:
+                found.append({"op_id": item["op_id"], "kind": item["kind"], "who": who,
+                              "workflow": item.get("workflow_id"), "state": item.get("state"),
+                              "seq": item.get("seq"), "started": item.get("started"),
+                              "ended": item.get("ended")})
+        return {"run_id": row["run_id"], "ops": found, "total": total}
     finally:
         store.close()
 
@@ -352,6 +428,7 @@ ROUTES: List[Tuple[re.Pattern, Callable[..., Dict[str, Any]]]] = [
     (re.compile(r"/api/runs"), lambda m, q: runs(q)),
     (re.compile(r"/api/run/([^/]+)"), lambda m, q: run(m.group(1), q)),
     (re.compile(r"/api/run/([^/]+)/timeline"), lambda m, q: timeline(m.group(1), q)),
+    (re.compile(r"/api/run/([^/]+)/ops"), lambda m, q: ops_list(m.group(1), q)),
     (re.compile(r"/api/run/([^/]+)/graph"), lambda m, q: graph(m.group(1), q)),
     (re.compile(r"/api/run/([^/]+)/op/([^/]+)"), lambda m, q: op(m.group(1), m.group(2))),
     (re.compile(r"/api/pending"), lambda m, q: pending(q)),

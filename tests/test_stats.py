@@ -153,3 +153,20 @@ def test_openai_responses_and_streams_cached_tokens():
             next(gen)
     except StopIteration as stop:
         assert stop.value.meta["cached_tokens"] == 4
+
+
+def test_stats_by_run_and_for_chosen_runs_only(tmp_path):
+    store = seed(tmp_path)
+    store.begin_run(run_id="r2", application_id="app", argv=[], code_hash="h", config={}, host={})
+    store._conn.execute("INSERT INTO ops(run_id, op_id, seq, kind, workflow_id, agent_id, state, issued, started, ended)"
+                        " VALUES ('r2','p1',1,'agent','w','A','done',?,?,?)", (NOW, NOW, NOW + 1))
+    store._conn.execute("INSERT INTO turn_provenance(run_id, op_id, workflow_id, agent_id, conversation_id, turn,"
+                        " model_json, phases_json, reply_text, system_prompt) VALUES ('r2','p1','w','A','c',1,?,?,'r','s')",
+                        (json.dumps([{"n": 1, "model": "m1", "served": "m1", "prompt_tokens": 1, "completion_tokens": 1,
+                                      "cost_usd": 2.0}]), json.dumps({})))
+    every = {g["key"]: g for g in stats.collect(store, "run")}
+    assert every["r1"]["turns"] == 3 and every["r1"]["cost_usd"] == 0.75 and every["r2"]["cost_usd"] == 2.0
+    only = stats.collect(store, "run", runs={"r2"})
+    assert [g["key"] for g in only] == ["r2"]
+    assert [g["key"] for g in stats.collect(store, "agent", runs={"r1"})] == ["A", "B"]
+    assert stats.collect(store, "run", runs=set()) == []

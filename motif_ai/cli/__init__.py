@@ -247,7 +247,7 @@ def _build_parser() -> argparse.ArgumentParser:
                          description="Totals over the recorded runs. Cost is an estimate from the prices given "
                                      "(requests recorded without one are priced from [prices] now, and counted "
                                      "as `estimated`); a request with no price anywhere is `unpriced`, never free.")
-    sts.add_argument("--by", choices=("agent", "model", "prompt", "day"), default="agent")
+    sts.add_argument("--by", choices=("agent", "model", "prompt", "day", "run"), default="agent")
     sts.add_argument("--since", metavar="WHEN", help="7d, 12h, 30m or a date YYYY-MM-DD")
     sts.add_argument("--agent", metavar="A")
     sts.add_argument("--app", metavar="APPLICATION_ID")
