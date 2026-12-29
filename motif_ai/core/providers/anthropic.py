@@ -42,7 +42,8 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured, header_value
+from motif_ai.core.providers.base import (Reply, StructuredRequest, cite, current_structured, header_value,
+                                          hosted_call)
 from motif_ai.core.providers.files import (FileSource, MultipartBody, UploadedFile, check_id, file_call,
                                            json_object)
 from motif_ai.core.providers.media import MediaPart
@@ -64,6 +65,27 @@ FILES_BETA = "files-api-2025-04-14"
 _HOSTED = {"web_search": ("web_search_20250305", None),
            "web_fetch": ("web_fetch_20250910", "web-fetch-2025-09-10"),
            "code_execution": ("code_execution_20250522", "code-execution-2025-05-22")}
+
+
+def _note_blocks(meta: Dict[str, Any], blocks: List[Dict[str, Any]]) -> None:
+    """The tools the provider ran in a turn (``server_tool_use`` and its ``*_tool_result``), as ``meta["hosted_calls"]``:
+    a summary of each, never what it found."""
+    for block in blocks:
+        kind = block.get("type")
+        if kind == "server_tool_use":
+            given = block.get("input") or {}
+            hosted_call(meta, block.get("name") or "server_tool", "called",
+                        given.get("query") or given.get("url") or "")
+        elif kind and kind.endswith("_tool_result"):
+            result = block.get("content")
+            failed = isinstance(result, dict) and (result.get("error_code") or str(result.get("type", "")).endswith("_error"))
+            calls = meta.get("hosted_calls") or []
+            for entry in reversed(calls):                       # the newest call of this tool still awaiting its result
+                if entry["status"] == "called" and entry["kind"] == kind[:-len("_tool_result")]:
+                    entry["status"] = "failed" if failed else "completed"
+                    if isinstance(result, list):
+                        entry["results"] = len(result)
+                    break
 
 
 def _is_server_block(kind: Optional[str]) -> bool:
@@ -311,6 +333,7 @@ class AnthropicMessages(WireFormat):
         meta.update(sources)
         if searched:
             meta["hosted_tool_uses"] = searched
+            _note_blocks(meta, carried)
         if errors:
             meta["hosted_tool_errors"] = errors
         if state and not searched:
@@ -396,6 +419,7 @@ class AnthropicMessages(WireFormat):
                 end.state = [{"type": TURN_BLOCKS, "blocks": [held[i] for i in sorted(held)]}]
                 if state.scratch.get("server"):
                     end.meta["hosted_tool_uses"] = state.scratch["server"]
+                    _note_blocks(end.meta, [held[i] for i in sorted(held)])
             elif blocks:                                 # whole, in order: the API checks the signature
                 end.state = [blocks[i] for i in sorted(blocks)]
                 end.meta["thinking_blocks"] = len(blocks)

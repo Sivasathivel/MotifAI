@@ -305,6 +305,26 @@ def cite(meta: Dict[str, Any], url: Any, title: Any = "", text: Any = "") -> Non
                   "text": text[:300] if isinstance(text, str) else ""})
 
 
+#: most tools-the-provider-ran a reply's ``meta["hosted_calls"]`` lists
+MAX_HOSTED_CALLS = 32
+
+
+def hosted_call(meta: Dict[str, Any], kind: Any, status: Any = "", detail: Any = "",
+                results: Optional[int] = None) -> None:
+    """Note a tool the provider ran in ``meta["hosted_calls"]``: ``{"kind", "status", "detail", "results"}`` (the same
+    for every provider).  A summary only: ``detail`` is a query, a server and tool name, or a size, cut at 200
+    characters; never the code that ran, the output or the contents of a file.  At most ``MAX_HOSTED_CALLS``; an
+    entry equal to one already there is not added twice."""
+    found = meta.setdefault("hosted_calls", [])
+    entry: Dict[str, Any] = {"kind": str(kind)[:40], "status": str(status or "")[:40]}
+    if detail:
+        entry["detail"] = str(detail)[:200]
+    if isinstance(results, int) and not isinstance(results, bool):
+        entry["results"] = results
+    if len(found) < MAX_HOSTED_CALLS and entry not in found:
+        found.append(entry)
+
+
 class Provider:
     """An HTTP provider adapter.  Subclass, set ``name``, override what differs, register."""
 

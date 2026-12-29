@@ -11,6 +11,7 @@ Differences from Chat Completions that this adapter takes care of:
 * a picture is made by the hosted ``image_generation`` tool (``HostedTool``, kind ``image_generation``): it
   comes back on ``parts``, and a stream gives the finished picture as one ``MediaDelta`` (partial pictures
   the API streams while it draws are skipped);
+* a remote MCP server the provider calls for the model is the hosted ``mcp`` tool (see ``providers/mcp.py``);
 * ``store`` is sent as ``false`` unless the caller says otherwise: the SDK keeps the conversation
   itself, so the provider is not asked to keep a copy.
 
@@ -24,8 +25,9 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (MediaBuilder, Provider, Reply, StreamEnd, ToolCallBuilder, cite,
-                                          current_structured, sse_events)
+                                          current_structured, hosted_call, sse_events)
 from motif_ai.core.providers.files import OpenAIFiles
+from motif_ai.core.providers.mcp import mcp_wire
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _cached, _meta
 from motif_ai.core.providers.structured import state_as_object, strict_form
@@ -60,6 +62,37 @@ def _after_anchor(messages: List[Dict[str, Any]]) -> Any:
         if messages[i].get("role") == "assistant" and messages[i].get("anchor"):
             return [m for m in messages[:i] if m.get("role") == "system"] + messages[i + 1:], messages[i]["anchor"]
     return messages, None
+
+
+def _note_hosted(meta: Dict[str, Any], item: Dict[str, Any], llm: Any) -> None:
+    """What a tool the provider ran did, as ``meta["hosted_calls"]`` (a summary: never code, output or contents).  A
+    request to approve a tool is an error: nothing is approved on the developer's behalf."""
+    kind = item.get("type")
+    if kind == "mcp_approval_request":
+        raise LLMError(f"the server asks approval to run tool {item.get('name')!r} of MCP server "
+                       f"{item.get('server_label')!r}; MotifAI does not answer approval requests (none is given for "
+                       "you): set require_approval to 'never' for the tools you trust",
+                       endpoint=llm.endpoint, model=llm.model)
+    status = item.get("status") or ("failed" if item.get("error") else "completed")
+    if kind == "web_search_call":
+        action = item.get("action") or {}
+        hosted_call(meta, "web_search", status, action.get("query") or action.get("url") or action.get("type"))
+    elif kind == "file_search_call":
+        results = item.get("results")
+        hosted_call(meta, "file_search", status, ", ".join(str(q) for q in item.get("queries") or ()),
+                    len(results) if isinstance(results, list) else None)
+    elif kind == "code_interpreter_call":
+        code = item.get("code")
+        hosted_call(meta, "code_interpreter", status, f"{len(code)} characters of code" if isinstance(code, str) else "")
+    elif kind == "mcp_call":
+        hosted_call(meta, "mcp", status, f"{item.get('server_label')}.{item.get('name')}")
+    elif kind == "mcp_list_tools":
+        tools = item.get("tools")
+        hosted_call(meta, "mcp_list_tools", status, item.get("server_label"), len(tools) if isinstance(tools, list) else None)
+
+
+_HOSTED_ITEMS = ("web_search_call", "file_search_call", "code_interpreter_call", "mcp_call", "mcp_list_tools",
+                 "mcp_approval_request")
 
 
 def _text_block(role: str, text: str) -> Dict[str, Any]:
@@ -106,9 +139,11 @@ class OpenAIResponses(OpenAIFiles, Provider):
         return status in (400, 404) and "previous" in text and "response" in text and (
             "not found" in text or "expired" in text or "does not exist" in text)
 
-    hosted_kinds = ("web_search", "file_search", "code_interpreter", "image_generation")
+    hosted_kinds = ("web_search", "file_search", "code_interpreter", "image_generation", "mcp")
 
     def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        if tool.hosted_kind == "mcp":
+            return mcp_wire(tool.options)
         return {"type": tool.hosted_kind, **tool.options}
 
     def url(self, llm: Any) -> str:
@@ -178,6 +213,9 @@ class OpenAIResponses(OpenAIFiles, Provider):
                         text.append(part.get("refusal") or "")
             elif kind == "image_generation_call" and item.get("result"):      # a picture the model drew
                 images.append(decode_media(item["result"], None, kind=ImagePart))
+                hosted_call(sources, "image_generation", item.get("status") or "completed")
+            elif kind in _HOSTED_ITEMS:
+                _note_hosted(sources, item, llm)
             elif kind == "function_call":
                 calls.append(ToolCallRequest(tool_call_id=item["call_id"], tool_name=item["name"],
                                              arguments=json.loads(item.get("arguments") or "{}")))
@@ -241,8 +279,9 @@ class OpenAIResponses(OpenAIFiles, Provider):
                             media.add_part(part)
                         yield from media.drain()
                     end.parts = media.parts()
-                    if whole.meta.get("citations"):
-                        end.meta["citations"] = whole.meta["citations"]
+                    for key in ("citations", "hosted_calls"):
+                        if whole.meta.get(key):
+                            end.meta[key] = whole.meta[key]
                 if kind == "response.incomplete":
                     raw = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
                     end.reason = _REASON.get(raw, raw)

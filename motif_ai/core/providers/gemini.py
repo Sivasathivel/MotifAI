@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import urlsplit
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured
+from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured, hosted_call
 from motif_ai.core.providers.files import FileSource, StreamBody, UploadedFile, file_call, json_object
 from motif_ai.core.providers.media import MediaPart, decode_media
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
@@ -101,6 +101,8 @@ def _grounding(grounding: Any, meta: Dict[str, Any]) -> None:
         cite(meta, web.get("uri"), web.get("title"))
     if grounding.get("webSearchQueries"):
         meta["search_queries"] = list(grounding["webSearchQueries"])
+        hosted_call(meta, "google_search", "completed", ", ".join(str(q) for q in grounding["webSearchQueries"]),
+                    len(grounding.get("groundingChunks") or ()))
 
 class Gemini(WireFormat):
     name = "gemini"

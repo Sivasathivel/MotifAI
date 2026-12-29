@@ -140,6 +140,10 @@ def _newer(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Optional
     return a if a.get("updated_seq", 0) > b.get("updated_seq", 0) else b
 
 
+#: most entries of a node's ``evidence`` (the newest are kept when nodes merge)
+MAX_EVIDENCE = 40
+
+
 def merge_into_child(
     old: StateNode, child: StateNode, now_turn: int, config: MaintenanceConfig
 ) -> StateNode:
@@ -161,6 +165,7 @@ def merge_into_child(
     merged.provisional = old.provisional and child.provisional
     merged.refs = [dict(r) for r in {
         (r["agent_id"], r["node_id"]): r for r in old.refs + child.refs}.values()]
+    merged.evidence = [dict(e) for e in (old.evidence + child.evidence)[-MAX_EVIDENCE:]]
 
     merged.state_variables = {}
     for key in dict.fromkeys(list(old.state_variables) + list(child.state_variables)):

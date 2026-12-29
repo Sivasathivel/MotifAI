@@ -95,6 +95,10 @@ class StateNode:
     beliefs: Dict[str, Dict[str, Any]] = field(default_factory=_empty_beliefs)
     state_variables: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     refs: List[Dict[str, str]] = field(default_factory=list)
+    # What the provider's own tools did in these turns (``{"kind", "status", "detail", "results", "turn"}``, and the
+    # sources they found as ``{"kind": "sources", "urls": [...]}``): a trail of what the turn was based on.  A summary,
+    # kept as references (never the pages); not searched, not put in the prompt.
+    evidence: List[Dict[str, Any]] = field(default_factory=list)
     status: str = "hot"
     merged_into: Optional[str] = None
     created_step: int = 0

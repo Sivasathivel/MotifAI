@@ -382,6 +382,20 @@ def _kept(reply: Any) -> Optional[Dict[str, Any]]:
     return {"state": state, "response_id": response_id} if state or response_id else None
 
 
+def _evidence(reply: Any, turn: int) -> List[Dict[str, Any]]:
+    """What the provider's own tools did for this reply (``meta["hosted_calls"]``) and the sources it found
+    (``meta["citations"]``, as addresses), for the node of the turn.  Empty for a reply that used none."""
+    meta = getattr(reply, "meta", None) or {}
+    calls = meta.get("hosted_calls")
+    if not isinstance(calls, list) or not calls:
+        return []
+    out = [{**c, "turn": turn} for c in calls if isinstance(c, dict)]
+    urls = [c["url"] for c in meta.get("citations") or () if isinstance(c, dict) and c.get("url")][:5]
+    if urls:
+        out.append({"kind": "sources", "urls": urls, "turn": turn})
+    return out
+
+
 def _assistant(text: str, kept: Optional[Dict[str, Any]]) -> Message:
     """The assistant message of a remembered exchange, with what the provider wants kept (when it does)."""
     if not kept:
@@ -1235,6 +1249,7 @@ class AgentMemory:
             conversation_id=prepared.conversation_id, turn_start=prepared.turn,
             parent=parent, known_variables=known, config=self.config.protocol)
         node.refs = list(prepared.refs)
+        node.evidence = _evidence(response, prepared.turn)
 
         def record(role: str, content: Optional[str], **extra: Any) -> MessageRecord:
             return MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id,
@@ -1354,6 +1369,7 @@ class AgentMemory:
                 config=self.config.protocol)
             final.node_id = node.node_id  # a new version of the same node
             final.refs = list(prepared.refs)
+            final.evidence = _evidence(reply, prepared.turn)
             with self._lock:              # keep what was folded into the provisional node
                 final = self._refold(final)
                 for key in pending.overridden:        # remembered since: the newer value
@@ -1362,6 +1378,9 @@ class AgentMemory:
             nodes.append(final)
             node = final
             pending.usable = True
+        elif getattr(reply, "meta", None) and _evidence(reply, prepared.turn):
+            node.evidence = _evidence(reply, prepared.turn)       # no usable block: the provisional node gets it
+            nodes.append(node)
         kept = _kept(reply) if error is None else None
         record = MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
                                "assistant", raw, call_id=pending.call_id)
