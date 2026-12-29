@@ -579,12 +579,14 @@ async def _run_stdio(service: Service, ready) -> None:
         await _guarded(service.sessions.drop(key))
 
 
-def _ready_line(options: Options, run_id: str, per_client: bool) -> Dict[str, Any]:
+def _ready_line(options: Options, run_id: str, per_client: bool,
+                max_inflight: Optional[int] = None) -> Dict[str, Any]:
     host, port = options.host, options.port
     if options.sock is not None:
         port = options.sock.getsockname()[1]
     out = {"event": "ready", "transport": options.transport, "pid": os.getpid(), "run_id": run_id,
-           "sessions": "per-client" if per_client else "shared", "max_ops": options.max_ops}
+           "sessions": "per-client" if per_client else "shared", "max_ops": options.max_ops,
+           "max_inflight": max_inflight}
     if options.transport == "sse":
         out.update(host=host, port=port, url=f"http://{host if ':' not in host else '[' + host + ']'}:{port}/sse")
     return out
@@ -688,7 +690,11 @@ class Entry:
         counter = self._limit(options, loop, stop, hits)
 
         def ready() -> None:
-            _announce(_ready_line(options, ctx.identity.run_id, service.per_client), options)
+            log.info("serve: model calls in flight are capped at %d per process (runtime.max_inflight; "
+                     "BM-20: raise it for more concurrent sessions, about 75 KB per thread)",
+                     ctx.config.max_inflight)
+            _announce(_ready_line(options, ctx.identity.run_id, service.per_client,
+                                  ctx.config.max_inflight), options)
         transport = asyncio.create_task(_run_sse(service, options, ready) if options.transport == "sse"
                                         else _run_stdio(service, ready))
         reaper = asyncio.create_task(sessions.reap_loop())

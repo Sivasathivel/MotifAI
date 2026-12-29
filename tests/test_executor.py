@@ -105,3 +105,20 @@ def test_24_agents_answering_through_send_async_finish_within_1_15x_of_ideal():
     asyncio.run(wf.send_async("A0", "warm up"))
     best = min(asyncio.run(go()) for _ in range(3))      # the best of three: machine noise only adds
     assert best <= latency * 1.15
+
+
+def test_the_runtime_sizes_both_pools_from_max_inflight(tmp_path):
+    """BM-20: the cap on concurrent model calls is ``runtime.max_inflight``; nothing else sets it."""
+    import subprocess
+    import sys
+    code = ("from motif_ai.runtime.config import Config\n"
+            "from motif_ai.runtime import launcher\n"
+            "from motif_ai.runtime.resources import discover\n"
+            "from motif_ai.core.executor import executor_sizes\n"
+            "import dataclasses\n"
+            "config = dataclasses.replace(Config(), max_inflight=200)\n"
+            "launcher._apply_limits(config, discover())\n"
+            "print(executor_sizes())\n")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(tmp_path))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "{'model': 200, 'work': 200}"

@@ -119,7 +119,8 @@ class Config:
     loops: str = "on"                      # on: iterations of eligible loops overlap (spec 9.3, S2)
     include: Tuple[str, ...] = ()          # globs: also transform these files (spec 9.2, FR-INF-01)
     exclude: Tuple[str, ...] = ()          # globs: never transform these files
-    max_inflight: int = 64
+    max_inflight: int = 64                 # model calls (and memory jobs) in flight per process; more wait in waves.
+                                           # Raise it for many concurrent sessions: ~75 KB per thread (BM-20)
     cpu_reserve: Any = "auto"              # "auto" or an int
     shutdown_grace_s: float = 15.0
     vector_slots: Any = "auto"             # "auto" or an int: vector searches at once (MEMCHG-1)

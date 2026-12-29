@@ -9,7 +9,10 @@ memory writes.  The SDK therefore owns two bounded pools:
 * ``work``  -- memory reads and writes, reference expansion, tool-journal writes.
 
 Separate pools mean that slow model calls cannot starve the short memory work.  Both start
-threads on demand, so the default size costs nothing until it is used.
+threads on demand, so the default size costs nothing until it is used.  A process that makes more than
+``DEFAULT_WORKERS`` model calls at once (many ``serve`` sessions) runs the rest in waves: raise the size (the
+runtime's ``runtime.max_inflight`` does) at about 75 KB per thread.  BM-20 measured calls within 1.3x of ideal up
+to 64, and 1.7x at 256 and 3.3x at 1024 with the pool sized to match.
 
 ``offload`` and ``offload_model`` are drop-in replacements for ``asyncio.to_thread``: they copy
 the caller's context variables (the current trace span, for example) into the worker thread and

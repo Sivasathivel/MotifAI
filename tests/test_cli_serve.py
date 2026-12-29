@@ -309,6 +309,7 @@ def test_the_ready_line_is_on_stdout_for_sse(tmp_path, env, server):
     s.stop()
     line = json.loads(s.out.splitlines()[0])
     assert line["event"] == "ready" and line["run_id"] == s.ready["run_id"]
+    assert line["max_inflight"] == 64                # the cap on model calls in flight is visible (BM-20)
     assert "must not reach" not in s.out.split("\n", 1)[0]
 
 

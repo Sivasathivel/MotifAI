@@ -350,7 +350,10 @@ def _build_parser() -> argparse.ArgumentParser:
                                      "ops of every session are recorded in it. SSE on an address "
                                      "other than loopback needs a token (--token-env). Exit 0 "
                                      "stopped by signal after draining, 143 calls cancelled after "
-                                     "the grace period, 2 usage or configuration, 6 policy.")
+                                     "the grace period, 2 usage or configuration, 6 policy. At most "
+                                     "runtime.max_inflight (default 64) model calls run at once in the "
+                                     "server; raise it for more concurrent sessions (about 75 KB per "
+                                     "thread).")
     srv.add_argument("path", metavar="PATH")
     srv.add_argument("--workflow", required=True, metavar="ATTR",
                      help="name defined by the script: make(session) -> Workflow, or a Workflow")
