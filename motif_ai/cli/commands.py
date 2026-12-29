@@ -34,6 +34,9 @@ def dispatch(ns, app_args: List[str]) -> int:
         return _explain(ns)
     if ns.command == "inspect":
         return _inspect(ns)
+    if ns.command == "deploy":
+        from motif_ai.runtime.deploy.cli import run as _deploy
+        return _deploy(ns)
     handler = {"trace": _trace, "graph": _graph, "logs": _logs, "events": _events, "diff": _diff,
                "ps": _ps, "stop": _stop, "validate": _validate, "serve": _serve, "bench": _bench,
                "export": _export, "media": _media, "feedback": _feedback, "sessions": _sessions, "versions": _versions,
@@ -876,25 +879,32 @@ def _versions(ns) -> int:
     if ns.limit < 1:
         raise CliError("--limit must be at least 1")
     rows: List[Dict[str, Any]] = []
+    deployed: Dict[str, int] = {}
     for store in open_all(ns.app):
         try:
             rows.extend(store.list_runs(ns.runs))
+            for d in store.deployments(1000):
+                deployed[d["commit_id"]] = deployed.get(d["commit_id"], 0) + 1
         finally:
             store.close()
     rows.sort(key=lambda r: r["started"], reverse=True)
     groups = coderef.versions(rows[:ns.runs], cost_of=_run_cost if ns.cost else None)[:ns.limit]
+    for g in groups:
+        g["deployments"] = deployed.get(g["commit"], 0) if g.get("commit") else 0
     if ns.json:
         _emit({"versions": groups})
         return 0
     if not groups:
         print("no runs recorded")
         return 0
-    print(f"{'VERSION':34}  {'RUNS':>4}  {'REPLAYS':>7}  {'FAILED':>6}  {'EVALS':>7}  {'LAST':19}" + ("  COST" if ns.cost else ""))
+    shown = any(g["deployments"] for g in groups)
+    print(f"{'VERSION':34}  {'RUNS':>4}  {'REPLAYS':>7}  {'FAILED':>6}  {'EVALS':>7}" + ("  DEPLOYED" if shown else "")
+          + f"  {'LAST':19}" + ("  COST" if ns.cost else ""))
     for g in groups:
         evals = f"{g['evals_passed']}/{g['evals']}" if g["evals"] else "-"
         cost = "" if not ns.cost else "  " + ("-" if g["cost_usd"] is None else f"${g['cost_usd']:.4f}")
         print(f"{g['version'][:34]:34}  {g['runs']:>4}  {g['replays']:>7}  {g['failed']:>6}  {evals:>7}  "
-              f"{_fmt_time(g['last'])}{cost}")
+              + (f"{g['deployments'] or '-':>8}  " if shown else "") + f"{_fmt_time(g['last'])}{cost}")
     return 0
 
 

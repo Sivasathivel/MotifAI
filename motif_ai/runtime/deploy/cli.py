@@ -1,0 +1,156 @@
+"""The ``motif-ai deploy`` commands: plan, build, list, show.  Handlers raise :class:`CliError` with the exit code the
+spec gives (2 usage, 6 policy, 7 the run does not match the ref, 1 failure, 130 interrupted)."""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List
+
+from motif_ai.runtime.deploy.errors import DeployError
+
+
+def add_parser(sub) -> None:
+    dep = sub.add_parser("deploy", help="the code of a tested run as an image and the files to start it",
+                         description="Deploys the commit a finished run ran: `plan` checks, `build` writes the build folder "
+                                     "(Dockerfile, app/, run.sh or compose.yaml) and builds the image with docker or podman. "
+                                     "Nothing is deployed from uncommitted code; no secret is written to any file. Exit "
+                                     "codes: 0 ok, 2 usage, 6 refused by policy, 7 the run does not match the ref, 1 failure.")
+    dep.set_defaults(deploy_parser=dep)
+    dsub = dep.add_subparsers(dest="deploy_command", metavar="{plan,build,list,show}")
+    for name, text in (("plan", "check everything a build would do; changes nothing"),
+                       ("build", "write the build folder and build the image")):
+        p = dsub.add_parser(name, help=text)
+        p.add_argument("path", metavar="PATH", help="the script of the application, in the repository")
+        p.add_argument("--workflow", required=True, metavar="ATTR", help="name defined by the script (as for `serve`)")
+        p.add_argument("--ref", required=True, metavar="REF", help="branch, tag or commit to deploy")
+        p.add_argument("--run", required=True, metavar="RUN", help="the finished run that tested it (id or prefix)")
+        p.add_argument("--name", metavar="LABEL", help="service name (default: the script's name)")
+        p.add_argument("--target", default="local", metavar="T", help="local (Dockerfile, run.sh) or compose")
+        p.add_argument("--base-image", metavar="NAME@sha256:DIGEST", help="the image to build on (no default; [deploy] base_image)")
+        p.add_argument("--registry", metavar="PREFIX", help="registry prefix of the image ([deploy] registry)")
+        p.add_argument("--image", metavar="NAME:TAG", help="the image name (default REGISTRY/NAME:COMMIT)")
+        p.add_argument("--port", type=int, default=8000)
+        p.add_argument("--env", action="append", default=[], metavar="NAME", help="pass this variable's name to the container (repeatable)")
+        p.add_argument("--secret", action="append", default=[], metavar="NAME", help="same, and never written anywhere (repeatable)")
+        p.add_argument("--allow-file", action="append", default=[], metavar="GLOB", help="ship this file though it looks secret")
+        p.add_argument("--allow-dirty-run", action="store_true", help="accept a run of uncommitted changes that are still there")
+        p.add_argument("--allow-unpinned", action="store_true", help="accept requirements that are not pinned with ==")
+        p.add_argument("--repo", default=".", metavar="DIR", help="a directory inside the repository (default .)")
+        p.add_argument("--runtime", choices=("docker", "podman"), help="the container engine (default: docker, then podman)")
+        p.add_argument("--app", metavar="APPLICATION_ID", help="the store of this application id")
+        p.add_argument("--config", metavar="FILE")
+        p.add_argument("--json", action="store_true")
+        if name == "build":
+            p.add_argument("--out", metavar="DIR", help="the build folder (new; default motif-deploy-NAME-COMMIT)")
+            p.add_argument("--dry-run", action="store_true", help="write the files, build nothing, record nothing")
+            p.add_argument("--push", action="store_true", help="push the image; the tool never asks for a password")
+    lst = dsub.add_parser("list", help="deployments recorded, newest first")
+    lst.add_argument("--app", metavar="APPLICATION_ID")
+    lst.add_argument("--limit", type=int, default=20)
+    lst.add_argument("--json", action="store_true")
+    show = dsub.add_parser("show", help="one deployment")
+    show.add_argument("deployment", metavar="ID", help="an id or a prefix of it")
+    show.add_argument("--app", metavar="APPLICATION_ID")
+    show.add_argument("--json", action="store_true")
+
+
+def _request(ns, build: bool):
+    from motif_ai.runtime.deploy import service, source
+    from motif_ai.runtime.config import ConfigError, load_config
+    try:
+        root = source.repo_root(os.path.abspath(ns.repo))
+        cfg, _ = load_config(root, config_file=ns.config)
+    except ConfigError as exc:
+        raise DeployError(2, str(exc)) from None
+    rel = os.path.relpath(os.path.realpath(os.path.abspath(ns.path)), os.path.realpath(root))
+    if rel.startswith(".."):
+        raise DeployError(2, f"{ns.path} is not inside the repository {root}")
+    return service.Request(
+        ref=ns.ref, run=ns.run, path=rel.replace(os.sep, "/"), workflow=ns.workflow, repo=root, name=ns.name,
+        target=ns.target, base_image=ns.base_image, registry=ns.registry, image=ns.image, port=ns.port, env=ns.env,
+        secrets=ns.secret, allow_files=ns.allow_file, allow_dirty_run=ns.allow_dirty_run,
+        allow_unpinned=ns.allow_unpinned, application=ns.app, runtime=ns.runtime,
+        dry_run=getattr(ns, "dry_run", False), push=getattr(ns, "push", False), out=getattr(ns, "out", None),
+        configured_base_image=cfg.deploy_base_image, configured_registry=cfg.deploy_registry,
+        configured_allow_files=cfg.deploy_allow_files)
+
+
+def _show_plan(p: Dict[str, Any]) -> None:
+    print(f"ref        {p['ref']} -> {p['commit'][:12]}")
+    print(f"run        {p['run'][:12]}" + ("  (uncommitted changes; the image holds the commit)" if p["dirty_run"] else ""))
+    print(f"service    {p['name']}  ({p['app']} --workflow {p['workflow']}, port {p['port']}, target {p['target']})")
+    print(f"image      {p['image']}")
+    print(f"base       {p['base_image']}")
+    print(f"context    {p['files']} files, {p['bytes']} bytes, {p['context_hash'][:16]}")
+    names = [*p["env"], *p["secrets"]]
+    print("passes     MOTIF_MCP_TOKEN" + "".join(f", {n}" for n in names) + "  (names only; values come from the environment at start)")
+    for w in p["warnings"]:
+        print(f"warning    {w}")
+
+
+def run(ns) -> int:
+    from motif_ai.cli.commands import CliError, _emit, _fmt_time
+    cmd = ns.deploy_command
+    from motif_ai.runtime.deploy import service
+    if not cmd:
+        ns.deploy_parser.print_help()
+        return 2
+    try:
+        if cmd in ("plan", "build"):
+            req = _request(ns, cmd == "build")
+            res = service.build(req) if cmd == "build" else service.plan(req)
+            data = {**res.plan.as_dict(), "status": res.status, "out": res.out, "deployment": res.deploy_id,
+                    "image_digest": res.image_digest, "notes": res.notes}
+            if ns.json:
+                _emit({"deploy": data})
+                return 0
+            _show_plan(res.plan.as_dict())
+            if cmd == "plan":
+                print("files      " + ", ".join(res.notes) + ", plan.json")
+                print("nothing was written")
+            else:
+                print(f"folder     {res.out}")
+                print(f"status     {res.status}" + (f"  deployment {res.deploy_id}" if res.deploy_id else ""))
+                for note in res.notes:
+                    print(f"note       {note}")
+            return 0
+        from motif_ai.runtime.runstore import open_all
+        rows: List[Dict[str, Any]] = []
+        for store in open_all(ns.app):
+            try:
+                if cmd == "list":
+                    rows.extend(store.deployments(ns.limit))
+                else:
+                    found = store.deployment(ns.deployment)
+                    if found:
+                        rows.append(found)
+            finally:
+                store.close()
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        if cmd == "show":
+            if not rows:
+                raise DeployError(2, f"no such deployment: {ns.deployment}", "motif-ai deploy list shows them")
+            row = rows[0]
+            row["plan"] = json.loads(row.pop("plan_json") or "{}")
+            if ns.json:
+                _emit({"deployment": row})
+                return 0
+            for key in ("deploy_id", "created_at", "status", "ref", "commit_id", "run_id", "target", "workflow", "image",
+                        "image_digest", "base_image"):
+                value = _fmt_time(row[key]) if key == "created_at" else row[key]
+                print(f"{key:12} {value if value is not None else '-'}")
+            return 0
+        rows = rows[:ns.limit]
+        if ns.json:
+            for r in rows:
+                r.pop("plan_json", None)
+            _emit({"deployments": rows})
+            return 0
+        if not rows:
+            print("no deployments recorded")
+        for r in rows:
+            print(f"{r['deploy_id'][:12]}  {_fmt_time(r['created_at'])}  {r['status']:7}  {r['commit_id'][:12]}  "
+                  f"run {r['run_id'][:8]}  {r['image'] or '-'}")
+        return 0
+    except DeployError as exc:
+        raise CliError(str(exc), exc.code) from None

@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS events(
   node_id TEXT, kind TEXT, data TEXT, PRIMARY KEY(run_id, seq));
 CREATE INDEX IF NOT EXISTS runs_by_started ON runs(started);
 CREATE INDEX IF NOT EXISTS ops_by_agent ON ops(run_id, workflow_id, agent_id);
+CREATE TABLE IF NOT EXISTS deployments(
+  deploy_id TEXT PRIMARY KEY, created_at REAL NOT NULL, ref TEXT, commit_id TEXT NOT NULL, run_id TEXT NOT NULL,
+  target TEXT NOT NULL, workflow TEXT, image TEXT, image_digest TEXT, base_image TEXT, plan_json TEXT,
+  status TEXT NOT NULL, note TEXT);
 CREATE INDEX IF NOT EXISTS ops_by_node ON ops(run_id, workflow_id, node_id);
 CREATE INDEX IF NOT EXISTS prov_by_agent ON turn_provenance(run_id, workflow_id, agent_id);
 CREATE INDEX IF NOT EXISTS sio_by_node ON service_io(run_id, workflow_id, node_id);
@@ -86,7 +90,7 @@ CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
                "run_messages", "op_annotations", "feedback", "eval_cases")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
@@ -336,6 +340,44 @@ class RunStore:
         self._guard("feedback", go)
         return fid
 
+    def add_deployment(self, record: Dict[str, Any]) -> str:
+        """One deployment built from a promoted run (``motif-ai deploy build``).  The table is made here when the store
+        is older than schema 9.  ``record`` holds ref, commit, run_id, target, workflow, image, image_digest, base_image,
+        plan (a dict), status and note; no secret ever."""
+        deploy_id = f"{time.time_ns():x}{os.urandom(3).hex()}"
+
+        def go():
+            with self._conn:
+                for statement in _split(_DDL):
+                    if "deployments" in statement:
+                        self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT INTO deployments(deploy_id, created_at, ref, commit_id, run_id, target, workflow, image,"
+                    " image_digest, base_image, plan_json, status, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (deploy_id, time.time(), record.get("ref"), record["commit"], record["run_id"], record["target"],
+                     record.get("workflow"), record.get("image"), record.get("image_digest"), record.get("base_image"),
+                     json.dumps(record.get("plan") or {}, default=str), record["status"], record.get("note")))
+        self._guard("deployment", go)
+        return deploy_id
+
+    def deployments(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Deployments, newest first; empty for a store without the table."""
+        try:
+            return self._query("SELECT * FROM deployments ORDER BY created_at DESC LIMIT ?", (limit,))
+        except apsw.SQLError:
+            return []
+
+    def deployment(self, prefix: str) -> Optional[Dict[str, Any]]:
+        """The one deployment whose id starts with ``prefix`` (hex digits); None when none or several do."""
+        if not re.fullmatch(r"[0-9a-f]{1,32}", prefix or ""):
+            return None
+        try:
+            rows = self._query("SELECT * FROM deployments WHERE deploy_id LIKE ? ORDER BY created_at DESC LIMIT 2",
+                               (prefix + "%",))
+        except apsw.SQLError:
+            return None
+        return rows[0] if len(rows) == 1 else None
+
     def add_eval_case(self, run_id: str, name: str, status: str, mode: Optional[str],
                       case_run_id: Optional[str], duration_s: float, details: Dict[str, Any]) -> None:
         """One case result of an eval run.  Created here when the store is older than schema 7."""
@@ -376,7 +418,11 @@ class RunStore:
             rows = self._conn.execute(
                 f"SELECT run_id FROM runs WHERE status NOT IN ({_ACTIVE_SQL}) ORDER BY started DESC",
                 ACTIVE).fetchall()
-            doomed = [r[0] for r in rows[keep:]]
+            try:                                   # a run a deployment was promoted from is the evidence for it
+                promoted = {r[0] for r in self._conn.execute("SELECT run_id FROM deployments")}
+            except apsw.SQLError:                  # a store older than schema 9
+                promoted = set()
+            doomed = [r[0] for r in rows[keep:] if r[0] not in promoted]
             with self._conn:
                 for run_id in doomed:
                     for table in _RUN_TABLES:

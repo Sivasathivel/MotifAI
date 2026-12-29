@@ -425,6 +425,9 @@ def _build_parser() -> argparse.ArgumentParser:
     exp2.add_argument("--blob-limit", type=int, default=1 << 20, metavar="BYTES",
                       help="blobs over this size are listed, not inlined (default 1 MiB)")
 
+    from motif_ai.runtime.deploy.cli import add_parser as _add_deploy
+    _add_deploy(sub)
+
     runs = sub.add_parser("runs", help="run history")
     parser.set_defaults(runs_parser=runs)
     runs_sub = runs.add_subparsers(dest="runs_command", metavar="{list,show,prune}")
@@ -472,6 +475,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     if not ns.command:
         parser.print_help(sys.stderr)
+        return 2
+    if ns.command == "deploy" and not ns.deploy_command:
+        ns.deploy_parser.print_help(sys.stderr)
         return 2
     if ns.command == "runs" and not ns.runs_command:
         ns.runs_parser.print_help(sys.stderr)

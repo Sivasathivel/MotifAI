@@ -23,7 +23,7 @@ else:  # pragma: no cover - exercised on 3.10 only
 
 SCHEMA = 1
 ROOT_MARKERS = ("motif-ai.toml", "pyproject.toml")
-_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails", "policy", "llm"}
+_SECTIONS = {"runtime", "observability", "runs", "hitl", "replay", "guardrails", "policy", "llm", "deploy"}
 
 
 _HOOK = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_]\w*")
@@ -84,6 +84,9 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "observability.redact_patterns": ("regexes", None, None),
     "prices": ("prices", None, None),
     "llm.mcp_allowed_hosts": ("strs", None, "MOTIF_AI_MCP_HOSTS"),
+    "deploy.base_image": ("str", None, "MOTIF_AI_DEPLOY_BASE_IMAGE"),
+    "deploy.registry": ("str", None, "MOTIF_AI_DEPLOY_REGISTRY"),
+    "deploy.allow_files": ("strs", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
     "observability.otlp_content": ("enum", ("off", "preview", "full"), "MOTIF_AI_OTLP_CONTENT"),
     "observability.objective": ("hook", None, "MOTIF_AI_OBJECTIVE"),
@@ -146,6 +149,9 @@ class Config:
     otlp_content: str = "preview"        # text in `trace --format otlp`: off, preview (200 characters), full
     prices: Mapping[str, Mapping[str, float]] = field(default_factory=dict)   # [prices."model"]: USD per 1M tokens
     mcp_allowed_hosts: Tuple[str, ...] = ()   # hosts a provider-run `mcp` tool may reach (https); empty: any (see providers/mcp.py)
+    deploy_base_image: Optional[str] = None   # NAME@sha256:DIGEST of `motif-ai deploy` (no default: the operator chooses)
+    deploy_registry: Optional[str] = None     # registry prefix `deploy build --push` pushes to
+    deploy_allow_files: Tuple[str, ...] = ()  # file names/globs the deploy tool may ship although they look secret
     objective: Optional[str] = None      # "module:function": names a turn's objective (opt-in; see provenance)
     tags: Tuple[str, ...] = ()           # "key=value" labels of the run (``runs list --tag``)
     redact_patterns: Tuple[str, ...] = ()
@@ -222,6 +228,8 @@ class Config:
             },
             "prices": {k: dict(v) for k, v in self.prices.items()},
             "llm": {"mcp_allowed_hosts": list(self.mcp_allowed_hosts)},
+            "deploy": {"base_image": self.deploy_base_image, "registry": self.deploy_registry,
+                       "allow_files": list(self.deploy_allow_files)},
             "observability": {"capture": self.capture, "events": self.events,
                               "otlp_content": self.otlp_content,
                               "redact_patterns": list(self.redact_patterns),
@@ -257,7 +265,7 @@ _FIELD_OF_KEY = {
     "runtime.code_snapshot": "code_snapshot",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
+    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
