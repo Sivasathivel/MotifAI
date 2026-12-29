@@ -363,6 +363,23 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--max-ops", type=int, metavar="N", help="stop cleanly (drain, exit 0) after N "
                      "ops are recorded, so a supervisor restarts the server: bounds the run's "
                      "rows and a policy budget (internal ops such as guards count)")
+    srv.add_argument("--approve", action="append", default=[], metavar="SELECTOR",
+                     help="ask a person before a tool runs: all, effects, TOOL or WF:AGENT:TOOL; "
+                          "repeatable. The call waits for an answer (motif-ai answer, motif-ai ui "
+                          "--allow-answers, or --allow-mcp-answers)")
+    srv.add_argument("--pause-before", action="append", default=[], metavar="SELECTOR",
+                     help="pause before an agent turn or service call; as for run")
+    srv.add_argument("--pause-after", action="append", default=[], metavar="SELECTOR",
+                     help="pause after one, before its result is used; same selectors")
+    srv.add_argument("--pause-on", action="append", default=[], metavar="KIND",
+                     help="escalation: a guardrail block is shown to a person")
+    srv.add_argument("--interrupt-timeout-s", type=float, default=300.0, metavar="SECONDS",
+                     help="how long a call waits for an answer before it fails (default 300; 0: no "
+                          "limit); the server is never suspended")
+    srv.add_argument("--allow-mcp-answers", action="store_true",
+                     help="add the tool motif_answer so an MCP client can answer the interrupts of "
+                          "its own session; off by default, because a client that is a language "
+                          "model could approve its own actions")
     srv.add_argument("--config", metavar="FILE")
     srv.add_argument("-p", "--print", dest="print_level", choices=("error", "warn", "info", "all"),
                      default="warn", metavar="{info,all,warn,error}")

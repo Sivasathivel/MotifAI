@@ -1039,7 +1039,10 @@ def _serve(ns) -> int:
     options = serve.Options(attr=ns.workflow, transport=ns.transport, host=ns.host, port=ns.port,
                             token=token, ready_file=ns.ready_file, max_sessions=ns.max_sessions,
                             idle_s=ns.session_idle_s, max_message=ns.max_message_bytes,
-                            max_ops=ns.max_ops)
+                            max_ops=ns.max_ops, interrupt_timeout_s=ns.interrupt_timeout_s,
+                            allow_mcp_answers=ns.allow_mcp_answers, approve=tuple(ns.approve),
+                            pause_before=tuple(ns.pause_before), pause_after=tuple(ns.pause_after),
+                            pause_on=tuple(ns.pause_on))
     try:
         serve.prepare(options)
         return serve.serve_application(ns.path, options, config_file=ns.config,

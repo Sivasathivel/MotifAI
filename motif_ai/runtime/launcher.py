@@ -151,6 +151,7 @@ class Hitl:
     pause_after: tuple = ()                       # --pause-after SELECTOR
     pause_on: tuple = ()                          # --pause-on KIND
     events: Optional[str] = None                  # run --events FILE|-  (JSON lines, live)
+    serve_timeout_s: float = 300.0                # serve: how long a call waits for an answer (0: no limit)
 
     def __post_init__(self) -> None:
         self.inputs = dict(self.inputs or {})
@@ -268,7 +269,8 @@ def _start_hitl(config: Config, hitl: Hitl, journal, redactor, env, reject=(), u
     guardrails.configure(guards, prompts, hitl.override_guardrails, redactor.redact)
     guardrails.reset_counters()
     controller = hitl_module.Controller(mode, hitl.inputs if inputs is None else inputs, journal, redactor.redact,
-                                        set(reject), answers_dir, config.hitl_ui_timeout_s, inbox_dir)
+                                        set(reject), answers_dir, config.hitl_ui_timeout_s, inbox_dir,
+                                        hitl.serve_timeout_s)
     interrupts.configure_controller(controller)
     if hitl.override_guardrails:
         log.warning("--override-guardrails: guardrail blocks and escalations are let through "

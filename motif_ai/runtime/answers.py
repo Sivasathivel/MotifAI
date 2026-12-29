@@ -22,7 +22,7 @@ import time
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 MAX_ANSWER_BYTES = 64 * 1024
-SOURCES = ("ui", "cli")
+SOURCES = ("ui", "cli", "mcp")
 ACTIONS = ("approve", "reject", "edit")
 
 

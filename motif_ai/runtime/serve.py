@@ -8,8 +8,12 @@ The script is loaded (not run as ``__main__``) inside a run of the runtime, and 
 names what it defines: a function ``make(session) -> Workflow`` (one instance per client session;
 it must build ``Workflow(name, ..., instance=session)``), or a ``Workflow`` (one conversation shared
 by every client, said so in the readiness line).  The serve process is one run: every session's ops
-are in it.  Interrupts cannot be answered here (that is M8): points that would suspend are refused
-at start, and an ``interrupt()`` or guardrail escalation that still occurs fails that call only.
+are in it.  A served call that needs a person (an ``interrupt()``, a tool approval, a pause point or a guardrail
+escalation) waits: the tool call stays open, the interrupt is in the run journal (``motif-ai interrupts``, ``motif-ai
+answer``, the UI), and other sessions go on.  It ends when an answer arrives, after ``--interrupt-timeout-s``, when the
+client cancels or leaves, or when the server drains; the last three fail that call only.  An MCP client can see its own
+session's waiting interrupts in the resource ``workflow://<name>/pending`` and, only with ``--allow-mcp-answers``,
+answer them with the tool ``motif_answer`` (a client that is a language model could otherwise approve itself).
 
 Sessions are not a security boundary: whoever holds the access token may name any session.
 Isolation between users is Agent OS's (FR-SRV-01).
@@ -43,6 +47,8 @@ DEFAULT_IDLE_S = 900.0
 DEFAULT_MAX_MESSAGE = 1 << 20
 EVENTS_BUFFER = 1000
 HEARTBEAT_S = 15.0
+PROGRESS_S = 15.0                          # a waiting call tells a client that asked for progress
+ANSWER_TOOL = "motif_answer"
 _connection: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
     "motif_serve_connection", default=None)
 
@@ -82,6 +88,12 @@ class Options:
     max_ops: Optional[int] = None          # stop (drain, exit 0) after this many ops: a supervisor restarts
     sock: Any = None                       # the listening socket, bound before anything is recorded
     protocol_out: Any = None               # stdio: the real standard output, kept for the protocol
+    interrupt_timeout_s: float = 300.0     # how long a call waits for an answer (0: no limit)
+    allow_mcp_answers: bool = False        # offer the tool motif_answer
+    approve: tuple = ()                    # interrupt points, as `run` takes them
+    pause_before: tuple = ()
+    pause_after: tuple = ()
+    pause_on: tuple = ()
 
 
 @dataclass
@@ -208,6 +220,9 @@ def _surface(wf: Any) -> Dict[str, Any]:
         if safe in tools:
             raise ServeError(f"Agents {tools[safe][0]!r} and {agent_name!r} would both be served "
                              f"as the tool {safe!r}; rename one")
+        if safe == ANSWER_TOOL:
+            raise ServeError(f"the agent {agent_name!r} would be served as {ANSWER_TOOL!r}, the name "
+                             "of the answer tool; rename it")
         description = (state.agent.system_prompt or state.agent.role
                        or f"Send a message to the '{agent_name}' agent.")
         tools[safe] = (agent_name, description)
@@ -224,12 +239,14 @@ class Service:
     """The MCP server (low-level) and the state it shares with its transports."""
 
     def __init__(self, sessions: Sessions, surface: Dict[str, Any], options: Options,
-                 redact: Any) -> None:
+                 redact: Any, controller: Any = None) -> None:
         from mcp import types
         from mcp.server.lowlevel import Server
         from mcp.server.lowlevel.helper_types import ReadResourceContents
         self.sessions, self.surface, self.options, self.redact = sessions, surface, options, redact
         self.draining = False
+        self.controller = controller                # answers interrupts (mode "serve"), None in unit tests
+        self.progress_s = PROGRESS_S
         self.uvicorn: Any = None
         self.per_client = sessions.shared is None
         wf_name = surface["name"]
@@ -247,6 +264,17 @@ class Service:
                   "additionalProperties": False}
         tool_list = [types.Tool(name=name, description=description, inputSchema=schema)
                      for name, (_, description) in surface["tools"].items()]
+        if options.allow_mcp_answers:
+            answer_props: Dict[str, Any] = {"key": {"type": "string", "minLength": 1, "maxLength": 500},
+                                            "answer": {}}
+            if self.per_client:
+                answer_props["session"] = {"type": "string", "minLength": 1, "maxLength": MAX_KEY}
+            tool_list.append(types.Tool(
+                name=ANSWER_TOOL, description="Answer an interrupt a call of this session is waiting on "
+                "(see the resource 'pending'). A tool approval takes \"approve\", \"reject\", or "
+                "{\"action\": \"edit\", \"value\": {...arguments}}.",
+                inputSchema={"type": "object", "properties": answer_props, "required": ["key", "answer"],
+                             "additionalProperties": False}))
         service = self
 
         @self.server.list_tools()
@@ -255,13 +283,19 @@ class Service:
 
         @self.server.call_tool()
         async def _call_tool(name: str, arguments: Dict[str, Any]):
-            return await service.call(name, arguments)
+            if name == ANSWER_TOOL and options.allow_mcp_answers:
+                return await service.answer(arguments)
+            return await service.call(name, arguments, progress=service._progress_sender())
 
         @self.server.list_resources()
         async def _list_resources():
             out = [types.Resource(uri=f"workflow://{wf_name}/beliefs", name="beliefs",
                                   description=f"Belief state of the '{wf_name}' workflow "
                                               "(this connection's session).",
+                                  mimeType="application/json"),
+                   types.Resource(uri=f"workflow://{wf_name}/pending", name="pending",
+                                  description="Interrupts calls of this connection's session are waiting "
+                                              "for an answer to (payloads redacted).",
                                   mimeType="application/json")]
             for _, (agent, _) in surface["tools"].items():
                 out.append(types.Resource(
@@ -282,8 +316,42 @@ class Service:
             return check_key(explicit)
         return _connection.get() or uuid.uuid4().hex
 
-    async def call(self, name: str, arguments: Dict[str, Any]):
+    def _progress_sender(self):
+        """``send(progress, message)`` for the request being handled when its client asked for progress
+        (a progress token), else None."""
+        try:
+            ctx = self.server.request_context
+        except LookupError:
+            return None
+        token = getattr(getattr(ctx, "meta", None), "progressToken", None)
+        if token is None:
+            return None
+
+        async def send(progress: float, message: str) -> None:
+            await ctx.session.send_progress_notification(token, progress, message=message,
+                                                         related_request_id=ctx.request_id)
+        return send
+
+    async def _tell_progress(self, scope, send) -> None:
+        """While the call waits for an answer, say so every ``progress_s`` (the key and what is asked, never
+        the payload), so a client with an idle timeout keeps waiting and a model knows why it is slow."""
+        tick = 0
+        while True:
+            await asyncio.sleep(self.progress_s)
+            rows = self.controller.waiting_in(scope) if self.controller is not None else []
+            if not rows:
+                continue
+            tick += 1
+            first = rows[0]
+            more = f" (+{len(rows) - 1} more)" if len(rows) > 1 else ""
+            try:
+                await send(tick, f"waiting for an answer: key {first.key} ({first.label()}){more}")
+            except Exception:                                   # noqa: BLE001 - the client may be gone
+                return
+
+    async def call(self, name: str, arguments: Dict[str, Any], progress: Any = None):
         from motif_ai.core.exceptions import PolicyViolationError
+        from motif_ai.runtime.hitl import CallScope, current_call
         tool = self.surface["tools"].get(name)
         if tool is None:
             return _text(f"unknown tool {name!r}", True)
@@ -302,6 +370,10 @@ class Service:
         except ServeError as exc:
             log.error("serve: %s", exc)
             return _text(str(exc), True)
+        scope = CallScope(entry.key)
+        bound = current_call.set(scope)
+        pump = (asyncio.create_task(self._tell_progress(scope, progress))
+                if progress is not None and self.controller is not None else None)
         try:
             reply = await entry.wf.send_async(tool[0], message)
             return _text(reply.content)
@@ -313,7 +385,32 @@ class Service:
                         type(exc).__name__, exc)
             return _text(f"{type(exc).__name__}: {exc}", True)
         finally:
+            scope.cancel.set()                     # cancelled, or done: nothing of this call waits any longer
+            if pump is not None:
+                pump.cancel()
+            current_call.reset(bound)
             self.sessions.release(entry)
+
+    # -- answers from the client (opt-in) --------------------------------------------------------
+    async def answer(self, arguments: Dict[str, Any]):
+        from motif_ai.runtime import answers
+        key = arguments.get("key")
+        if not isinstance(key, str) or "answer" not in arguments:
+            return _text("key (text) and answer are required", True)
+        try:
+            session = self._session_key(arguments)
+        except ValueError as exc:
+            return _text(str(exc), True)
+        controller = self.controller
+        entry = controller.waiting.get(key) if controller is not None else None
+        if entry is None or (self.per_client and entry.session != session):
+            return _text(f"no call of session {session!r} is waiting on {key!r}", True)
+        try:
+            answers.check_answer(entry.payload, arguments["answer"])
+            await asyncio.to_thread(answers.post, controller.answers_dir, key, arguments["answer"], "mcp")
+        except answers.AnswerError as exc:
+            return _text(str(exc), True)
+        return _text(f"answered {key!r}")
 
     async def read(self, uri: str) -> str:
         key = _connection.get() or uuid.uuid4().hex
@@ -323,6 +420,8 @@ class Service:
             prefix = f"workflow://{self.surface['name']}/"
             if uri == prefix + "beliefs":
                 return json.dumps(wf.beliefs.snapshot(), indent=2, default=str)
+            if uri == prefix + "pending":
+                return json.dumps(self.pending(key if self.per_client else None), indent=2, default=str)
             for _, (agent, _) in self.surface["tools"].items():
                 if uri == f"{prefix}agents/{agent}/history":
                     return json.dumps([{"role": m.role, "content": m.content}
@@ -330,6 +429,21 @@ class Service:
             raise ValueError(f"unknown resource {uri}")
         finally:
             self.sessions.release(entry)
+
+    def pending(self, session: Optional[str]) -> list:
+        """What the calls of ``session`` (all of them when None) wait for; payloads redacted."""
+        out = []
+        now = time.monotonic()
+        for w in (self.controller.waiting_for(session) if self.controller is not None else []):
+            payload = w.payload if isinstance(w.payload, dict) else {}
+            row = {"key": w.key, "kind": w.kind(), "waiting_s": round(now - w.since, 1)}
+            if w.kind() == "approval":
+                row.update(agent=payload.get("agent"), tool=payload.get("tool"),
+                           arguments=self.redact(payload.get("arguments")))
+            else:
+                row["payload"] = self.redact(w.payload)
+            out.append(row)
+        return out
 
     # -- the events endpoint (SSE only) ---------------------------------------------------------
     async def events(self, request):
@@ -499,14 +613,7 @@ class Entry:
         self.forced = False                  # calls were cancelled: threads may still be working
 
     def check(self, config) -> None:
-        from motif_ai.runtime.launcher import LaunchError
-        points = (config.hitl_approve, config.hitl_pause_before, config.hitl_pause_after,
-                  config.hitl_pause_on)
-        if any(points):
-            raise LaunchError(
-                "serve cannot suspend a call to wait for a person (interrupts through MCP are "
-                "not available yet): remove approve, pause_before, pause_after and pause_on from "
-                "[hitl] (guardrails that only block still work)", 2)
+        """Nothing a configuration can ask for is refused: interrupt points wait for an answer."""
 
     def __call__(self, ctx, load) -> None:
         from motif_ai.runtime.redact import build_redactor
@@ -561,7 +668,11 @@ class Entry:
                 await asyncio.to_thread(_close, probe)
         else:
             surface = _surface(shared)
-        service = Service(sessions, surface, options, redact)
+        from motif_ai.core import interrupts
+        controller = getattr(interrupts, "_controller", None)
+        if getattr(controller, "mode", None) != "serve":
+            raise ServeError("the run has no controller for served interrupts", 5)
+        service = Service(sessions, surface, options, redact, controller)
         ctx.store.set_run_note(ctx.identity.run_id, "served", {
             "attr": options.attr, "transport": options.transport,
             "sessions": "per-client" if service.per_client else "shared"})
@@ -589,6 +700,7 @@ class Entry:
                 transport.result()
                 return None
             service.draining = True                              # drain: no new calls, finish those
+            controller.drain.set()                               # and a call waiting for a person ends
             grace = ctx.config.shutdown_grace_s
             deadline = time.monotonic() + grace
             log.info("serve: stopping, %d call(s) in flight (grace %.0f s)", sessions.inflight(), grace)
@@ -661,6 +773,8 @@ def prepare(options: Options, env=None) -> None:
         raise ServeError("--max-sessions, --session-idle-s and --max-message-bytes must be positive")
     if options.max_ops is not None and options.max_ops < 1:
         raise ServeError("--max-ops must be at least 1")
+    if options.interrupt_timeout_s < 0:
+        raise ServeError("--interrupt-timeout-s must not be negative")
     try:
         import mcp  # noqa: F401
         import uvicorn  # noqa: F401
@@ -698,7 +812,11 @@ def serve_application(script: str, options: Options, *, config_file: Optional[st
     entry = Entry(options)
     try:
         code = run_application(script, [], config_file=config_file, print_level=print_level,
-                               hitl=Hitl(mode="refuse"), entry=entry)
+                               hitl=Hitl(mode="serve", approve=options.approve,
+                                         pause_before=options.pause_before,
+                                         pause_after=options.pause_after, pause_on=options.pause_on,
+                                         serve_timeout_s=options.interrupt_timeout_s),
+                               entry=entry)
     finally:
         if options.sock is not None:
             options.sock.close()

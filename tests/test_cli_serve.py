@@ -215,7 +215,7 @@ async def test_a_shared_workflow_is_one_conversation_and_takes_no_session(server
 
 
 async def test_a_call_that_needs_a_person_fails_alone_and_the_server_stays_up(server):
-    s = server()
+    s = server("--interrupt-timeout-s", "1")
     async with client(s.url) as c:
         got = await c.call_tool("Asker", {"message": "go"})
         assert got.isError and "InterruptRequired" in said(got)
@@ -319,15 +319,6 @@ def test_replay_and_resume_refuse_a_serve_run(tmp_path, env, server):
     for command in ("replay", "resume"):
         done = motif(tmp_path, env, command, run)
         assert done.returncode == 4 and "serve" in done.stderr
-
-
-def test_points_that_would_suspend_are_refused_before_anything_is_recorded(tmp_path, env):
-    (tmp_path / "motif-ai.toml").write_text('name = "svc"\n[hitl]\napprove = ["all"]\n')
-    (tmp_path / "app.py").write_text(APP)
-    done = motif(tmp_path, env, "serve", str(tmp_path / "app.py"), "--workflow", "make",
-                 "--port", "0")
-    assert done.returncode == 2 and "cannot suspend" in done.stderr
-    assert not (tmp_path / "data" / "runs").exists() or not runs(tmp_path)
 
 
 def test_a_non_loopback_bind_needs_a_token(tmp_path, env):
