@@ -185,8 +185,10 @@ def test_anthropic_writes_image_and_document_blocks(server):
     assert blocks[3] == {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                          "data": b64(PDF)}, "title": "r.pdf"}
     assert blocks[4]["source"] == {"type": "text", "media_type": "text/plain", "data": "plain words"}
-    with pytest.raises(LLMError, match="Files API"):
-        sent(server, AnthropicMessages(), [ImagePart.from_file_id("f")], answer=fixture("anthropic_text.json"))
+    body = sent(server, AnthropicMessages(), [ImagePart.from_file_id("file_1"), DocumentPart.from_file_id("file_2")],
+                answer=fixture("anthropic_text.json"))              # an id from the Files API (M8g-1)
+    assert body["messages"][0]["content"][1] == {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+    assert body["messages"][0]["content"][2]["source"] == {"type": "file", "file_id": "file_2"}
 
 
 def test_bedrock_writes_image_document_and_video_blocks(server):

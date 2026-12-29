@@ -84,7 +84,8 @@ class AzureAccess(Provider):
         #: ``None``: the v1 route (no version).  A string: the classic form with that ``api-version``.
         self.api_version = api_version.strip() if api_version else None
 
-    def url(self, llm: Any) -> str:
+    def _resource(self, llm: Any) -> str:
+        """The address of the Azure resource, without ``/openai``."""
         if not llm.endpoint:
             raise LLMError("Azure OpenAI needs the endpoint of your resource, e.g. "
                            "https://NAME.openai.azure.com", model=llm.model)
@@ -93,6 +94,17 @@ class AzureAccess(Provider):
             if base.endswith(tail):
                 base = base[: -len(tail)]
                 break
+        return base
+
+    def files_url(self, llm: Any, tail: str = "") -> str:
+        """The Files API: ``/openai/v1/files`` on the v1 route, ``/openai/files?api-version=`` in the classic form."""
+        base = self._resource(llm)
+        if self.api_version is None:
+            return f"{base}/openai/v1/files{tail}"
+        return f"{base}/openai/files{tail}?api-version={quote(self.api_version, safe='')}"
+
+    def url(self, llm: Any) -> str:
+        base = self._resource(llm)
         if self.api_version is None:
             return f"{base}/openai/v1{self.suffix}"
         query = f"?api-version={quote(self.api_version, safe='')}"

@@ -43,6 +43,8 @@ from typing import Any, Dict, List, Mapping, Optional, Set
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured, header_value
+from motif_ai.core.providers.files import (FileSource, MultipartBody, UploadedFile, check_id, file_call,
+                                           json_object)
 from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -54,6 +56,9 @@ FORCED_TOOL = "motif_structured_output"
 #: ``provider_state`` entry that holds a whole assistant turn, in order, when the provider ran a tool in it
 #: (``server_tool_use`` and its ``*_tool_result``): the API wants the blocks back as they came.
 TURN_BLOCKS = "motif_turn_blocks"
+
+#: the ``anthropic-beta`` value of the Files API
+FILES_BETA = "files-api-2025-04-14"
 
 #: hosted kind -> (default ``type``, ``anthropic-beta`` value its type needs, if any)
 _HOSTED = {"web_search": ("web_search_20250305", None),
@@ -136,8 +141,7 @@ class AnthropicMessages(WireFormat):
 
     def _source(self, part: Any) -> Dict[str, Any]:
         if part.file_id:
-            raise LLMError("a file id needs Anthropic's Files API (a beta with its own header, not in this "
-                           "format yet); send the bytes or an address")
+            return {"type": "file", "file_id": part.file_id}       # needs the Files API beta header (see prepare)
         if part.url:
             return {"type": "url", "url": part.url}
         return {"type": "base64", "media_type": part.mime_type, "data": part.b64()}
@@ -171,9 +175,28 @@ class AnthropicMessages(WireFormat):
         betas = [beta for kind, (_t, beta) in _HOSTED.items() if beta and any(
             str(t.get("type") or "").startswith(kind + "_") for t in payload.get("tools") or ()
             if isinstance(t, dict))]
+        if any(isinstance(b, dict) and isinstance(b.get("source"), dict) and b["source"].get("type") == "file"
+               for m in payload.get("messages") or () if isinstance(m, dict) and isinstance(m.get("content"), list)
+               for b in m["content"]):
+            betas.append(FILES_BETA)
         if betas and not any(k.lower() == "anthropic-beta" for k in headers):
             headers = dict(headers, **{"anthropic-beta": ",".join(betas)})
         return super().prepare(llm, url, payload, headers)
+
+    # -- Files API (a beta: its own header, sent with the upload and with any message that names a file) --------
+
+    def upload_file(self, llm: Any, source: FileSource, purpose: Optional[str] = None) -> UploadedFile:
+        if purpose:
+            raise LLMError("purpose= is an OpenAI Files API field; Anthropic has none")
+        resp = file_call(llm, "POST", f"{llm.endpoint}/v1/files", headers={"anthropic-beta": FILES_BETA},
+                         body=lambda: MultipartBody(source, "file"))
+        answer = json_object(resp)
+        return UploadedFile(file_id=check_id(answer.get("id"), "Anthropic"), mime_type=source.mime_type,
+                            name=source.name, size=source.size)
+
+    def delete_file(self, llm: Any, file_ref: str) -> None:
+        file_call(llm, "DELETE", f"{llm.endpoint}/v1/files/{check_id(file_ref, 'Anthropic')}",
+                  headers={"anthropic-beta": FILES_BETA})
 
     def request_id(self, headers: Mapping[str, str]) -> Optional[str]:
         value = header_value(headers, "request-id") if headers else None

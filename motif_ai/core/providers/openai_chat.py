@@ -10,6 +10,7 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.exceptions import LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, current_structured)
+from motif_ai.core.providers.files import OpenAIFiles
 from motif_ai.core.providers.media import AudioPart, decode_media
 from motif_ai.core.providers.structured import state_as_object, strict_form
 
@@ -35,7 +36,7 @@ def _cached(meta: Dict[str, Any], usage: Mapping[str, Any], field: str) -> None:
         meta["cached_tokens"] = cached
 
 
-class OpenAIChat(Provider):
+class OpenAIChat(OpenAIFiles, Provider):
     name = "openai"
 
     def url(self, llm: Any) -> str:

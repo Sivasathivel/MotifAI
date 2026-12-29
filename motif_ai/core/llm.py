@@ -820,6 +820,41 @@ class LLM:
         """Async variant of :meth:`chat`; runs in a thread pool."""
         return await offload_model(self.chat, messages, tools, **kwargs)
 
+    # -- Files API (providers/files.py) ---------------------------------------------------------------------
+
+    def upload(self, source: Any, *, mime_type: Optional[str] = None, name: Optional[str] = None,
+               purpose: Optional[str] = None, limits: Any = None) -> Any:
+        """Send a file (a path, bytes or a media part with bytes) to the provider's Files API once and get a
+        media part that refers to it (``Message(parts=[part])``, ``wf.send(..., parts=[part])``).  The file is read
+        in blocks, never held whole; it is checked first (size against ``MediaLimits.max_upload_bytes``, type,
+        first bytes).  ``purpose`` is OpenAI's field (default ``user_data``).  A wire format with no Files API
+        raises an ``LLMError``.  The upload is a call to the provider: it is retried like a chat call, and a
+        ``llm.file_uploaded`` event (no bytes) is emitted."""
+        from motif_ai import events
+        from motif_ai.core.providers.files import FileSource
+        prepared = FileSource.of(source, mime_type, name, limits)
+        uploaded = self.provider.upload_file(self, prepared, purpose)
+        part = uploaded.part()
+        events.emit("llm.file_uploaded", {"provider": self.provider.name, "file_name": prepared.name,
+                                          "mime_type": prepared.mime_type, "size": prepared.size,
+                                          "file": part.file_id or (part.url or "").split("?", 1)[0]})
+        return part
+
+    def delete_file(self, file: Any) -> None:
+        """Delete a file given to the Files API (the media part :meth:`upload` returned, or its id/address)."""
+        ref = file.file_id or file.url if hasattr(file, "file_id") else file
+        if not (isinstance(ref, str) and ref):
+            raise LLMError("delete_file() takes the media part upload() returned, or a file id")
+        self.provider.delete_file(self, ref)
+
+    async def upload_async(self, source: Any, **kwargs: Any) -> Any:
+        """Async variant of :meth:`upload`; runs in a thread pool."""
+        return await offload_model(lambda: self.upload(source, **kwargs))
+
+    async def delete_file_async(self, file: Any) -> None:
+        """Async variant of :meth:`delete_file`; runs in a thread pool."""
+        await offload_model(self.delete_file, file)
+
 
 class CustomLLM:
     """Wraps any callable as an LLM-compatible backend.

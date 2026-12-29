@@ -48,6 +48,8 @@ class MediaLimits:
     max_request_bytes: int = 64 * MIB
     #: most parts in one request
     max_parts: int = 64
+    #: largest file sent to a Files API (``LLM.upload``): read in blocks, never held whole in memory
+    max_upload_bytes: int = 512 * MIB
     #: allowed ``mime_type`` patterns (``image/*`` or an exact type); ``None`` allows any
     mime_types: Optional[Tuple[str, ...]] = ("image/*", "audio/*", "video/*", "application/pdf", "text/*",
                                              "application/msword", "application/vnd.*", "application/json",

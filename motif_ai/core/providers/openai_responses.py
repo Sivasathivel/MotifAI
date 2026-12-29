@@ -22,6 +22,7 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, cite, current_structured,
                                           sse_events)
+from motif_ai.core.providers.files import OpenAIFiles
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _cached, _meta
 from motif_ai.core.providers.structured import state_as_object, strict_form
@@ -50,7 +51,7 @@ def _text_block(role: str, text: str) -> Dict[str, Any]:
     return {"type": "output_text" if role == "assistant" else "input_text", "text": text}
 
 
-class OpenAIResponses(Provider):
+class OpenAIResponses(OpenAIFiles, Provider):
     name = "openai-responses"
     carries_state = True
     #: stream event types that carry a server-side failure

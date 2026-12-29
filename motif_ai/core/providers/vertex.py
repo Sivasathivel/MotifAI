@@ -80,6 +80,13 @@ class VertexGemini(Gemini):
         return (f"{self._host(llm)}/{self.api_version}/projects/{self._project()}/locations/{self._location()}"
                 f"/publishers/google/models/{self._model_id(llm)}:{method}")
 
+    def upload_file(self, llm: Any, source: Any, purpose: Optional[str] = None) -> Any:
+        raise LLMError("Vertex AI has no Files API in this format: put the file in Cloud Storage and pass its "
+                       "gs:// address (MediaPart.from_url)")
+
+    def delete_file(self, llm: Any, file_ref: str) -> None:
+        raise LLMError("Vertex AI has no Files API in this format")
+
     def auth_headers(self, llm: Any) -> Dict[str, str]:
         token = llm.api_key or self._chain().get()
         return {"Authorization": f"Bearer {token}"}

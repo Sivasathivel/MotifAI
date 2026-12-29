@@ -48,10 +48,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Dict, List, Mapping, Optional
+from urllib.parse import urlsplit
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import Reply, StructuredRequest, cite, current_structured
+from motif_ai.core.providers.files import FileSource, StreamBody, UploadedFile, file_call, json_object
 from motif_ai.core.providers.media import MediaPart, decode_media
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -65,6 +68,7 @@ DERIVED_ID = "motif-call-"
 MAX_STOP_SEQUENCES = 5
 
 _MODEL = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_FILE = re.compile(r"(?:\A|/)(files/[a-z0-9][a-z0-9-]{0,39})/?\Z")
 
 #: request keys that belong in ``generationConfig`` (anything else is a key of the request itself)
 GENERATION_KEYS = frozenset({
@@ -143,6 +147,57 @@ class Gemini(WireFormat):
 
     def url(self, llm: Any) -> str:
         return self._base(llm, "generateContent")
+
+    # -- Files API: a resumable upload in two requests; the file is then named by its address (``uri``) ---------
+
+    def _own_host(self, llm: Any, url: str) -> bool:
+        """Whether ``url`` (named by the server) is this API's own host: the endpoint's, or Google's over https.
+        The upload address is never followed anywhere else, whatever a reply says."""
+        got, own = urlsplit(url), urlsplit(self._host(llm))
+        if got.scheme == own.scheme and got.netloc == own.netloc:
+            return True
+        return got.scheme == "https" and (got.hostname or "").endswith(".googleapis.com")
+
+    def upload_file(self, llm: Any, source: FileSource, purpose: Optional[str] = None) -> UploadedFile:
+        if purpose:
+            raise LLMError("purpose= is an OpenAI Files API field; Gemini has none")
+        host = self._host(llm)
+        start = file_call(llm, "POST", f"{host}/upload/{self.api_version}/files", headers={
+            "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(source.size),
+            "X-Goog-Upload-Header-Content-Type": source.mime_type, "Content-Type": "application/json"},
+            json={"file": {"display_name": source.name}})
+        target = start.headers.get("x-goog-upload-url") or ""
+        if not (target and self._own_host(llm, target)):
+            raise LLMError("the Gemini Files API did not give an upload address of its own")
+        done = file_call(llm, "POST", target, auth=False, headers={
+            "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize"},
+            body=lambda: StreamBody(source))
+        file = json_object(done).get("file")
+        uri = file.get("uri") if isinstance(file, dict) else None
+        if not (isinstance(uri, str) and self._own_host(llm, uri) and _FILE.search(urlsplit(uri).path)):
+            raise LLMError("the Gemini Files API answered without a usable file address")
+        self._wait_active(llm, file, uri)
+        return UploadedFile(url=uri, mime_type=source.mime_type, name=source.name, size=source.size)
+
+    def _wait_active(self, llm: Any, file: Dict[str, Any], uri: str) -> None:
+        """A video or audio file is processed before a model may use it: poll until it is ``ACTIVE`` (at most
+        ``llm.timeout`` seconds; ``FAILED`` is an error)."""
+        deadline = time.monotonic() + llm.timeout
+        while file.get("state") == "PROCESSING":
+            if time.monotonic() >= deadline:
+                raise LLMError(f"the Gemini file is still being processed after {llm.timeout} s; try again later "
+                               "or raise LLM(timeout=)")
+            time.sleep(1.0)
+            file = json_object(file_call(llm, "GET", uri))          # the file itself, not wrapped
+        if file.get("state") == "FAILED":
+            raise LLMError("the Gemini Files API could not process the file")
+
+    def delete_file(self, llm: Any, file_ref: str) -> None:
+        found = _FILE.search(urlsplit(file_ref).path if "://" in file_ref else file_ref)
+        if not found:
+            raise LLMError("a Gemini file is named by the address its Files API gave (files/ID)")
+        file_call(llm, "DELETE", f"{self._host(llm)}/{self.api_version}/{found.group(1)}")
 
     def stream_url(self, llm: Any) -> str:
         return self._base(llm, "streamGenerateContent") + "?alt=sse"

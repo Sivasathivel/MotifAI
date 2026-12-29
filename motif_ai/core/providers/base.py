@@ -251,6 +251,18 @@ class Provider:
         """The address ``LLM`` uses when none is given (a provider with one well-known host says it)."""
         return None
 
+    # -- Files API (M8g-1): ``LLM.upload`` / ``LLM.delete_file`` --------------------------------------------
+
+    def upload_file(self, llm: Any, source: Any, purpose: Optional[str] = None) -> Any:
+        """Send ``source`` (a ``files.FileSource``) to the provider's Files API; returns a ``files.UploadedFile``.
+        A wire format with no such API does not define it."""
+        raise LLMError(f"the {self.name!r} wire format has no Files API (send the bytes, or an address the provider "
+                       "reads, as a media part)")
+
+    def delete_file(self, llm: Any, file_ref: str) -> None:
+        """Delete a file given to the Files API (``file_ref`` is the id, or the address a Files API gave)."""
+        raise LLMError(f"the {self.name!r} wire format has no Files API")
+
     def prepare(self, llm: Any, url: str, payload: Dict[str, Any],
                 headers: Dict[str, str]) -> Tuple[Dict[str, Any], Dict[str, str]]:
         """What to send for ``payload``: the keyword arguments for the HTTP post carrying the body and
