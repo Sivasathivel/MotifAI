@@ -104,11 +104,13 @@ def _replay(ns, app_args: List[str]) -> int:
             return [n.strip() for v in values for n in v.split(",") if n.strip()]
         plan = LivePlan(selector=ns.from_op, on_divergence=ns.live, sets=parse_sets(ns.sets),
                         branch=ns.branch, reuse=names(ns.reuse), rerun=names(ns.rerun),
-                        allow_effects=names(ns.allow_effects))
+                        allow_effects=names(ns.allow_effects), downstream=ns.downstream)
     except ReplayUnavailable as exc:
         raise CliError(str(exc), 4) from None
     if ns.sets and not ns.from_op:
         raise CliError("--set needs --from: it changes the op the live part starts at")
+    if ns.downstream and not ns.from_op:
+        raise CliError("--downstream needs --from: it says which op the others depend on")
     if (ns.reuse or ns.rerun or ns.allow_effects) and not (ns.from_op or ns.live):
         raise CliError("--reuse, --rerun and --allow-effects say what the live part may do: "
                        "they need --from or --live")
@@ -126,7 +128,7 @@ def _replay(ns, app_args: List[str]) -> int:
                "exit_code": result.code, "application_exit": result.app_exit,
                "ops_answered": result.answered, "branch_id": result.branch_id,
                "live_from": result.live_info, "report": result.report,
-               "blocked_network": result.blocked, "forks": result.fork_paths})
+               "downstream": result.downstream, "blocked_network": result.blocked, "forks": result.fork_paths})
     elif result.status == "diverged" and result.report:
         print(report_text(result.report), file=sys.stderr)
         print(f"kept as branch {result.branch_id} (run {result.run_id}) of run "
@@ -137,6 +139,14 @@ def _replay(ns, app_args: List[str]) -> int:
         print(f"live replay of run {result.source_run_id}: {result.answered} op(s) answered from "
               f"the record, the rest live; recorded as branch {result.branch_id} (run "
               f"{result.run_id})", file=sys.stderr)
+        if result.downstream:
+            d = result.downstream
+            print(f"downstream of the changed op: {len(d['live'])} op(s) ran live; "
+                  f"{len(d['found_by_input'])} found by a changed input, {len(d['skipped'])} recorded "
+                  "op(s) never issued", file=sys.stderr)
+            for late in d["found_by_input"]:
+                print(f"  live by input: {late['workflow_id']}:{late['node']}: {late['why']}",
+                      file=sys.stderr)
     else:
         print(f"replayed run {result.source_run_id} as {result.run_id}: {result.answered} op(s) "
               "answered from the record, none called", file=sys.stderr)

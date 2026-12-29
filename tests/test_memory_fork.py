@@ -456,3 +456,39 @@ def test_forking_a_large_store_is_fast_and_reads_in_batches(tmp_path):
             fork.close()
     print(f"fork of {2 * nodes} messages and {nodes} nodes: {took:.2f}s, peak {peak >> 20} MiB")
     assert took < 10 and peak < 64 * 1024 * 1024
+
+
+# -- turns written after the cut (selective replay, M8c) ---------------------------------------
+def test_a_fork_can_hold_chosen_turns_written_after_the_cut(store):
+    marks = populate(store)                         # turns: A0 B0 A1 B1 A2 (seq order)
+    cut = marks[1]                                  # A0 and B0
+    fork = store.fork(cut, "b-also", None, [("wf", "B", "c1", 1), ("wf", "A", "c1", 1)])
+    try:
+        source = dump(store.backend.db_path)
+        mine = dump(fork.backend.db_path)
+        turns = lambda rows: sorted({(r[2], r[4]) for r in rows})          # noqa: E731 (agent, turn)
+        assert turns(mine["messages"]) == [("A", 0), ("A", 1), ("B", 0), ("B", 1)]
+        for table in ("messages", "nodes", "state_entries"):
+            wanted = [r for r in source[table] if r[0] <= cut or r[0] in {m[0] for m in mine[table]}]
+            assert mine[table] == wanted, table
+        assert max(r[0] for r in mine["messages"]) <= store.current_seq
+        assert fork.current_seq == max(max(r[0] for r in mine["messages"]),
+                                       max(r[0] for r in mine["nodes"]))
+        edges = {tuple(r) for r in mine["edges"]}
+        assert {tuple(r) for r in source["edges"]} >= edges
+        say(fork, "A", 2, "a new turn after the copied ones")       # the fork goes on from its newest write
+        assert fork.current_seq > max(r[0] for r in mine["messages"])
+    finally:
+        fork.close()
+
+
+def test_a_turn_already_in_the_fork_is_not_copied_twice(store):
+    marks = populate(store)
+    fork = store.fork(marks[2], "b-twice", None, [("wf", "A", "c1", 0), ("wf", "A", "c1", 1)])
+    try:
+        mine = dump(fork.backend.db_path)
+        seqs = [r[0] for r in mine["messages"]]
+        assert len(seqs) == len(set(seqs))
+        assert fork.current_seq == marks[2]
+    finally:
+        fork.close()

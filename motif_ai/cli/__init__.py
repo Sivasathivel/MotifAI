@@ -95,7 +95,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     rep = sub.add_parser("replay", help="run a recorded run again, every op answered from its record",
                          usage=f"{PROG} replay RUN [--from OP] [--live] [--set K=V ...] [--branch ID] "
-                               "[--reuse T,...] [--rerun T,...] [--allow-effects T,...] "
+                               "[--downstream] [--reuse T,...] [--rerun T,...] [--allow-effects T,...] "
                                "[--force] [--allow-network] [--keep-fork] [--json] [--config F] "
                                "[-p LEVEL] [-- ARGS]",
                          description="Without --from or --live no model or tool is called: every "
@@ -113,6 +113,10 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--live", action="store_true",
                      help="run for real from the first call the record does not answer "
                           "(with --from: from that op)")
+    rep.add_argument("--downstream", action="store_true",
+                     help="with --from: run live only the ops that depend on that op (by the causal "
+                          "edges the run recorded); every other op is still answered from the "
+                          "record")
     rep.add_argument("--set", dest="sets", action="append", default=[], metavar="K=V",
                      help="change the op --from starts at: input=TEXT, system_prompt=TEXT, "
                           "model=ID, param.NAME=VALUE (@FILE reads a value from a file)")

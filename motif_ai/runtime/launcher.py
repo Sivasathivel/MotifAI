@@ -902,6 +902,7 @@ class ReplayResult:
     fork_paths: Optional[List[str]] = None
     blocked: Optional[List[str]] = None
     live_info: Optional[dict] = None
+    downstream: Optional[dict] = None           # --downstream: what ran live, what was answered, what was found late
 
 
 def _same_divergence(a: dict, b: dict) -> bool:
@@ -1223,7 +1224,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
         "of": source["run_id"], "mode": "live" if live else "recorded",
         "answered": replayer.answered, "recorded_ops": replayer.total,
         "report": report if (final == "diverged" or (live and report)) else None,
-        "from": replayer.live_info,
+        "from": replayer.live_info, "downstream": replayer.downstream_report(),
         "followed_branch": replayer.followed, "tools": replayer.tool_log,
         "sets": _shown_sets(replayer, redactor) if live else None,
         "blocked_network": list(replayer.blocked), "app_exit": app_exit,
@@ -1233,7 +1234,8 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     return ReplayResult(result_code, identity.run_id, source["run_id"],
                         "live" if live and final != "interrupted" else final, app_exit, report,
                         branch_id, replayer.answered, list(replayer.fork_paths),
-                        list(replayer.blocked), live_info=replayer.live_info)
+                        list(replayer.blocked), live_info=replayer.live_info,
+                        downstream=replayer.downstream_report())
 
 
 def _shown_sets(replayer, redactor) -> dict:

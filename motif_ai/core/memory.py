@@ -697,7 +697,8 @@ class SQLiteBackend:
         return out
 
     def copy_as_of(self, dest: "apsw.Connection", up_to_seq: int,
-                   workflow_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+                   workflow_ids: Optional[Sequence[str]] = None,
+                   also_turns: Optional[Sequence[Tuple[str, str, str, int]]] = None) -> Dict[str, Any]:
         """Copy what the store held when its sequence number was ``up_to_seq`` into ``dest``, a
         connection to an empty store of the same schema (the caller owns its transaction).
 
@@ -708,6 +709,11 @@ class SQLiteBackend:
         stored, no reply) is left out.  Derived relevance is not copied: the fork's own
         maintenance computes it.  The source is read in one transaction, so the copy is one
         consistent moment, and is not written to.
+
+        ``also_turns`` (``(workflow, agent, conversation, turn)``) adds whole turns written after
+        the cut, with their sequence numbers (a replay that re-runs only some turns keeps the
+        others' memory); a turn already copied is left as it is.  Their vectors are not copied
+        (the fork embeds them in the background).
         """
         counts = {"messages": 0, "nodes": 0, "state_entries": 0, "edges": 0, "vectors": 0,
                   "open_turns_left_out": 0}
@@ -723,9 +729,53 @@ class SQLiteBackend:
                     self._copy_workflow(dest, workflow_id, up_to_seq, counts)
                 if self._vector_table:
                     self._copy_vectors(dest, workflow_ids, up_to_seq, counts)
+                for turn in also_turns or ():
+                    self._copy_turn(dest, turn, counts)
             finally:
                 reader.execute("ROLLBACK")
         return counts
+
+    def _copy_turn(self, dest, turn: Tuple[str, str, str, int], counts: Dict[str, Any]) -> None:
+        """One whole turn (its messages, its nodes with their state entries and edges) into ``dest``,
+        keeping what is already there."""
+        workflow_id, agent_id, conversation_id, number = turn
+        where = "workflow_id = ? AND agent_id = ? AND conversation_id = ? AND "
+        key = [workflow_id, agent_id, conversation_id]
+        for batch in self._batches(
+                f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE {where}turn = ? ORDER BY seq",
+                [*key, number]):
+            dest.executemany(
+                f"INSERT OR IGNORE INTO messages ({_MESSAGE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                batch)
+            counts["messages"] += len(batch)
+        edges = set()
+        seqs = []
+        for batch in self._batches(
+                "SELECT seq, workflow_id, agent_id, node_id, version, status, conversation_id, "
+                "turn_start, turn_end, topic, intent, summary, state_text, payload FROM nodes "
+                f"WHERE {where}turn_start = ? ORDER BY seq", [*key, number]):
+            dest.executemany("INSERT OR IGNORE INTO nodes (seq, workflow_id, agent_id, node_id, "
+                             "version, status, conversation_id, turn_start, turn_end, topic, "
+                             "intent, summary, state_text, payload) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
+            counts["nodes"] += len(batch)
+            for row in batch:
+                seqs.append(row[0])
+                payload = json.loads(row[13])
+                for parent in payload.get("parent_node_ids") or []:
+                    edges.add((workflow_id, row[2], row[3], row[2], parent, "parent"))
+                for ref in payload.get("refs") or []:
+                    edges.add((workflow_id, row[2], row[3], ref["agent_id"], ref["node_id"], "ref"))
+        if edges:
+            dest.executemany("INSERT OR IGNORE INTO edges VALUES (?,?,?,?,?,?)", sorted(edges))
+            counts["edges"] += len(edges)
+        for seq in seqs:
+            for batch in self._batches(
+                    "SELECT * FROM state_entries WHERE workflow_id = ? AND seq = ?",
+                    (workflow_id, seq)):
+                dest.executemany("INSERT OR IGNORE INTO state_entries VALUES "
+                                 "(?,?,?,?,?,?,?,?,?,?,?)", batch)
+                counts["state_entries"] += len(batch)
 
     def _batches(self, sql: str, params: Sequence[Any]):
         batch: List[tuple] = []
@@ -1865,7 +1915,8 @@ class MemoryStore:
         return self._seq
 
     def fork(self, up_to_seq: int, branch_id: str,
-             workflow_ids: Optional[Sequence[str]] = None) -> "MemoryStore":
+             workflow_ids: Optional[Sequence[str]] = None,
+             also_turns: Optional[Sequence[Tuple[str, str, str, int]]] = None) -> "MemoryStore":
         """A new, independent store holding what this one held when its sequence number was
         ``up_to_seq`` (MEMCHG-5).
 
@@ -1879,10 +1930,16 @@ class MemoryStore:
         What is copied is documented on :meth:`SQLiteBackend.copy_as_of`.  Backends that cannot
         do it (a state service without ``ForkConversation``) raise
         :class:`~motif_ai.core.exceptions.ForkUnavailableError`.
+
+        ``also_turns``: whole turns written after the cut to put in the fork as well (see
+        :meth:`SQLiteBackend.copy_as_of`); only the SQLite backend does that.
         """
         from motif_ai.core.datadir import check_branch_id, fork_db_path
 
         check_branch_id(branch_id)
+        if also_turns and not isinstance(self.backend, SQLiteBackend):
+            raise ForkUnavailableError(
+                f"{type(self.backend).__name__} cannot put turns written after the cut into a fork.")
         if not isinstance(up_to_seq, int) or isinstance(up_to_seq, bool) or up_to_seq < 0:
             raise ValueError("up_to_seq must be an integer of 0 or more")
         remote = getattr(self.backend, "fork", None)
@@ -1900,11 +1957,12 @@ class MemoryStore:
         if not isinstance(self.backend, SQLiteBackend):
             return MemoryStore(backend=remote(up_to_seq, branch_id, workflow_ids), **kept)
         source = self.backend
+        extra = {"also_turns": also_turns} if also_turns else {}
         if source.db_path == ":memory:":
             fork_backend = SQLiteBackend(":memory:")
             try:
                 with fork_backend._write_lock, fork_backend._writer:
-                    source.copy_as_of(fork_backend._writer, up_to_seq, workflow_ids)
+                    source.copy_as_of(fork_backend._writer, up_to_seq, workflow_ids, **extra)
                 return MemoryStore(backend=fork_backend, **kept)
             except BaseException:
                 fork_backend.close()
@@ -1920,7 +1978,7 @@ class MemoryStore:
                 with conn:
                     conn.execute(_SCHEMA)
                 with conn:
-                    source.copy_as_of(conn, up_to_seq, workflow_ids)
+                    source.copy_as_of(conn, up_to_seq, workflow_ids, **extra)
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
                 conn.close()
