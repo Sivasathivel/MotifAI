@@ -340,6 +340,16 @@ class RunStore:
         self._guard("feedback", go)
         return fid
 
+    def op_load(self, run_id: str, limit: int = 200_000) -> List[Tuple[float, float, float]]:
+        """``(started, ended, cpu_time_s)`` of the ops of a run that used CPU: what ``motif-ai deploy`` sizes a service from."""
+        try:
+            rows = self._conn.execute(
+                "SELECT started, ended, cpu_time_s FROM ops WHERE run_id=? AND cpu_time_s > 0 AND started IS NOT NULL"
+                " AND ended IS NOT NULL AND ended > started LIMIT ?", (run_id, limit)).fetchall()
+        except apsw.Error:
+            return []
+        return [(float(a), float(b), float(c)) for a, b, c in rows]
+
     def add_deployment(self, record: Dict[str, Any]) -> str:
         """One deployment built from a promoted run (``motif-ai deploy build``).  The table is made here when the store
         is older than schema 9.  ``record`` holds ref, commit, run_id, target, workflow, image, image_digest, base_image,

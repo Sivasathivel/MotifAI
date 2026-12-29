@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
+from motif_ai.runtime.deploy import sizing
 from motif_ai.runtime.deploy.errors import DeployError
 from motif_ai.runtime.deploy.names import sh, yaml_text
 
@@ -52,6 +53,10 @@ class Plan:
     peers: Dict[str, Dict[str, object]] = field(default_factory=dict)   # callee -> {"url", "port", "token_var", "default"}
     callers: List[str] = field(default_factory=list)               # services that call this one
     image_digest: Optional[str] = None     # known after a push: manifests then name the image by digest
+    sizing: Optional[Any] = None           # sizing.Sizing: CPU and memory asked for (None before it is made)
+    instances: int = 1
+    volume: Optional[str] = None           # the platform's name for the volume of /data (cloud targets)
+    cloud: Dict[str, str] = field(default_factory=dict)    # settings a platform needs (Azure location, ...)
 
     @property
     def token_var(self) -> str:
@@ -79,13 +84,16 @@ class Plan:
                 "sdk": self.sdk, "target": self.target, "env": self.env, "secrets": self.secrets,
                 "dirty_run": self.dirty_run, "warnings": self.warnings, "context_hash": self.context_hash,
                 "files": self.files, "bytes": self.total_bytes, "calls": self.calls, "peers": self.peers,
-                "callers": self.callers}
+                "callers": self.callers,
+                "sizing": self.sizing.as_dict() if self.sizing is not None else None, "instances": self.instances,
+                "volume": self.volume, "cloud": self.cloud}
 
 
 class Target:
     """The Dockerfile and what every target shares.  A derived class adds files in :meth:`extra`."""
 
     name = "local"
+    needs_registry = False                 # the platform pulls the image from a registry
 
     def __init__(self, plan: Plan) -> None:
         self.plan = plan
@@ -101,6 +109,38 @@ class Target:
     @classmethod
     def group_files(cls, plans: List["Plan"]) -> Dict[str, str]:
         """The files of the whole deployment (all its services), written next to the services' folders."""
+        return {}
+
+    @classmethod
+    def default_address(cls, plan: "Plan") -> Optional[str]:
+        """Where other services reach this one when the developer sets no address; None: not known before it is deployed."""
+        return f"http://{plan.name}:{plan.port}/sse"
+
+    @classmethod
+    def fit(cls, size: Any, plan: "Plan", cpu_set: bool) -> Any:
+        """The sizing as this platform can express it (its steps and limits); notes say what had to change."""
+        return size
+
+    @classmethod
+    def check(cls, plan: "Plan") -> None:
+        """Refuse a plan this platform cannot run."""
+
+    @classmethod
+    def warnings(cls, plan: "Plan") -> List[str]:
+        return []
+
+    @classmethod
+    def check_volume(cls, value: str) -> str:
+        raise DeployError(2, f"volume is for the cloud targets (cloudrun, containerapps, knative), not {cls.name}",
+                          "k8s and helm write a PersistentVolumeClaim, compose a named volume")
+
+    @classmethod
+    def settings_keys(cls) -> List[str]:
+        """``[deploy]`` keys this platform needs (asked for in a terminal, named in CI)."""
+        return []
+
+    @classmethod
+    def validators(cls) -> Dict[str, Any]:
         return {}
 
     def env_names(self) -> List[str]:
@@ -144,6 +184,10 @@ class LocalTarget(Target):
         parts = ["exec", engine, "run", "--rm", "--init", "--name", sh(p.name), "--read-only", "--tmpfs", "/tmp",
                  "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", sh(f"{p.name}-data") + ":/data",
                  "-p", f"127.0.0.1:{p.port}:{p.port}"]
+        if p.sizing is not None:                       # the runtime sizes its workers from the CPUs it finds
+            parts += ["--cpus", sh(sizing.cpu_text(p.sizing.cpu_limit))]
+            if p.sizing.memory:
+                parts += ["--memory", sh(p.sizing.memory.replace("Gi", "g").replace("Mi", "m"))]
         for name in self.env_names():
             parts += ["-e", sh(name)]
         parts.append(sh(p.image))
@@ -181,6 +225,10 @@ class ComposeTarget(LocalTarget):
                 lines.append(f"      {prefix}_URL: {y(str(peer['url']))}")
                 lines.append(f"      {prefix}_TOKEN: {y('${' + str(peer['token_var']) + ':?set ' + str(peer['token_var']) + '}')}")
             lines.append(f"      OTEL_SERVICE_NAME: {y(p.name)}")
+            if p.sizing is not None:
+                lines.append(f"    cpus: {y(sizing.cpu_text(p.sizing.cpu_limit))}")
+                if p.sizing.memory:
+                    lines.append(f"    mem_limit: {y(p.sizing.memory)}")
             lines += ["    volumes:", f"      - {y(f'{p.name}-data:/data')}"]
             if p.calls:
                 lines += ["    depends_on:"] + [f"      - {y(c)}" for c in p.calls]
@@ -224,6 +272,11 @@ class HelmTarget(Target):
         values = ["# the values an operator may change; every other setting of the pods is in templates/", "services:"]
         for p in plans:
             values += [f"  {y(p.name)}:", f"    image: {y(p.image_ref)}", f"    port: {p.port}", '    storage: "1Gi"']
+            if p.sizing is not None:
+                values += [f"    cpuRequest: {y(sizing.millicores(p.sizing.cpu_request or p.sizing.cpu_limit))}",
+                           f"    cpuLimit: {y(sizing.cpu_text(p.sizing.cpu_limit))}"]
+                if p.sizing.memory:
+                    values.append(f"    memory: {y(p.sizing.memory)}")
             if p.peers:
                 values.append("    peers:")
                 for callee, peer in p.peers.items():
@@ -233,15 +286,21 @@ class HelmTarget(Target):
         return out
 
 
-_TARGETS = {t.name: t for t in (LocalTarget, ComposeTarget, K8sTarget, HelmTarget)}
+def _targets() -> Dict[str, Any]:
+    from motif_ai.runtime.deploy import cloud
+    return {t.name: t for t in (LocalTarget, ComposeTarget, K8sTarget, HelmTarget, *cloud.CLOUD_TARGETS)}
 
 
 def names() -> List[str]:
-    return sorted(_TARGETS)
+    return sorted(_targets())
+
+
+def target_class(name: str) -> Any:
+    try:
+        return _targets()[name]
+    except KeyError:
+        raise DeployError(2, f"unknown target {name!r}", "one of: " + ", ".join(names())) from None
 
 
 def get_target(name: str, plan: Plan) -> Target:
-    try:
-        return _TARGETS[name](plan)
-    except KeyError:
-        raise DeployError(2, f"unknown target {name!r}", "one of: " + ", ".join(names()) + " (Cloud Run, Container Apps and Knative come with M10c)") from None
+    return target_class(name)(plan)

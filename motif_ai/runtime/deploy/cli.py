@@ -30,11 +30,18 @@ def add_parser(sub) -> None:
         p.add_argument("--run", action="append", default=[], metavar="RUN|NAME=RUN",
                        help="the finished run that tested it (id or prefix); NAME=RUN for one service (repeatable)")
         p.add_argument("--name", metavar="LABEL", help="service name (default: the script's name)")
-        p.add_argument("--target", default="local", metavar="T", help="local (Dockerfile, run.sh), compose, k8s or helm")
+        p.add_argument("--target", default="local", metavar="T", help="local, compose, k8s, helm, cloudrun, containerapps or knative")
         p.add_argument("--base-image", metavar="NAME@sha256:DIGEST", help="the image to build on (no default; [deploy] base_image)")
         p.add_argument("--registry", metavar="PREFIX", help="registry prefix of the image ([deploy] registry)")
         p.add_argument("--image", metavar="NAME:TAG", help="the image name (default REGISTRY/NAME:COMMIT)")
         p.add_argument("--port", type=int, default=8000)
+        p.add_argument("--cpu", metavar="N", help='CPUs of the service ("2", "500m"); default: estimated from the run')
+        p.add_argument("--memory", metavar="SIZE", help='memory of the service ("1Gi"); default: none asked for')
+        p.add_argument("--volume", metavar="NAME", help="the platform's volume for /data (cloud targets)")
+        p.add_argument("--instances", type=int, default=1, metavar="N", help="instances (cloud targets, no volume)")
+        p.add_argument("--azure-location", metavar="LOC", help="containerapps: Azure location ([deploy] azure_location)")
+        p.add_argument("--azure-environment-id", metavar="ID", help="containerapps: the managed environment's id")
+        p.add_argument("--azure-key-vault", metavar="URL", help="containerapps: https://NAME.vault.azure.net")
         p.add_argument("--env", action="append", default=[], metavar="NAME", help="pass this variable's name to the container (repeatable)")
         p.add_argument("--secret", action="append", default=[], metavar="NAME", help="same, and never written anywhere (repeatable)")
         p.add_argument("--allow-file", action="append", default=[], metavar="GLOB", help="ship this file though it looks secret")
@@ -71,7 +78,11 @@ def _request(ns, build: bool):   # noqa: C901
         ref=ns.ref, repo=root, target=ns.target, base_image=ns.base_image, registry=ns.registry, allow_files=ns.allow_file,
         allow_dirty_run=ns.allow_dirty_run, allow_unpinned=ns.allow_unpinned, application=ns.app, runtime=ns.runtime,
         dry_run=getattr(ns, "dry_run", False), push=getattr(ns, "push", False), out=getattr(ns, "out", None),
-        template=ns.template, configured_base_image=cfg.deploy_base_image, configured_registry=cfg.deploy_registry,
+        template=ns.template,
+        cloud={k: v for k in ("azure_location", "azure_environment_id", "azure_key_vault") if (v := getattr(ns, k, None))},
+        configured_cloud={k: v for k in ("azure_location", "azure_environment_id", "azure_key_vault")
+                          if (v := getattr(cfg, "deploy_" + k))},
+        configured_base_image=cfg.deploy_base_image, configured_registry=cfg.deploy_registry,
         configured_template=cfg.deploy_template, configured_allow_files=cfg.deploy_allow_files)
     runs = {r.partition("=")[0]: r.partition("=")[2] for r in ns.run if "=" in r}
     plain = [r for r in ns.run if "=" not in r]
@@ -84,11 +95,12 @@ def _request(ns, build: bool):   # noqa: C901
         if rel.startswith(".."):
             raise DeployError(2, f"{ns.path} is not inside the repository {root}")
         return service.Request(run=plain[0], path=rel.replace(os.sep, "/"), workflow=ns.workflow, name=ns.name, image=ns.image,
-                               port=ns.port, env=ns.env, secrets=ns.secret, **common)
+                               port=ns.port, env=ns.env, secrets=ns.secret, cpu=ns.cpu, memory=ns.memory, volume=ns.volume,
+                               instances=ns.instances, **common)
     if not (ns.all or ns.service):
         raise DeployError(2, "name what to deploy: a PATH, or --all / --service NAME for [deploy.services]")
-    if ns.env or ns.secret or ns.image or ns.name:
-        raise DeployError(2, "--env, --secret, --image and --name are for a single PATH", "set them per service in [deploy.services.NAME]")
+    if ns.env or ns.secret or ns.image or ns.name or ns.cpu or ns.memory or ns.volume or ns.instances != 1:
+        raise DeployError(2, "--env, --secret, --image, --name, --cpu, --memory, --volume and --instances are for a single PATH", "set them per service in [deploy.services.NAME]")
     chosen = list(cfg.deploy_services) if ns.all else ns.service
     unknown = [n for n in chosen if n not in cfg.deploy_services]
     if unknown or not chosen:
@@ -109,7 +121,8 @@ def _request(ns, build: bool):   # noqa: C901
                 name=name, path=str(e.get("path", "")), workflow=str(e.get("workflow", "")),
                 run=runs.get(name) or (plain[0] if plain else str(e.get("run", ""))), ref=e.get("ref"),
                 port=e.get("port", 8000), env=list(e.get("env", [])), secrets=list(e.get("secrets", [])),
-                calls=list(e.get("calls", [])), peers=peers))
+                calls=list(e.get("calls", [])), peers=peers, cpu=e.get("cpu"), memory=e.get("memory"),
+                volume=e.get("volume"), instances=e.get("instances", 1)))
         except TypeError as exc:
             raise DeployError(2, f"[deploy.services.{name}]: {exc}") from None
     return service.Request(services=specs, **common)
@@ -121,6 +134,10 @@ def _show_plan(p: Dict[str, Any]) -> None:
     print(f"service    {p['name']}  ({p['app']} --workflow {p['workflow']}, port {p['port']}, target {p['target']})")
     print(f"image      {p['image']}")
     print(f"base       {p['base_image']}")
+    z = p.get("sizing")
+    if z:
+        mem = f", memory {z['memory']} ({z['memory_source']})" if z["memory"] else ", memory not asked for"
+        print(f"size       cpu {z['cpu_limit']:g} ({z['cpu_source']})" + mem)
     print(f"context    {p['files']} files, {p['bytes']} bytes, {p['context_hash'][:16]}")
     names = [*p["env"], *p["secrets"]]
     print("passes     MOTIF_MCP_TOKEN" + "".join(f", {n}" for n in names) + "  (names only; values come from the environment at start)")

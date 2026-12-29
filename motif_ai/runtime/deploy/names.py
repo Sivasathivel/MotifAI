@@ -129,3 +129,35 @@ def check_dir_path(path: str, what: str = "folder") -> str:
             or any(p in ("", ".", "..") or not _PATH_PART.fullmatch(p) for p in parts)):
         raise DeployError(2, f"{path!r} is not a {what} inside the repository", "give it relative to the repository root, e.g. deploy/templates")
     return path
+
+
+_NFS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252}):/[A-Za-z0-9._/-]{0,200}")
+_AZ_LOCATION = re.compile(r"[a-z0-9]{2,40}")
+_AZ_ENV = re.compile(r"/subscriptions/[0-9A-Fa-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.App/managedEnvironments/[A-Za-z0-9-]{1,60}")
+_AZ_VAULT = re.compile(r"https://[a-z0-9][a-z0-9-]{1,22}[a-z0-9]\.vault\.[a-z.]{4,40}")
+
+
+def check_nfs_volume(value: str) -> str:
+    """A Cloud Run volume: an NFS export ``HOST:/PATH`` (object-storage mounts have no file locking: not for SQLite)."""
+    if not isinstance(value, str) or not _NFS.fullmatch(value) or ".." in value or "//" in value:
+        raise DeployError(2, f"volume {value!r} is not an NFS export", "HOST:/PATH, e.g. 10.0.0.2:/motif-data")
+    return value
+
+
+def check_azure_location(value: str) -> str:
+    if not isinstance(value, str) or not _AZ_LOCATION.fullmatch(value):
+        raise DeployError(2, f"{value!r} is not an Azure location", "e.g. westeurope")
+    return value
+
+
+def check_azure_environment(value: str) -> str:
+    if not isinstance(value, str) or not _AZ_ENV.fullmatch(value):
+        raise DeployError(2, f"{value!r} is not the id of a Container Apps environment",
+                          "/subscriptions/ID/resourceGroups/NAME/providers/Microsoft.App/managedEnvironments/NAME")
+    return value
+
+
+def check_azure_vault(value: str) -> str:
+    if not isinstance(value, str) or not _AZ_VAULT.fullmatch(value):
+        raise DeployError(2, f"{value!r} is not a Key Vault address", "https://NAME.vault.azure.net")
+    return value

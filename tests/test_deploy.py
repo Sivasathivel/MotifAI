@@ -13,7 +13,7 @@ import pytest
 from motif_ai import __version__
 from motif_ai.cli import main
 from motif_ai.runtime import coderef, runstore
-from motif_ai.runtime.deploy import deps, engine, names, settings, source, targets
+from motif_ai.runtime.deploy import deps, engine, names, settings, sizing, source, targets
 from motif_ai.runtime.deploy import service
 from motif_ai.runtime.deploy.errors import DeployError
 
@@ -404,9 +404,9 @@ def test_no_secret_value_reaches_a_generated_file(repo, tmp_path, monkeypatch):
 
 def test_targets_are_a_base_class_and_a_factory():
     plan = service._blank()
-    assert targets.names() == ["compose", "helm", "k8s", "local"]
+    assert targets.names() == ["cloudrun", "compose", "containerapps", "helm", "k8s", "knative", "local"]
     assert isinstance(targets.get_target("compose", plan), targets.LocalTarget)
-    assert code_of(lambda: targets.get_target("cloudrun", plan))[0] == 2
+    assert code_of(lambda: targets.get_target("nowhere", plan))[0] == 2
 
 
 @needs_git
@@ -775,3 +775,209 @@ def test_a_requirements_file_wins_over_a_lock_file(repo, tmp_path, monkeypatch):
     git(repo, "commit", "-q", "-m", "both")
     monkeypatch.setenv("PATH", str(tmp_path / "nothing") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")      # no uv: not needed
     assert service.plan(request(repo, make_run(repo))).plan.has_requirements
+
+
+# -- sizing and the serverless targets (M10c) ----------------------------------------------------
+def add_ops(run_id, ops, app="deploy-test"):
+    """CPU-using ops in a run: ``(started, ended, cpu_s)``."""
+    store = runstore.RunStore(runstore.db_path_for(app), create=False)
+    for n, (a, b, c) in enumerate(ops):
+        store._conn.execute("INSERT INTO ops(run_id, op_id, started, ended, cpu_time_s) VALUES (?,?,?,?,?)", (run_id, f"op{n}-{os.urandom(2).hex()}", a, b, c))
+    store.close()
+
+
+def test_the_average_and_the_peak_come_from_the_ops_of_the_run():
+    got = sizing.measure([(0, 10, 5.0), (5, 10, 5.0)])
+    assert got["avg"] == 1.0 and got["peak"] == 1.5 and got["wall_s"] == 10.0
+    size = sizing.derive([(0, 10, 5.0), (5, 10, 5.0)])
+    assert (size.cpu_request, size.cpu_limit, size.cpu_source, size.memory) == (1.0, 2.0, "estimate", None)
+    assert any("memory was not measured" in n for n in size.notes)
+    small = sizing.derive([(0, 10, 0.01)])
+    assert (small.cpu_limit, small.cpu_source) == (1.0, "default") and any("too little CPU" in n for n in small.notes)
+    assert sizing.derive([], cpu="500m", memory="1Gi").cpu_limit == 0.5
+    assert sizing.derive([(0, 10, 5.0)], cpu="3").cpu_source == "set"
+    assert sizing.measure([(0, 1, 0.5), (1, 2, 0.5)])["peak"] == 0.5          # an op that ends is counted out before the next starts
+    for bad in ("0", "abc", "-1", "9999"):
+        assert code_of(lambda: sizing.parse_cpu(bad))[0] == 2
+    assert code_of(lambda: sizing.parse_memory_mib("lots"))[0] == 2
+
+
+@needs_git
+def test_k8s_and_compose_ask_for_what_the_run_used(repo, tmp_path):
+    run = make_run(repo)
+    add_ops(run, [(0, 10, 5.0), (5, 10, 5.0)])
+    res = service.build(request(repo, run, out=str(tmp_path / "o"), target="compose", dry_run=True))
+    assert "--cpus 2" in (tmp_path / "o" / "run.sh").read_text()
+    assert 'cpus: "2"' in (tmp_path / "o" / "compose.yaml").read_text()
+    assert res.plan.sizing.cpu_source == "estimate"
+    res = service.build(request(repo, run, out=str(tmp_path / "k"), target="k8s", dry_run=True))
+    text = (tmp_path / "k" / "deployment.app.yaml").read_text()
+    assert 'requests: {cpu: "1000m"}' in text and 'limits: {cpu: "2"}' in text and "memory" not in text.split("resources:")[1].split("volumeMounts")[0]
+    assert json.loads((tmp_path / "k" / "plan.json").read_text())["sizing"]["basis"]["peak"] == 1.5
+    over = service.build(request(repo, run, out=str(tmp_path / "s"), target="k8s", dry_run=True, cpu="500m", memory="1Gi"))
+    assert over.plan.sizing.cpu_source == "set"
+    assert 'limits: {cpu: "0.5", memory: "1Gi"}' in (tmp_path / "s" / "deployment.app.yaml").read_text()
+    chart = service.build(request(repo, run, out=str(tmp_path / "h"), target="helm", dry_run=True))
+    assert 'cpuLimit: "2"' in (tmp_path / "h" / "values.yaml").read_text()
+    assert 'index .Values.services "app" "cpuLimit"' in (tmp_path / "h" / "templates" / "deployment.app.yaml").read_text()
+
+
+def serverless(repo, tmp_path, target, **kw):
+    specs, run = two_services(repo, **kw.pop("peers", {}))
+    add_ops(run, [(0, 10, 5.0), (5, 10, 5.0)])
+    over = kw.pop("override", {})
+    for s in specs:
+        for key, value in over.get(s.name, {}).items():
+            setattr(s, key, value)
+    kw.setdefault("registry", "registry.example.com/team")
+    return request(repo, "", services=specs, out=str(tmp_path / "o"), target=target, dry_run=True, **kw)
+
+
+@needs_git
+def test_a_serverless_target_needs_an_image_in_a_registry(repo, tmp_path):
+    req = serverless(repo, tmp_path, "knative", registry=None, peers={})
+    code, text = code_of(lambda: service.build(req))
+    assert code == 2 and "[deploy] registry" in text
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "knative", registry=None, image="app:1")))[0] == 2
+
+
+@needs_git
+def test_cloud_run_descriptors_pin_one_instance_and_refer_to_secrets(repo, tmp_path):
+    yaml = pytest.importorskip("yaml")
+    req = serverless(repo, tmp_path, "cloudrun", peers={"billing": "https://billing-abc-uc.a.run.app/sse"})
+    res = service.build(req)
+    out = tmp_path / "o"
+    assert sorted(os.listdir(out)) == ["DEPLOY.md", "billing", "front", "plan.json", "service.billing.yaml", "service.front.yaml"]
+    front = yaml.safe_load((out / "service.front.yaml").read_text())
+    billing = yaml.safe_load((out / "service.billing.yaml").read_text())
+    ann = front["spec"]["template"]["metadata"]["annotations"]
+    assert ann["autoscaling.knative.dev/minScale"] == "1" == ann["autoscaling.knative.dev/maxScale"]
+    assert ann["run.googleapis.com/cpu-throttling"] == "false"
+    box = front["spec"]["template"]["spec"]["containers"][0]
+    assert box["resources"]["limits"] == {"cpu": "2", "memory": "1Gi"}                  # the estimate fitted to Cloud Run's steps
+    env = {e["name"]: e for e in box["env"]}
+    assert env["MOTIF_MCP_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": "front-motif-mcp-token", "key": "latest"}
+    assert env["FRONT_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "front-front-secret-key"
+    assert env["REGION"]["valueFrom"]["secretKeyRef"]["name"] == "front-region"          # a named variable is a reference too
+    assert env["MOTIF_PEER_BILLING_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "billing-motif-mcp-token"
+    assert env["MOTIF_PEER_BILLING_URL"]["value"] == "https://billing-abc-uc.a.run.app/sse"
+    assert front["metadata"]["annotations"]["run.googleapis.com/ingress"] == "all"
+    assert billing["metadata"]["annotations"]["run.googleapis.com/ingress"] == "internal-and-cloud-load-balancing"
+    assert box["image"].startswith("registry.example.com/team/front:")
+    notes = (out / "DEPLOY.md").read_text()
+    assert "gcloud secrets create front-motif-mcp-token" in notes and "403" in notes and "<REGION>" in notes
+    warn = " ".join(res.plans[0].warnings)
+    assert "read-only root file system" in warn and "no volume" in warn
+
+
+@needs_git
+def test_cloud_run_needs_the_address_of_a_callee_from_the_developer(repo, tmp_path):
+    code, text = code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun")))
+    assert code == 2 and "[deploy.services.front.peers.billing] url" in text
+    answers = iter(["https://billing-abc-uc.a.run.app/sse"])
+    io = settings.Io(ask=lambda prompt: next(answers), interactive=lambda: True, say=lambda t: None)
+    res = service.build(serverless(repo, tmp_path, "cloudrun"), io)
+    assert res.plans[0].peers["billing"]["url"] == "https://billing-abc-uc.a.run.app/sse" and res.plans[0].peers["billing"]["default"] is False
+    answers = iter(["http://example.com/sse"])
+    io = settings.Io(ask=lambda prompt: next(answers), interactive=lambda: True, say=lambda t: None)
+    shutil.rmtree(tmp_path / "o")
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun"), io))[0] == 6      # plain http outside the platform
+
+
+@needs_git
+def test_cloud_run_cpu_steps_volumes_and_instances(repo, tmp_path):
+    peers = {"billing": "https://b.example.com/sse"}
+    over = lambda **k: {"front": k}
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(cpu="3"))))[0] == 2
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(memory="128Mi"))))[0] == 2
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(volume="gs://bucket"))))[0] == 2
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(volume="10.0.0.2:/data", instances=2))))[0] == 2
+    res = service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(instances=3)))
+    assert any("3 instances" in w for w in res.plans[0].warnings)
+    shutil.rmtree(tmp_path / "o")
+    res = service.build(serverless(repo, tmp_path, "cloudrun", peers=peers, override=over(volume="10.0.0.2:/motif")))
+    yaml = pytest.importorskip("yaml")
+    spec = yaml.safe_load((tmp_path / "o" / "service.front.yaml").read_text())["spec"]["template"]["spec"]
+    assert {"name": "data", "nfs": {"server": "10.0.0.2", "path": "/motif", "readOnly": False}} in spec["volumes"]
+    assert not any("no volume" in w for w in res.plans[0].warnings)
+    shutil.rmtree(tmp_path / "o")
+    big = serverless(repo, tmp_path, "cloudrun", peers=peers)
+    add_ops(big.services[0].run, [(100, 101, 20.0)])                                      # 20 busy cores at once
+    res = service.build(big)
+    assert res.plans[0].sizing.cpu_limit == 8.0 and any("split the workflow" in n for n in res.plans[0].sizing.notes)
+
+
+@needs_git
+def test_container_apps_asks_for_what_only_the_developer_knows(repo, tmp_path):
+    req = serverless(repo, tmp_path, "containerapps")
+    code, text = code_of(lambda: service.build(req))
+    assert code == 2 and "azure_location" in text
+    cloud = {"azure_location": "westeurope", "azure_key_vault": "https://motif-vault.vault.azure.net",
+             "azure_environment_id": "/subscriptions/" + "0" * 8 + "-0000-0000-0000-" + "0" * 12 + "/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env1"}
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "containerapps", cloud=dict(cloud, azure_key_vault="http://x"))))[0] == 2
+    yaml = pytest.importorskip("yaml")
+    res = service.build(serverless(repo, tmp_path, "containerapps", cloud=cloud))
+    out = tmp_path / "o"
+    front = yaml.safe_load((out / "containerapp.front.yaml").read_text())
+    billing = yaml.safe_load((out / "containerapp.billing.yaml").read_text())
+    assert front["location"] == "westeurope" and front["properties"]["managedEnvironmentId"] == cloud["azure_environment_id"]
+    assert front["properties"]["configuration"]["ingress"]["external"] is True
+    assert billing["properties"]["configuration"]["ingress"]["external"] is False
+    names_ = {s["name"]: s for s in front["properties"]["configuration"]["secrets"]}
+    assert names_["front-motif-mcp-token"]["keyVaultUrl"] == "https://motif-vault.vault.azure.net/secrets/front-motif-mcp-token"
+    assert "billing-motif-mcp-token" in names_ and names_["front-region"]["identity"] == "system"
+    box = front["properties"]["template"]["containers"][0]
+    assert box["resources"] == {"cpu": 2, "memory": "4Gi"} or box["resources"] == {"cpu": 2.0, "memory": "4Gi"}
+    env = {e["name"]: e for e in box["env"]}
+    assert env["MOTIF_PEER_BILLING_URL"]["value"] == "http://billing/sse" and env["MOTIF_PEER_BILLING_TOKEN"]["secretRef"] == "billing-motif-mcp-token"
+    assert front["properties"]["template"]["scale"] == {"minReplicas": 1, "maxReplicas": 1}
+    assert "az containerapp create" in (out / "DEPLOY.md").read_text() and "Key Vault Secrets User" in (out / "DEPLOY.md").read_text()
+    assert any("cannot set a read-only root file system" in w for w in res.plans[0].warnings)
+    shutil.rmtree(out)
+    assert code_of(lambda: service.build(serverless(repo, tmp_path, "containerapps", cloud=cloud, override={"front": {"cpu": "0.3"}})))[0] == 2
+
+
+@needs_git
+def test_knative_descriptors_keep_the_container_hardening(repo, tmp_path):
+    yaml = pytest.importorskip("yaml")
+    service.build(serverless(repo, tmp_path, "knative", override={"front": {"volume": "motif-data"}}))
+    out = tmp_path / "o"
+    front = yaml.safe_load((out / "service.front.yaml").read_text())
+    billing = yaml.safe_load((out / "service.billing.yaml").read_text())
+    box = front["spec"]["template"]["spec"]["containers"][0]
+    assert box["securityContext"]["readOnlyRootFilesystem"] is True and box["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert box["securityContext"]["runAsUser"] == 10001
+    assert front["spec"]["template"]["metadata"]["annotations"]["autoscaling.knative.dev/max-scale"] == "1"
+    assert billing["metadata"]["labels"]["networking.knative.dev/visibility"] == "cluster-local"
+    env = {e["name"]: e for e in box["env"]}
+    assert env["MOTIF_PEER_BILLING_URL"]["value"] == "http://billing/sse"
+    assert env["MOTIF_PEER_BILLING_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": "billing-secrets", "key": "MOTIF_MCP_TOKEN"}
+    assert {"name": "data", "persistentVolumeClaim": {"claimName": "motif-data"}} in front["spec"]["template"]["spec"]["volumes"]
+    notes = (out / "DEPLOY.md").read_text()
+    assert "kubectl create secret generic front-secrets" in notes and "podspec-persistent-volume-claim" in notes
+
+
+@needs_git
+def test_the_overrides_belong_to_the_targets_that_can_use_them(repo, tmp_path):
+    run = make_run(repo)
+    assert code_of(lambda: service.plan(request(repo, run, volume="x", target="k8s")))[0] == 2
+    assert code_of(lambda: service.plan(request(repo, run, instances=2, target="k8s")))[0] == 2
+    assert code_of(lambda: service.plan(request(repo, run, cpu="lots")))[0] == 2
+
+
+@needs_git
+def test_the_command_line_takes_sizes_and_the_azure_settings(repo, tmp_path, capsys, monkeypatch):
+    run = make_run(repo)
+    add_ops(run, [(0, 10, 5.0)])
+    base = ["deploy", "plan", "app.py", "--ref", "main", "--run", run, "--workflow", "make", "--base-image", BASE, "--json",
+            "--registry", "registry.example.com/team"]
+    assert main([*base, "--target", "knative", "--cpu", "2", "--memory", "1Gi"]) == 0
+    size = json.loads(capsys.readouterr().out)["deploy"]["sizing"]
+    assert size["cpu_limit"] == 2.0 and size["cpu_source"] == "set" and size["memory"] == "1Gi"
+    assert main([*base, "--target", "containerapps"]) == 2
+    monkeypatch.setenv("MOTIF_AI_DEPLOY_AZURE_LOCATION", "westeurope")
+    assert main([*base, "--target", "containerapps", "--azure-environment-id",
+                 "/subscriptions/" + "0" * 8 + "-0000-0000-0000-" + "0" * 12 + "/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/e",
+                 "--azure-key-vault", "https://v-vault1.vault.azure.net"]) == 0
+    assert json.loads(capsys.readouterr().out)["deploy"]["cloud"]["azure_location"] == "westeurope"
+    assert main([*base, "--target", "k8s", "--instances", "2"]) == 2

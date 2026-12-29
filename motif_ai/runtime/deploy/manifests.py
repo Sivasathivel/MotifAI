@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
+from motif_ai.runtime.deploy import sizing
 from motif_ai.runtime.deploy.names import yaml_text as y
 from motif_ai.runtime.deploy.targets import UID, Plan, peer_prefix
 
@@ -42,6 +43,20 @@ def _meta(plan: Plan, name: str) -> List[str]:
             "    app.kubernetes.io/managed-by: \"motif-ai-deploy\""]
 
 
+def _resources(plan: Plan, v: "_Values") -> List[str]:
+    """Requests and limits from the sizing of the service (the run's CPU use, or what the developer set).  The runtime sizes
+    its workers from the CPU limit it finds, so the limit is what makes ``parallelism`` follow the estimate."""
+    s = plan.sizing
+    if s is None:
+        return ["            requests: {cpu: 100m}"]
+    request = v.text(sizing.millicores(s.cpu_request or s.cpu_limit), "cpuRequest")
+    limit = v.text(sizing.cpu_text(s.cpu_limit), "cpuLimit")
+    if s.memory:
+        mem = v.text(s.memory, "memory")
+        return [f"            requests: {{cpu: {request}, memory: {mem}}}", f"            limits: {{cpu: {limit}, memory: {mem}}}"]
+    return [f"            requests: {{cpu: {request}}}", f"            limits: {{cpu: {limit}}}"]
+
+
 def deployment(plan: Plan, helm: bool = False) -> str:
     v = _Values(helm, plan.name)
     secret = f"{plan.name}-secrets"
@@ -74,7 +89,7 @@ def deployment(plan: Plan, helm: bool = False) -> str:
         "          env:", *env,
         "          readinessProbe: {tcpSocket: {port: mcp}, periodSeconds: 10}",
         "          livenessProbe: {tcpSocket: {port: mcp}, initialDelaySeconds: 20, periodSeconds: 20}",
-        "          resources:", "            requests: {cpu: 100m, memory: 256Mi}      # adjust; no limits are invented here",
+        "          resources:", *_resources(plan, v),
         "          volumeMounts:", "            - {name: data, mountPath: /data}", "            - {name: tmp, mountPath: /tmp}",
         "      volumes:", f"        - name: data", f"          persistentVolumeClaim: {{claimName: {y(plan.name + '-data')}}}",
         "        - {name: tmp, emptyDir: {}}"]

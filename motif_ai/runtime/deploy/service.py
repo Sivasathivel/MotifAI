@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from motif_ai import __version__
 from motif_ai.runtime import runstore
-from motif_ai.runtime.deploy import contract, deps, engine, names, settings, source, targets, template
+from motif_ai.runtime.deploy import contract, deps, engine, names, settings, sizing, source, targets, template
 from motif_ai.runtime.deploy.errors import DeployError
 from motif_ai.runtime.deploy.targets import Plan
 
@@ -37,6 +37,10 @@ class ServiceSpec:
     calls: List[str] = field(default_factory=list)
     peers: Dict[str, str] = field(default_factory=dict)     # callee -> address, when the developer sets it
     image: Optional[str] = None
+    cpu: Optional[str] = None                   # overrides the estimate: "2", "500m"
+    memory: Optional[str] = None                # "1Gi"
+    volume: Optional[str] = None                # the platform's volume for /data (cloud targets)
+    instances: int = 1
 
 
 @dataclass
@@ -62,8 +66,14 @@ class Request:
     out: Optional[str] = None
     application: Optional[str] = None
     runtime: Optional[str] = None
+    cpu: Optional[str] = None                  # the single service's overrides (see ServiceSpec)
+    memory: Optional[str] = None
+    volume: Optional[str] = None
+    instances: int = 1
     services: List[ServiceSpec] = field(default_factory=list)     # several services; empty: the single one above
     template: Optional[str] = None             # a folder of the repository (read from the commit)
+    cloud: Dict[str, str] = field(default_factory=dict)              # azure_location, ...: from the command line
+    configured_cloud: Dict[str, str] = field(default_factory=dict)   # the same, from the configuration
     # the configuration, read by the caller
     configured_base_image: Optional[str] = None
     configured_registry: Optional[str] = None
@@ -106,7 +116,8 @@ def _specs(req: Request) -> List[ServiceSpec]:
         return list(req.services)
     name = req.name or names.slug(os.path.splitext(os.path.basename(req.path or "app.py"))[0])
     return [ServiceSpec(name=name, path=req.path, workflow=req.workflow, run=req.run, port=req.port, env=list(req.env),
-                        secrets=list(req.secrets), image=req.image)]
+                        secrets=list(req.secrets), image=req.image, cpu=req.cpu, memory=req.memory, volume=req.volume,
+                        instances=req.instances)]
 
 
 def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
@@ -115,6 +126,7 @@ def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
     if req.template:
         names.check_dir_path(req.template, "template folder")
     specs = _specs(req)
+    tcls = targets.target_class(kind)
     if len({s.name for s in specs}) != len(specs):
         raise DeployError(2, "two services have the same name")
     if len(specs) > 1 and kind == "local":
@@ -130,6 +142,17 @@ def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
             names.check_ref(s.ref)
         if s.image:
             names.check_image(s.image)
+        if s.cpu:
+            sizing.parse_cpu(s.cpu)
+        if s.memory:
+            sizing.parse_memory_mib(s.memory)
+        if isinstance(s.instances, bool) or not isinstance(s.instances, int) or not 1 <= s.instances <= 100:
+            raise DeployError(2, f"service {s.name!r}: instances must be 1 to 100")
+        if s.instances != 1 and not tcls.needs_registry:
+            raise DeployError(2, f"service {s.name!r}: instances other than 1 is for the cloud targets",
+                              f"{kind} has a volume, and a volume has one writer")
+        if s.volume:
+            tcls.check_volume(s.volume)
         for var in [*s.env, *s.secrets]:
             names.check_env_name(var)
             if var in targets.RESERVED_ENV or var.startswith("MOTIF_PEER_"):
@@ -144,9 +167,10 @@ def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
     return kind, specs
 
 
-def _link(plans: List[Plan], specs: List[ServiceSpec]) -> None:
+def _link(plans: List[Plan], specs: List[ServiceSpec], kind: str, io: settings.Io) -> None:
     """Fill the links: each caller gets the address and the token variable of each callee; each callee its callers."""
     by_name = {p.name: p for p in plans}
+    tcls = targets.target_class(kind)
     for plan, spec in zip(plans, specs):
         plan.multi = len(plans) > 1
     for plan, spec in zip(plans, specs):
@@ -154,9 +178,27 @@ def _link(plans: List[Plan], specs: List[ServiceSpec]) -> None:
         for callee in plan.calls:
             other = by_name[callee]
             url = spec.peers.get(callee)
-            plan.peers[callee] = {"url": url or f"http://{callee}:{other.port}/sse", "port": other.port,
-                                  "token_var": other.token_var, "default": url is None}
+            chosen = url
+            if chosen is None:
+                chosen = tcls.default_address(other)
+            if chosen is None:                          # a platform that tells the address only after the deploy
+                chosen = _ask_address(plan.name, callee, kind, io)
+                url = chosen                            # given by the developer, so not a default
+            plan.peers[callee] = {"url": chosen, "port": other.port, "token_var": other.token_var, "default": url is None}
             other.callers.append(plan.name)
+
+
+def _ask_address(caller: str, callee: str, kind: str, io: settings.Io) -> str:
+    """The address of ``callee`` on a platform that knows it only after the deploy: from the developer, never guessed."""
+    key = f"[deploy.services.{caller}.peers.{callee}] url"
+    if not io.interactive():
+        raise DeployError(2, f"{caller} calls {callee}, and on {kind} the address of {callee} is not known before it is deployed",
+                          f"set {key} = \"https://...\"")
+    try:
+        answer = io.ask(f"address of {callee} for {caller} (https://HOST[:PORT]/PATH, from the deployed service): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        raise DeployError(2, f"no address of {callee} was given", f"set {key}") from None
+    return names.check_peer_url(answer)
 
 
 def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dependencies, List[str]]:
@@ -198,23 +240,33 @@ def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, sc
         if "base" not in choices:
             choices["base"] = settings.resolve("base_image", req.base_image, req.configured_base_image, names.check_base_image,
                                                "base image (NAME@sha256:DIGEST, the one your organisation builds on):", root, io)
+        tcls = targets.target_class(kind)
+        cloud: Dict[str, str] = {}
+        for key in tcls.settings_keys():                 # what the platform needs and the tool cannot know
+            if key not in choices:
+                choices[key] = settings.resolve(key, req.cloud.get(key), req.configured_cloud.get(key), tcls.validators()[key],
+                                                f"{key.replace('_', ' ')}:", root, io)
+            cloud[key] = choices[key]
         image = spec.image
         if not image:
-            wants_registry = req.push or req.registry or req.configured_registry
+            wants_registry = req.push or req.registry or req.configured_registry or tcls.needs_registry
             if wants_registry and "registry" not in choices:
                 choices["registry"] = settings.resolve("registry", req.registry, req.configured_registry, names.check_registry,
                                                        "registry prefix to push to (e.g. registry.example.com/team):", root, io)
             registry = choices.get("registry")
             image = names.check_image(f"{registry}/{spec.name}:{commit[:12]}" if registry else f"motif-{spec.name}:{commit[:12]}")
-        elif req.push and "/" not in image.split(":")[0]:
-            raise DeployError(2, f"--push needs an image name with a registry, not {image!r}", "e.g. registry.example.com/team/app:tag")
+        elif (req.push or tcls.needs_registry) and "/" not in image.split(":")[0]:
+            raise DeployError(2, f"{kind} pulls the image from a registry: {image!r} has none", "e.g. registry.example.com/team/app:tag")
         plan = Plan(name=spec.name, ref=ref, commit=commit, run_id=promotion.run_id, app=spec.path, workflow=spec.workflow,
                     port=spec.port, base_image=choices["base"], image=image, sdk=__version__,
                     install_sdk=not dependencies.pins("motif-ai"), has_requirements=dependencies.present,
                     env=list(dict.fromkeys(spec.env)), secrets=list(dict.fromkeys(spec.secrets)),
                     dirty_run=promotion.dirty, target=kind, warnings=[*promotion.warnings, *dep_warnings],
+                    instances=spec.instances, volume=spec.volume, cloud=cloud,
                     context_hash=ctx.context_hash, files=len(ctx.files), total_bytes=ctx.total_bytes,
                     runtime=engine.find(req.runtime))
+        plan.sizing = tcls.fit(sizing.derive(store.op_load(promotion.run_id), spec.cpu, spec.memory), plan, bool(spec.cpu))
+        plan.warnings.extend(plan.sizing.notes)
         return _Item(spec, plan, ctx, store)
     except BaseException:
         store.close()
@@ -232,7 +284,11 @@ def _prepare(req: Request, io: settings.Io, scratch: Optional[str]) -> Tuple[Lis
     try:
         for spec in specs:
             items.append(_prepare_one(req, spec, kind, io, scratch, root, choices, len(specs)))
-        _link([i.plan for i in items], specs)
+        _link([i.plan for i in items], specs, kind, io)
+        for i in items:
+            tcls = targets.target_class(kind)
+            tcls.check(i.plan)
+            i.plan.warnings.extend(tcls.warnings(i.plan))
         folder = req.template or req.configured_template
         files = template.load(items[0].ctx.directory, folder) if folder else None
         return items, files
