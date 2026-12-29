@@ -426,7 +426,13 @@ class Gemini(WireFormat):
             seen.append(part)
             if part.get("thought"):
                 continue
-            if "text" in part:
+            if "inlineData" in part:                                 # media the model made: whole, as a delta
+                blob = part["inlineData"] or {}
+                mime = blob.get("mimeType")
+                state.media.add_b64(len(state.media), (mime or "").split("/")[0], mime, blob.get("data") or "")
+            elif "fileData" in part:
+                state.media.ref(self._made(part))
+            elif "text" in part:
                 text.append(part.get("text") or "")
             elif call and call.get("name") == FORCED_TOOL and want is not None:
                 text.append(json.dumps(call.get("args") or {}))      # the forced tool's args are the object

@@ -25,7 +25,7 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import LLMError
 from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, StructuredRequest,
-                                          ToolCallBuilder, current_structured, sse_events)
+                                          MediaBuilder, ToolCallBuilder, current_structured, sse_events)
 from motif_ai.core.providers.conversation import Conversation, Turn, conversation_from_wire
 
 _TOKEN_ALIASES = ("max_tokens", "max_completion_tokens", "max_output_tokens")
@@ -51,6 +51,8 @@ class StreamState:
     done: bool = False
     #: the tool calls of the stream, put together (``decode_event`` feeds it; see ``ToolCallBuilder``)
     tools: ToolCallBuilder = field(default_factory=ToolCallBuilder)
+    #: the media of the stream, put together (see ``MediaBuilder``)
+    media: MediaBuilder = field(default_factory=MediaBuilder)
 
 
 class WireFormat(Provider):
@@ -194,8 +196,12 @@ class WireFormat(Provider):
                 yield text
             if state.tools.pending:
                 yield from state.tools.drain()
+            if state.media.pending:
+                yield from state.media.drain()
             if state.done:
                 break
         if len(state.tools):
             state.end.tool_calls = state.tools.calls()
+        if len(state.media):
+            state.end.parts = state.media.parts()
         return state.end

@@ -8,6 +8,9 @@ Differences from Chat Completions that this adapter takes care of:
 * a reasoning model's ``reasoning`` items (encrypted when ``store`` is false, which the API does by default)
   are kept as ``provider_state`` and sent back, in order, ahead of the assistant's call items and the
   tool outputs of the same tool loop, so the model can continue its reasoning after a tool call;
+* a picture is made by the hosted ``image_generation`` tool (``HostedTool``, kind ``image_generation``): it
+  comes back on ``parts``, and a stream gives the finished picture as one ``MediaDelta`` (partial pictures
+  the API streams while it draws are skipped);
 * ``store`` is sent as ``false`` unless the caller says otherwise: the SDK keeps the conversation
   itself, so the provider is not asked to keep a copy.
 
@@ -20,8 +23,8 @@ import json
 from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, cite, current_structured,
-                                          sse_events)
+from motif_ai.core.providers.base import (MediaBuilder, Provider, Reply, StreamEnd, ToolCallBuilder, cite,
+                                          current_structured, sse_events)
 from motif_ai.core.providers.files import OpenAIFiles
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _cached, _meta
@@ -164,6 +167,7 @@ class OpenAIResponses(OpenAIFiles, Provider):
                      ) -> Generator[Any, None, StreamEnd]:
         end = StreamEnd()
         tools = ToolCallBuilder()                    # the events; the whole calls are read from the final response
+        media = MediaBuilder()                       # a finished picture; partial pictures are skipped
         for event in sse_events(lines):
             kind = event.get("type")
             if kind == "response.output_text.delta":
@@ -175,6 +179,11 @@ class OpenAIResponses(OpenAIFiles, Provider):
                     tools.start(event.get("output_index"), item.get("call_id") or "", item.get("name") or "")
                     tools.add(event.get("output_index"), item.get("arguments") or "")
                     yield from tools.drain()
+            elif kind == "response.output_item.done":
+                item = event.get("item") or {}
+                if item.get("type") == "image_generation_call" and item.get("result"):
+                    media.add_b64(event.get("output_index"), "image", None, item["result"])
+                    yield from media.drain()
             elif kind == "response.function_call_arguments.delta":
                 tools.add(event.get("output_index"), event.get("delta") or "")
                 yield from tools.drain()
@@ -191,6 +200,11 @@ class OpenAIResponses(OpenAIFiles, Provider):
                 if kind == "response.completed":
                     whole = self.parse_reply(llm, response, {})
                     end.tool_calls, end.state = whole.tool_calls, whole.state
+                    if not len(media):                       # no item.done seen: the response has them whole
+                        for part in whole.parts:
+                            media.add_part(part)
+                        yield from media.drain()
+                    end.parts = media.parts()
                     if whole.meta.get("citations"):
                         end.meta["citations"] = whole.meta["citations"]
                 if kind == "response.incomplete":

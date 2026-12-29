@@ -25,7 +25,7 @@ from motif_ai.core.executor import offload_model
 from motif_ai.core.pricing import cost_usd, default_price, validate_price
 from motif_ai.core.permits import provider_feedback, provider_permit
 from motif_ai.core.exceptions import IncompleteReplyError, LLMError
-from motif_ai.core.providers.base import (Provider, TextDelta, ToolCallArgs, ToolCallStart, check_meta,
+from motif_ai.core.providers.base import (MediaDelta, Provider, TextDelta, ToolCallArgs, ToolCallStart, check_meta,
                                           current_structured, get_provider)
 
 # Observability is imported lazily-ish to avoid a circular import:
@@ -184,6 +184,9 @@ def _whole_reply_events(reply: Any) -> Generator[Any, None, None]:
     """The events of a reply that arrived whole (a model that does not stream): its text and calls in one go."""
     if reply.content:
         yield TextDelta(reply.content)
+    for index, part in enumerate(getattr(reply, "parts", None) or ()):
+        if part.data is not None:
+            yield MediaDelta(index, part.kind, part.mime_type or "", part.data)
     for index, req in enumerate(getattr(reply, "tool_calls", None) or ()):
         yield ToolCallStart(index, req.tool_call_id, req.tool_name)
         yield ToolCallArgs(index, json.dumps(req.arguments))
@@ -627,7 +630,8 @@ class LLM:
                       **kwargs: Any) -> Generator[Any, None, None]:
         """Stream a reply that may call tools: events as they arrive, then the reply whole.
 
-        Yields :class:`TextDelta` (a piece of text), :class:`ToolCallStart` (the model began a call) and
+        Yields :class:`TextDelta` (a piece of text), :class:`MediaDelta` (a piece of speech or a
+        picture the model is making; the whole parts are on the last message), :class:`ToolCallStart` (the model began a call) and
         :class:`ToolCallArgs` (a piece of that call's JSON arguments), and last :class:`StreamFinished`, whose
         ``message`` is what :meth:`chat` would have returned: a ``ToolCallMessage`` with the calls whole (the
         pieces already put together and parsed) or a ``Message`` with the text, ``meta`` and ``provider_state``.
@@ -656,10 +660,11 @@ class LLM:
         joined = "".join(text)
         if end.tool_calls:
             yield StreamFinished(ToolCallMessage(role="assistant", tool_calls=end.tool_calls, content=joined,
-                                                 meta=end.meta, provider_state=end.state or None))
+                                                 meta=end.meta, provider_state=end.state or None,
+                                                 parts=end.parts or None))
         else:
             yield StreamFinished(Message(role="assistant", content=joined, meta=end.meta,
-                                         provider_state=end.state or None))
+                                         provider_state=end.state or None, parts=end.parts or None))
 
     def _stream_messages(
         self, messages: List[Dict[str, Any]], **kwargs: Any

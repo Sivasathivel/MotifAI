@@ -19,14 +19,16 @@ model, ``model_version`` / a checkpoint id / an opaque ``attestation``).  It is 
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import contextvars
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (Any, Callable, Dict, Generator, Iterable, List, Mapping, Optional, Protocol, Tuple, Union,
                     runtime_checkable)
 
 from motif_ai.core.exceptions import LLMError
+from motif_ai.core.providers import media as _media
 
 META_LIMIT_BYTES = 64 * 1024
 
@@ -78,6 +80,8 @@ class StreamEnd:
     tool_calls: List[Any] = field(default_factory=list)
     #: what the provider wants sent back with the next request of the same tool loop (see ``Reply.state``)
     state: List[Any] = field(default_factory=list)
+    #: the media the model made (``MediaPart``), whole, once the stream is over (see ``MediaBuilder``)
+    parts: List[Any] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,101 @@ class ToolCallArgs:
 
     index: int
     fragment: str
+
+
+@dataclass(frozen=True)
+class MediaDelta:
+    """A stream event: a piece of media the model is making (a chunk of speech, a picture).  ``index`` numbers
+    the media part of this reply; the chunks of one part join, in order, into its bytes (a picture comes whole).
+    The finished parts are on the last event's message (``StreamFinished.message.parts``)."""
+
+    index: int
+    kind: str
+    mime_type: str
+    data: bytes = field(repr=False)
+
+
+class MediaBuilder:
+    """Puts a stream's media together, for every provider alike (as :class:`ToolCallBuilder` does for calls),
+    and checks it against :class:`~motif_ai.core.providers.media.MediaLimits` as the bytes arrive: a base64
+    fragment is measured before it is decoded, a part and the whole reply are measured as they grow, so a
+    runaway stream is stopped, not buffered.  A parser calls :meth:`add_b64` (or :meth:`add_part` for a part it
+    has whole, :meth:`ref` for one that is only an address), yields what :meth:`drain` returns, and at the end
+    :meth:`parts` has the parts."""
+
+    def __init__(self, limits: Any = None) -> None:
+        self._limits = limits
+        self._slots: Dict[Any, List[Any]] = {}              # key -> [index, kind, mime, chunks, size]
+        self._events: List[Any] = []
+        self._refs: List[Any] = []
+        self._total = 0
+
+    def __len__(self) -> int:
+        return len(self._slots) + len(self._refs)
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._events)
+
+    def _lim(self) -> Any:
+        return self._limits or _media.media_limits()
+
+    def add_b64(self, key: Any, kind: str, mime_type: Optional[str], b64: str) -> None:
+        """A base64 fragment of part ``key`` (the first fragment names its ``kind`` and ``mime_type``; an
+        unknown type is sniffed from the first bytes)."""
+        if not b64:
+            return
+        lim = self._lim()
+        if len(b64) > lim.max_part_bytes * 4 // 3 + 8:
+            raise LLMError("the model sent media over the limit of MediaLimits.max_part_bytes")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except ValueError:
+            raise LLMError("the model sent media that is not valid base64") from None
+        self._add(key, kind, mime_type, data)
+
+    def add_part(self, part: Any) -> None:
+        """A part the parser has whole (bytes become one delta; an address is kept as it is)."""
+        if part.data is None:
+            self._refs.append(part)
+            return
+        self._add(object(), part.kind, part.mime_type, part.data)
+
+    def ref(self, part: Any) -> None:
+        """A part that is only an address (nothing to stream): it goes to the final parts."""
+        self._refs.append(part)
+
+    def _add(self, key: Any, kind: str, mime_type: Optional[str], data: bytes) -> None:
+        lim = self._lim()
+        slot = self._slots.get(key)
+        if slot is None:
+            if len(self) >= lim.max_parts:
+                raise LLMError(f"the model sent more than {lim.max_parts} media parts "
+                               "(MediaLimits.max_parts)")
+            slot = self._slots[key] = [len(self._slots), kind,
+                                       mime_type or _media.sniff_mime(data) or "application/octet-stream",
+                                       [], 0]
+        if slot[4] + len(data) > lim.max_part_bytes:
+            raise LLMError("the model sent media over the limit of MediaLimits.max_part_bytes")
+        if self._total + len(data) > lim.max_request_bytes:
+            raise LLMError("the model sent media over the limit of MediaLimits.max_request_bytes")
+        slot[3].append(data)
+        slot[4] += len(data)
+        self._total += len(data)
+        self._events.append(MediaDelta(slot[0], slot[1], slot[2], data))
+
+    def drain(self) -> List[Any]:
+        events, self._events = self._events, []
+        return events
+
+    def parts(self) -> List[Any]:
+        """The parts, whole: the pieces joined, then the addresses."""
+        lim = self._lim()
+        kinds = {"image": _media.ImagePart, "audio": _media.AudioPart, "video": _media.VideoPart}
+        out = [kinds.get(kind, _media.DocumentPart).from_bytes(
+                   b"".join(chunks), mime, limits=replace(lim, mime_types=None, check_content=False))
+               for _, kind, mime, chunks, _ in self._slots.values()]
+        return out + list(self._refs)
 
 
 class ToolCallBuilder:

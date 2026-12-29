@@ -9,10 +9,38 @@ from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Unio
 
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.exceptions import LLMError
-from motif_ai.core.providers.base import (Provider, Reply, StreamEnd, ToolCallBuilder, current_structured)
+from motif_ai.core.providers.base import (MediaBuilder, Provider, Reply, StreamEnd, ToolCallBuilder,
+                                          current_structured)
 from motif_ai.core.providers.files import OpenAIFiles
 from motif_ai.core.providers.media import AudioPart, decode_media
 from motif_ai.core.providers.structured import state_as_object, strict_form
+
+
+#: what streamed speech is: the API streams raw 16-bit little-endian PCM, 24 kHz, mono (``format="pcm16"``)
+STREAM_AUDIO_MIME = "audio/pcm"
+_AUDIO_OUT = ("wav", "mp3", "flac", "opus", "pcm16")
+
+
+def audio_output(voice: str = "alloy", format: str = "wav", *, stream: bool = False) -> Dict[str, Any]:
+    """The request parameters that ask a Chat Completions model to answer in speech:
+    ``llm.chat(messages, **audio_output("alloy"))``.  The reply's ``parts`` holds the sound (an ``AudioPart``)
+    and its ``content`` the words.  Streaming (``stream_events``) sends the sound in chunks as ``MediaDelta``
+    events and the API only streams ``format="pcm16"``: ask with ``stream=True`` to have it checked here."""
+    if format not in _AUDIO_OUT:
+        raise LLMError(f"audio format {format!r} is not one of {', '.join(_AUDIO_OUT)}")
+    if stream and format != "pcm16":
+        raise LLMError("a streamed spoken reply is only available as format='pcm16'")
+    if not isinstance(voice, str) or not voice:
+        raise LLMError("audio_output needs a voice name")
+    return {"modalities": ["text", "audio"], "audio": {"voice": voice, "format": format}}
+
+
+def check_streamed_audio(kwargs: Mapping[str, Any]) -> None:
+    """Refuse, before sending, a streamed request for speech in a format the API does not stream."""
+    audio = kwargs.get("audio")
+    if isinstance(audio, Mapping) and audio.get("format") != "pcm16":
+        raise LLMError("a streamed spoken reply is only available as format='pcm16' "
+                       "(use audio_output(..., format='pcm16'), or chat() for another format)")
 
 
 def _response_format(llm: Any = None) -> Optional[Dict[str, Any]]:
@@ -85,6 +113,7 @@ class OpenAIChat(OpenAIFiles, Provider):
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
         messages = self.with_media(messages)
         if stream:
+            check_streamed_audio(kwargs)
             payload: Dict[str, Any] = {"model": llm.model, "messages": messages, "stream": True,
                                        **kwargs}
             if llm._wants_stream_usage():
@@ -134,6 +163,7 @@ class OpenAIChat(OpenAIFiles, Provider):
                      ) -> Generator[Any, None, StreamEnd]:
         end = StreamEnd()
         tools = ToolCallBuilder()
+        media = MediaBuilder()
         for raw_line in lines:
             if not raw_line:
                 continue
@@ -164,6 +194,13 @@ class OpenAIChat(OpenAIFiles, Provider):
                 text = delta.get("content")
                 if text:
                     yield text
+                voice = delta.get("audio")
+                if isinstance(voice, dict):                    # speech, in chunks: the sound and its words
+                    media.add_b64(voice.get("id") or 0, "audio", STREAM_AUDIO_MIME, voice.get("data") or "")
+                    if voice.get("transcript"):
+                        yield voice["transcript"]
+                    if media.pending:
+                        yield from media.drain()
                 for piece in delta.get("tool_calls") or ():
                     function = piece.get("function") or {}
                     key = piece.get("index", 0)
@@ -180,6 +217,8 @@ class OpenAIChat(OpenAIFiles, Provider):
                 continue
         if len(tools):
             end.tool_calls = tools.calls()
+        if len(media):
+            end.parts = media.parts()
         return end
 
 

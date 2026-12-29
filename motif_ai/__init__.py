@@ -5,7 +5,7 @@ from motif_ai.core.workflow import Workflow, AgentState
 from motif_ai.core.nodes import AgentNode, ServiceNode
 from motif_ai.core.llm import (LLM, CustomLLM, Message, StreamFinished, ToolSchema, ToolCallRequest,
                                ToolCallMessage)
-from motif_ai.core.providers.base import TextDelta, ToolCallArgs, ToolCallStart
+from motif_ai.core.providers.base import MediaDelta, TextDelta, ToolCallArgs, ToolCallStart
 from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detector, max_rounds_terminator
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
@@ -47,6 +47,7 @@ from motif_ai.core.providers import (
     provider_names,
     register_provider,
 )
+from motif_ai.core.providers.openai_chat import audio_output
 from motif_ai.core.providers.media import (
     AudioPart,
     DocumentPart,
@@ -113,6 +114,8 @@ __all__ = [
     "ToolCallRequest",
     "StreamFinished",
     "TextDelta",
+    "MediaDelta",
+    "audio_output",
     "ToolCallArgs",
     "ToolCallStart",
     "ToolCallMessage",
