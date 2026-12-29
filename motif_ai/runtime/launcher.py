@@ -105,7 +105,8 @@ def _apply_limits(config: Config, resources: Resources) -> None:
     configure_cpu_permits(permits)
     workers = (cpu_permits(resources.cpu_eff, config.cpu_reserve) if config.process_workers == "auto"
                else config.process_workers)
-    configure_isolation(ProcessIsolation(workers, config.max_tasks_per_child, config.shutdown_grace_s))
+    configure_isolation(ProcessIsolation(workers, config.max_tasks_per_child, config.shutdown_grace_s,
+                                         config.process_task_timeout_s))
     configure_tool_lag(config.tool_loop_lag_warn_s)
     configure_episode_concurrency(config.episode_concurrency == "on", config.max_inflight)
     log.debug("embedder threads %d, vector slots %d (wait %s), cpu permits %s, "

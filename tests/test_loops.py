@@ -206,12 +206,12 @@ def test_a_counter_is_not_a_reduction():
 
 @pytest.mark.parametrize("stmt,text", [
     ("self.total = 1", "self.total"),
-    ("results.extend([r])", "only .append"),
-    ("results.pop()", "only .append"),
-    ("seen.add(r)", "only .append"),
+    ("results.pop()", "the reductions are"),
+    ("seen.discard(r)", "the reductions are"),
+    ("results.extend([r], r)", "the reductions are"),
     ("del results[0]", "deletes"),
     ("next(it)", "next(it)"),
-    ("results[0] += 1", "augmented"),
+    ("results[0] *= 2", "augmented"),
 ])
 def test_other_writes_to_what_exists_before_the_loop_are_refused(stmt, text):
     refused(f"""
@@ -408,3 +408,118 @@ def test_sites_are_numbered_in_the_order_they_run():
             results.append(self.send("A", self.send("B", item).content).content)
         """)
     assert [(s.position, s.target) for s in lp.sites] == [(1, "B"), (2, "A")]
+
+
+# -- ENH-S2: more reductions ------------------------------------------------------------------
+HEAD = "def run(self, items, results, seen, totals, stats):\n"
+
+
+@pytest.mark.parametrize("stmt,kind", [
+    ("results.extend([r])", "extend"),
+    ("seen.add(r)", "add"),
+    ("totals.update({item: r})", "update"),
+    ("seen |= {r}", "ior"),
+    ("totals[item] += len(r)", "aug"),
+    ("totals[item] -= len(r)", "aug"),
+    ("stats.count += 1", "aug"),
+    ("totals.setdefault(item, []).append(r)", "setdefault_append"),
+])
+def test_more_shapes_are_reductions(stmt, kind):
+    lp = loops(f"""
+        for item in items:
+            r = self.send("A", item).content
+            {stmt}
+        """, header=HEAD)
+    assert lp.eligible, lp.reason
+    assert [x.kind for x in lp.reductions] == [kind]
+
+
+def test_a_total_kept_in_a_plain_name_is_refused_with_advice():
+    refused("""
+        total = 0
+        for item in items:
+            total += len(self.send("A", item).content)
+        """, "keep the total in an attribute")
+
+
+def test_a_reduction_used_as_a_value_is_refused():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            x = seen.add(r)
+        """, "used as a value", header=HEAD)
+
+
+def test_list_and_set_reductions_do_not_mix_on_one_target():
+    refused("""
+        for item in items:
+            r = self.send("A", item).content
+            seen.add(r)
+            seen.append(r)
+        """, "two ways", header=HEAD)
+
+
+DECLARED = """
+import motif_ai
+
+@motif_ai.reduction
+def save(x):
+    pass
+
+def plain(x):
+    pass
+
+"""
+
+
+def test_a_declared_reduction_function_is_a_reduction():
+    lp = loops("""
+        for item in items:
+            r = self.send("A", item).content
+            save(r)
+        """, header=HEAD, extra=DECLARED)
+    assert lp.eligible, lp.reason
+    assert [(x.kind, x.path) for x in lp.reductions] == [("call", "save")]
+    assert any("declared @reduction" in a for a in lp.assumptions)
+
+
+def test_a_function_that_is_not_declared_is_not_a_reduction():
+    lp = loops("""
+        for item in items:
+            r = self.send("A", item).content
+            plain(r)
+        """, header=HEAD, extra=DECLARED)
+    assert lp.reductions == []
+
+
+@pytest.mark.parametrize("stmt,text", [
+    ("x = save(r)", "result is used"),
+    ("save(*r)", "* or **"),
+    ("save(**r)", "* or **"),
+])
+def test_a_declared_reduction_must_be_a_plain_statement(stmt, text):
+    refused(f"""
+        for item in items:
+            r = self.send("A", item).content
+            {stmt}
+        """, text, header=HEAD, extra=DECLARED)
+
+
+def test_a_declared_method_of_the_class_is_a_reduction():
+    source = textwrap.dedent("""
+        import motif_ai
+
+        class App:
+            @motif_ai.reduction
+            def record(self, r):
+                self.log.append(r)
+
+            def run(self, items):
+                for item in items:
+                    r = self.send("A", item).content
+                    self.record(r)
+        """)
+    report = analyse_source(source)
+    found = [lp for f in report.functions for lp in f.loops]
+    assert len(found) == 1 and found[0].eligible, found[0].reason
+    assert [(x.kind, x.path) for x in found[0].reductions] == [("call", "self.record")]

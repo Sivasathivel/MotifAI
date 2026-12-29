@@ -464,3 +464,26 @@ def test_a_graph_search_agent_waits_for_every_earlier_iteration_to_finish():
     assert done == [0, 1, 2]
     names = [(e[0], e[1]) for e in log.events]
     assert names.index(("end", "B#1")) < names.index(("start", "A#1"))
+
+
+# -- the commit helpers of the wider reductions -------------------------------------------------
+def test_the_commit_helpers_do_what_the_statement_says():
+    class P:
+        n = 10
+    p, d, g, s = P(), {"a": 5}, {}, {1}
+    rt.reduce_attr_aug(rt.iadd, p, "n", 3)
+    rt.reduce_attr_aug(rt.isub, p, "n", 1)
+    rt.reduce_item_aug(rt.iadd, d, "a", 4)
+    rt.reduce_item_aug(rt.isub, d, "a", 1)
+    rt.reduce_setdefault_append(g, "k", [], 1)
+    rt.reduce_setdefault_append(g, "k", [], 2)
+    rt.reduce_ior(s, {2})
+    seen = []
+    rt.reduce_call(lambda a, b, c=0: seen.append((a, b, c)), (1, 2), {"c": 3})
+    assert (p.n, d["a"], g, s, seen) == (12, 8, {"k": [1, 2]}, {1, 2}, [(1, 2, 3)])
+
+
+def test_an_in_place_update_of_something_immutable_is_an_error_not_a_guess():
+    for target in (frozenset({1}), (1,)):
+        with pytest.raises(TypeError, match="updated in place"):
+            rt.reduce_ior(target, {2})

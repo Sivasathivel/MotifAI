@@ -1,0 +1,549 @@
+{
+  "benchmark": "BM-21",
+  "created": "20261229T053621Z",
+  "metadata": {
+    "commit": "033095539f12e9f5d7522a1afc232f15dd6093d4",
+    "dependencies": [
+      "Jinja2==3.1.6",
+      "MarkupSafe==3.0.3",
+      "PyJWT==2.12.1",
+      "PyYAML==6.0.3",
+      "Pygments==2.19.2",
+      "annotated-types==0.7.0",
+      "anyio==4.12.1",
+      "apsw==3.54.1.0",
+      "astroid==4.4.1",
+      "attrs==26.1.0",
+      "build==1.4.0",
+      "certifi==2026.2.25",
+      "cffi==2.0.0",
+      "charset-normalizer==3.4.6",
+      "choreo-mini==0.2.0",
+      "click==8.5.1",
+      "cryptography==48.0.0",
+      "dill==0.4.1",
+      "docutils==0.22.4",
+      "fastembed==0.9.1",
+      "filelock==4.3.2",
+      "flatbuffers==25.12.19",
+      "fsspec==2026.9.0",
+      "googleapis-common-protos==1.76.0",
+      "grpcio==1.86.0",
+      "h11==0.16.0",
+      "hf-xet==1.8.0",
+      "httpcore==1.0.9",
+      "httpx-sse==0.4.3",
+      "httpx==0.28.1",
+      "huggingface_hub==1.33.0",
+      "hypothesis==6.177.3",
+      "id==1.6.1",
+      "idna==3.11",
+      "iniconfig==2.3.0",
+      "isort==9.0.2",
+      "jaraco.classes==3.4.0",
+      "jaraco.context==6.1.1",
+      "jaraco.functools==4.4.0",
+      "jsonpatch==1.33",
+      "jsonpointer==3.0.0",
+      "jsonschema-specifications==2025.9.1",
+      "jsonschema==4.26.0",
+      "keyring==25.7.0",
+      "langchain-core==1.2.19",
+      "langgraph-checkpoint==4.0.1",
+      "langgraph-prebuilt==1.0.8",
+      "langgraph-sdk==0.3.11",
+      "langgraph==1.1.2",
+      "langsmith==0.7.18",
+      "loguru==0.7.3",
+      "markdown-it-py==4.0.0",
+      "mccabe==0.7.0",
+      "mcp==1.27.1",
+      "mdurl==0.1.2",
+      "mmh3==5.3.1",
+      "more-itertools==10.8.0",
+      "motif-ai-model-bge-small==0.1.0",
+      "motif-ai==0.3.1",
+      "motif-ai==0.3.1",
+      "mypy_extensions==1.2.0",
+      "nh3==0.3.3",
+      "numpy==2.5.5",
+      "onnxruntime==1.32.0",
+      "opentelemetry-api==1.46.1",
+      "opentelemetry-exporter-http-transport==0.67b1",
+      "opentelemetry-exporter-otlp-common==0.67b1",
+      "opentelemetry-exporter-otlp-proto-common==1.46.1",
+      "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+      "opentelemetry-exporter-otlp-proto-http==1.46.1",
+      "opentelemetry-proto==1.46.1",
+      "opentelemetry-sdk==1.46.1",
+      "opentelemetry-semantic-conventions==0.67b1",
+      "orjson==3.11.7",
+      "ormsgpack==1.12.2",
+      "packaging==26.0",
+      "pillow==13.0.0",
+      "pip==26.1.1",
+      "platformdirs==4.14.10",
+      "pluggy==1.6.0",
+      "protobuf==7.36.2",
+      "py_rust_stemmers==0.1.8",
+      "pycparser==3.0",
+      "pydantic-settings==2.14.1",
+      "pydantic==2.12.5",
+      "pydantic_core==2.41.5",
+      "pylint==4.2.0",
+      "pyproject_hooks==1.2.0",
+      "pytest-asyncio==1.3.0",
+      "pytest==9.0.2",
+      "python-dotenv==1.2.2",
+      "python-multipart==0.0.28",
+      "readme_renderer==44.0",
+      "referencing==0.37.0",
+      "requests-toolbelt==1.0.0",
+      "requests==2.32.5",
+      "rfc3986==2.0.0",
+      "rich==14.3.3",
+      "rpds-py==0.30.0",
+      "sortedcontainers==2.4.0",
+      "sqlite-vec==0.1.9",
+      "sse-starlette==3.4.4",
+      "starlette==1.0.0",
+      "tenacity==9.1.4",
+      "tokenizers==0.23.3",
+      "tomlkit==0.15.3",
+      "tqdm==4.70.1",
+      "twine==6.2.0",
+      "typing-inspection==0.4.2",
+      "typing_extensions==4.15.0",
+      "urllib3==2.6.3",
+      "uuid_utils==0.14.1",
+      "uvicorn==0.46.0",
+      "xxhash==3.6.0",
+      "zstandard==0.25.0"
+    ],
+    "dirty": true,
+    "implementation": "CPython",
+    "machine": "arm64",
+    "python": "3.13.1",
+    "resources": {
+      "cpu_count": 8,
+      "cpu_eff": 8,
+      "cpu_permits": 7,
+      "cpu_quota": null,
+      "cpu_reserve": 1,
+      "cpus_allowed": 8,
+      "memory_bytes": 8589934592,
+      "memory_source": "sysctl hw.memsize",
+      "platform": "darwin",
+      "pressure": null,
+      "schema": 1,
+      "unknown": {
+        "pressure": "not available on macOS"
+      }
+    },
+    "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "tuning": {
+      "cpu_permits": null,
+      "cpu_permits_available": 7,
+      "embedder_threads": null,
+      "load_average_1_5_15": [
+        14.0,
+        5.89,
+        4.05
+      ],
+      "runtime_plan": {
+        "busy_cpus_deducted": 3,
+        "cpu_permits": 4,
+        "embedder_threads": 2,
+        "vector_slots": 2
+      },
+      "vector_search": {
+        "per_store_slots": 4,
+        "slots": null,
+        "timeout_floor": null,
+        "wait": false
+      }
+    }
+  },
+  "parameters": {
+    "agents_per_workflow": 4,
+    "model_s": 0.02,
+    "reps": 5,
+    "turns": 8,
+    "workflows": [
+      1,
+      2,
+      4,
+      8
+    ]
+  },
+  "runtime": {
+    "available": false,
+    "reason": "runtime executor arrives in milestone M2"
+  },
+  "schema": 1,
+  "summary": {
+    "BM-21 W=1 gain of a process each": {
+      "gate": null,
+      "unit": "x",
+      "value": 1.024169942221962
+    },
+    "BM-21 W=2 gain of a process each": {
+      "gate": null,
+      "unit": "x",
+      "value": 0.854751253331771
+    },
+    "BM-21 W=4 gain of a process each": {
+      "gate": null,
+      "unit": "x",
+      "value": 0.9328021343913959
+    },
+    "BM-21 W=8 gain of a process each": {
+      "gate": null,
+      "unit": "x",
+      "value": 0.9877774808435272
+    },
+    "BM-21 one_process W=1 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 328.450048
+    },
+    "BM-21 one_process W=1 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 112.5343815844506
+    },
+    "BM-21 one_process W=2 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 339.591168
+    },
+    "BM-21 one_process W=2 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 168.17264749647157
+    },
+    "BM-21 one_process W=4 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 359.825408
+    },
+    "BM-21 one_process W=4 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 216.74584608840073
+    },
+    "BM-21 one_process W=8 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 401.276928
+    },
+    "BM-21 one_process W=8 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 231.68131059528199
+    },
+    "BM-21 process_each W=1 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 327.794688
+    },
+    "BM-21 process_each W=1 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 115.25433108533097
+    },
+    "BM-21 process_each W=2 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 587.628544
+    },
+    "BM-21 process_each W=2 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 143.7457812237312
+    },
+    "BM-21 process_each W=4 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 1181.564928
+    },
+    "BM-21 process_each W=4 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 202.18098785172918
+    },
+    "BM-21 process_each W=8 memory": {
+      "gate": null,
+      "unit": "MB",
+      "value": 2023.030784
+    },
+    "BM-21 process_each W=8 throughput": {
+      "gate": null,
+      "unit": "turns/s",
+      "value": 228.84958133833445
+    }
+  },
+  "title": "workflow groups: one process or one process per workflow",
+  "variants": {
+    "one_process": {
+      "1": {
+        "cpu_s_per_rep": [
+          1.3972730000000002,
+          1.236227,
+          1.280373,
+          1.2110779999999999,
+          1.1674129999999998
+        ],
+        "rss_mb_per_rep": [
+          269.238272,
+          329.48224,
+          327.794688,
+          328.777728,
+          328.450048
+        ],
+        "turns_per_s_per_rep": [
+          94.00176913032249,
+          112.5343815844506,
+          102.96036532881163,
+          113.34879863890148,
+          119.92068361857673
+        ],
+        "wall_ms": {
+          "max_ms": 340.4191250447184,
+          "mean_ms": 296.94666652940214,
+          "min_ms": 266.84304187074304,
+          "n": 5,
+          "p50_ms": 284.35754077509046,
+          "p95_ms": 340.4191250447184,
+          "p99_ms": 340.4191250447184
+        }
+      },
+      "2": {
+        "cpu_s_per_rep": [
+          2.165427,
+          2.06508,
+          2.105429,
+          2.235395,
+          2.140663
+        ],
+        "rss_mb_per_rep": [
+          340.000768,
+          339.591168,
+          338.198528,
+          341.131264,
+          339.345408
+        ],
+        "turns_per_s_per_rep": [
+          168.17264749647157,
+          175.69180358086388,
+          163.67969001746042,
+          157.43440947877872,
+          171.971548719749
+        ],
+        "wall_ms": {
+          "max_ms": 406.518500065431,
+          "mean_ms": 382.90324164554477,
+          "min_ms": 364.2742501106113,
+          "n": 5,
+          "p50_ms": 380.5612919386476,
+          "p95_ms": 406.518500065431,
+          "p99_ms": 406.518500065431
+        }
+      },
+      "4": {
+        "cpu_s_per_rep": [
+          3.670362,
+          3.7937209999999997,
+          3.8009359999999996,
+          3.6971499999999997,
+          3.79312
+        ],
+        "rss_mb_per_rep": [
+          359.645184,
+          359.825408,
+          359.268352,
+          361.250816,
+          360.841216
+        ],
+        "turns_per_s_per_rep": [
+          222.5465923862804,
+          215.69683137250965,
+          211.44949448635668,
+          229.12806986297747,
+          216.74584608840073
+        ],
+        "wall_ms": {
+          "max_ms": 605.3455001674592,
+          "mean_ms": 584.6248833928257,
+          "min_ms": 558.6395419668406,
+          "n": 5,
+          "p50_ms": 590.5534168705344,
+          "p95_ms": 605.3455001674592,
+          "p99_ms": 605.3455001674592
+        }
+      },
+      "8": {
+        "cpu_s_per_rep": [
+          7.302828000000001,
+          6.3779319999999995,
+          7.012466,
+          7.318837,
+          7.419744
+        ],
+        "rss_mb_per_rep": [
+          393.969664,
+          402.767872,
+          402.06336,
+          398.442496,
+          401.276928
+        ],
+        "turns_per_s_per_rep": [
+          232.17550407192493,
+          214.51811404478576,
+          244.67351257650702,
+          231.68131059528199,
+          222.76542255940006
+        ],
+        "wall_ms": {
+          "max_ms": 1193.372415844351,
+          "mean_ms": 1119.2871747538447,
+          "min_ms": 1046.2922500446439,
+          "n": 5,
+          "p50_ms": 1104.966124985367,
+          "p95_ms": 1193.372415844351,
+          "p99_ms": 1193.372415844351
+        }
+      }
+    },
+    "process_each": {
+      "1": {
+        "cpu_s_per_rep": [
+          1.3371809999999997,
+          1.1520730000000001,
+          1.1149900000000001,
+          1.2649690000000002,
+          1.179468
+        ],
+        "rss_mb_per_rep": [
+          288.505856,
+          327.303168,
+          328.269824,
+          329.826304,
+          327.794688
+        ],
+        "turns_per_s_per_rep": [
+          79.52678243394008,
+          121.22782938955491,
+          124.50762333714087,
+          107.21082083309855,
+          115.25433108533097
+        ],
+        "wall_ms": {
+          "max_ms": 402.3801670409739,
+          "mean_ms": 299.89650025963783,
+          "min_ms": 257.01237516477704,
+          "n": 5,
+          "p50_ms": 277.6468328665942,
+          "p95_ms": 402.3801670409739,
+          "p99_ms": 402.3801670409739
+        }
+      },
+      "2": {
+        "cpu_s_per_rep": [
+          2.876619,
+          3.0350400000000004,
+          2.891505,
+          2.8998909999999993,
+          2.8238519999999996
+        ],
+        "rss_mb_per_rep": [
+          540.459008,
+          661.454848,
+          587.628544,
+          662.126592,
+          564.461568
+        ],
+        "turns_per_s_per_rep": [
+          143.7457812237312,
+          148.5323579808579,
+          143.1383074183997,
+          148.85379675402416,
+          141.18059682779813
+        ],
+        "wall_ms": {
+          "max_ms": 453.32008390687406,
+          "mean_ms": 441.30103341303766,
+          "min_ms": 429.9520831555128,
+          "n": 5,
+          "p50_ms": 445.230457931757,
+          "p95_ms": 453.32008390687406,
+          "p99_ms": 453.32008390687406
+        }
+      },
+      "4": {
+        "cpu_s_per_rep": [
+          3.847409,
+          3.516632,
+          3.88197,
+          3.6921349999999995,
+          4.322524
+        ],
+        "rss_mb_per_rep": [
+          1005.912064,
+          1308.655616,
+          1026.965504,
+          1327.284224,
+          1181.564928
+        ],
+        "turns_per_s_per_rep": [
+          202.18098785172918,
+          220.14881967218187,
+          204.73810091323404,
+          196.46903188982984,
+          175.08378735545355
+        ],
+        "wall_ms": {
+          "max_ms": 731.0785420704633,
+          "mean_ms": 644.4581334944814,
+          "min_ms": 581.4248751848936,
+          "n": 5,
+          "p50_ms": 633.096125209704,
+          "p95_ms": 731.0785420704633,
+          "p99_ms": 731.0785420704633
+        }
+      },
+      "8": {
+        "cpu_s_per_rep": [
+          5.773001,
+          6.515082,
+          6.487202,
+          6.183247000000001,
+          6.351115
+        ],
+        "rss_mb_per_rep": [
+          1567.522816,
+          2023.030784,
+          1817.034752,
+          2211.069952,
+          2060.156928
+        ],
+        "turns_per_s_per_rep": [
+          228.84958133833445,
+          241.21303778822485,
+          218.72915371596218,
+          211.9623489896191,
+          241.21190138395687
+        ],
+        "wall_ms": {
+          "max_ms": 1207.7616672031581,
+          "mean_ms": 1123.8815249875188,
+          "min_ms": 1061.302499845624,
+          "n": 5,
+          "p50_ms": 1118.6387080233544,
+          "p95_ms": 1207.7616672031581,
+          "p99_ms": 1207.7616672031581
+        }
+      }
+    }
+  }
+}

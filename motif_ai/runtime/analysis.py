@@ -431,7 +431,8 @@ class _Pending:
 
 
 def _analyse_function(node: ast.AST, qualname: str,
-                      methods: Optional[Dict[str, ast.AST]] = None) -> FunctionReport:
+                      methods: Optional[Dict[str, ast.AST]] = None,
+                      reducers: Optional[Set[str]] = None) -> FunctionReport:
     report = FunctionReport(qualname=qualname, line=node.lineno, status="analysed")
     if _is_opted_out(node):
         report.status, report.reason = "opted-out", "decorated with @sequential"
@@ -539,7 +540,7 @@ def _analyse_function(node: ast.AST, qualname: str,
     plan.end_waits = settle_all(end, "end of function")
     plan.waits.pop(index, None)
     from motif_ai.runtime.loops import analyse_loops
-    report.loops = analyse_loops(node, methods)
+    report.loops = analyse_loops(node, methods, reducers)
     return report
 
 
@@ -559,12 +560,15 @@ def analyse_tree(tree: ast.Module, path: str = "<string>") -> ModuleReport:
     """Analyse an already parsed module.  Each function report keeps its node and its plan, so
     the transformer rewrites exactly what the report describes."""
     report = ModuleReport(path=path)
+    from motif_ai.runtime.loops import declared_reduction
+    reducers = {s.name for s in tree.body
+                if isinstance(s, ast.FunctionDef) and declared_reduction(s)}
 
     def visit(body: List[ast.stmt], prefix: str, methods: Optional[Dict[str, ast.AST]] = None) -> None:
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = f"{prefix}{stmt.name}"
-                report.functions.append(_analyse_function(stmt, name, methods))
+                report.functions.append(_analyse_function(stmt, name, methods, reducers))
                 visit(stmt.body, f"{name}.<locals>.", methods)
             elif isinstance(stmt, ast.ClassDef):
                 visit(stmt.body, f"{prefix}{stmt.name}.",

@@ -154,6 +154,7 @@ def op_add_cpu(token: Optional[OpToken], seconds: float) -> None:
     time of its own thread plus these."""
     if token is None or seconds <= 0.0:
         return
+    token.inner.worker_cpu_s = getattr(token.inner, "worker_cpu_s", 0.0) + seconds   # for the CPU basis
     if token.account is not None:
         token.account.add(seconds)
     elif token.cpu_start is not None:

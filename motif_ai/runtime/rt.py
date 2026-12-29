@@ -480,6 +480,42 @@ def reduce_iadd(target: Any, value: Any) -> None:
                         f"(a list), got {type(target).__name__}")
 
 
+def reduce_ior(target: Any, value: Any) -> None:
+    """``target |= value`` for a loop reduction (a set or a dict), in place or an error."""
+    method = getattr(type(target), "__ior__", None)
+    if method is None or method(target, value) is not target:
+        raise TypeError(f"a loop reduction `|=` needs a target that is updated in place "
+                        f"(a set or a dict), got {type(target).__name__}")
+
+
+def iadd(a: Any, b: Any) -> Any:
+    return a + b
+
+
+def isub(a: Any, b: Any) -> Any:
+    return a - b
+
+
+def reduce_attr_aug(op: Any, obj: Any, name: str, value: Any) -> None:
+    """``obj.name += value`` (or ``-=``) at commit time, on the value as it is then."""
+    setattr(obj, name, op(getattr(obj, name), value))
+
+
+def reduce_item_aug(op: Any, container: Any, key: Any, value: Any) -> None:
+    """``container[key] += value`` (or ``-=``) at commit time."""
+    container[key] = op(container[key], value)
+
+
+def reduce_setdefault_append(container: Any, key: Any, default: Any, value: Any) -> None:
+    """``container.setdefault(key, default).append(value)`` at commit time."""
+    container.setdefault(key, default).append(value)
+
+
+def reduce_call(fn: Any, args: Any, kwargs: Any) -> None:
+    """Call a function declared ``@reduction`` at commit time, in iteration order."""
+    fn(*args, **kwargs)
+
+
 def reduce_concat(container: Any, key: Any, value: Any) -> None:
     """``container[key] = container[key] + value``, at commit time."""
     container[key] = container[key] + value

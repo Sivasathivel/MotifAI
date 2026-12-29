@@ -58,18 +58,26 @@ def _note(value: Any) -> str:
     return f"<not serialisable: {type(value).__name__}>"
 
 
+def _cpu_basis(cpu: Optional[float], op: "_Op") -> Optional[str]:
+    """How an op's CPU time was measured: its own threads' time, plus what a worker process reported."""
+    if cpu is None:
+        return None
+    return "thread_time+worker" if op.worker_cpu_s else "thread_time"
+
+
 class _Op:
     """What the recorder knows of a running turn."""
 
     __slots__ = ("call_id", "seq", "kind", "workflow", "agent", "issued", "worker", "events",
                  "first", "lock", "ended", "late", "late_written", "service", "started", "ticket",
-                 "nested", "media", "waits")
+                 "nested", "media", "waits", "worker_cpu_s")
 
     def __init__(self, call_id, seq, kind, workflow, agent, issued, worker,
                  started=None, ticket=None) -> None:
         self.started = issued if started is None else started
         self.ticket = ticket
         self.waits: Optional[Dict[str, float]] = None  # seconds waited, by cause (M8a)
+        self.worker_cpu_s = 0.0                       # CPU seconds a worker process spent for this op
         self.nested: Optional[str] = None             # the op whose code made this call
         self.media: Optional[List[Any]] = None        # the media parts sent with the turn (immutable objects)
         self.service = kind.startswith("service")      # then ``agent`` is the node's name
@@ -733,7 +741,7 @@ class ProvenanceRecorder:
             "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
             "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json,
-            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time",
+            "cpu_time_s": cpu, "cpu_basis": _cpu_basis(cpu, op),
             "permits_waited_json": json.dumps(op.waits) if op.waits else None}))
         args, kwargs = ((), {}) if inputs is None else (inputs["args"], inputs["kwargs"])
         if full:
@@ -800,7 +808,7 @@ class ProvenanceRecorder:
             "state": "failed" if failure is not None else "completed", "issued": op.issued,
             "started": started, "ended": ended, "worker": op.worker, "attempt": 1,
             "after_failure": int(op.ticket is not None and op.ticket.after_failure), "error_json": error_json, "state_json": state_json,
-            "cpu_time_s": cpu, "cpu_basis": None if cpu is None else "thread_time",
+            "cpu_time_s": cpu, "cpu_basis": _cpu_basis(cpu, op),
             "permits_waited_json": json.dumps(op.waits) if op.waits else None}))
         if first is None and final is None:
             return rows                                  # a turn with no memory: no prompt to record

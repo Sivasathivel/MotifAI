@@ -12,6 +12,8 @@ it on pipes, one call at a time (BM-09: same throughput as the executor, a cheap
 * The calling thread does the I/O: it takes an idle worker (or waits for one), sends the call and
   reads the answer.  No thread of its own, no queue between.
 * A worker that dies fails only its call, with ``WorkerCrashedError``; the pool keeps going.
+* With ``task_timeout_s`` a call that runs longer is stopped by killing its worker (a timer, so it works on every
+  platform): that call fails with ``WorkerTimeoutError`` and the worker is replaced.
 * ``close(grace_s)`` lets running calls finish for ``grace_s``, then kills the workers; a call
   that was waiting for a worker fails.  The workers also end by themselves when the parent dies.
 """
@@ -28,7 +30,7 @@ import threading
 import time
 from typing import Any, List, Optional, Set
 
-from motif_ai.core.exceptions import IsolationUnavailableError, WorkerCrashedError
+from motif_ai.core.exceptions import IsolationUnavailableError, WorkerCrashedError, WorkerTimeoutError
 from motif_ai.core import isolation
 
 log = logging.getLogger("motif_ai.runtime")
@@ -50,12 +52,13 @@ class RemoteTraceback(Exception):
 
 
 class _Worker:
-    __slots__ = ("proc", "number", "tasks")
+    __slots__ = ("proc", "number", "tasks", "timed_out")
 
     def __init__(self, proc: "subprocess.Popen", number: int) -> None:
         self.proc = proc
         self.number = number
         self.tasks = 0
+        self.timed_out = False
 
     def send(self, payload: bytes) -> None:
         data = memoryview(_HEAD.pack(len(payload)) + payload)
@@ -82,7 +85,9 @@ class _Worker:
 class ProcessPool:
     """``size`` worker processes at most; see the module doc."""
 
-    def __init__(self, size: int, max_tasks: int = 500, grace_s: float = 15.0) -> None:
+    def __init__(self, size: int, max_tasks: int = 500, grace_s: float = 15.0,
+                 task_timeout_s: float = 0.0) -> None:
+        self.task_timeout_s = max(0.0, task_timeout_s)
         self.size = max(1, size)
         self.max_tasks = max(1, max_tasks)
         self.grace_s = grace_s
@@ -197,10 +202,23 @@ class ProcessPool:
             raise IsolationUnavailableError(
                 f"the call of {name!r} cannot be pickled: {type(exc).__name__}: {exc}") from exc
         worker = self._take()
+        timer = None
+        if self.task_timeout_s > 0:
+            timer = threading.Timer(self.task_timeout_s, self._expire, (worker,))
+            timer.daemon = True
+            timer.start()
         try:
             worker.send(payload)
             reply = worker.recv()
         except (EOFError, OSError) as exc:
+            if timer is not None:
+                timer.cancel()
+            if worker.timed_out:
+                self._drop(worker)
+                raise WorkerTimeoutError(
+                    f"{name!r} ran longer than {self.task_timeout_s:g} s (runtime.process_task_timeout_s): "
+                    f"its worker process {worker.number} was killed and replaced; only this call failed"
+                ) from exc
             code = worker.proc.poll()
             if code is None:
                 try:
@@ -214,10 +232,26 @@ class ProcessPool:
                 f"while running {name!r} ({_describe_exit(code)}); only this call failed"
             ) from exc
         except BaseException:
+            if timer is not None:
+                timer.cancel()
             self._drop(worker)                  # interrupted in the middle of a call: not reusable
             raise
-        self._give_back(worker)
+        if timer is not None:
+            timer.cancel()
+        if worker.timed_out:                    # the answer came as the time ran out: the worker is gone
+            self._drop(worker)
+        else:
+            self._give_back(worker)
         return self._answer(name, reply)
+
+    @staticmethod
+    def _expire(worker: _Worker) -> None:
+        """The call took too long: kill its worker; the calling thread then reads end-of-file."""
+        worker.timed_out = True
+        try:
+            worker.proc.kill()
+        except OSError:
+            pass
 
     @staticmethod
     def _answer(name: str, reply: bytes) -> Any:
@@ -282,8 +316,10 @@ def _describe_exit(code: Optional[int]) -> str:
 class ProcessIsolation:
     """What ``motif_ai.core.isolation`` calls (the runner): the pool, made on the first call."""
 
-    def __init__(self, size: int, max_tasks: int = 500, grace_s: float = 15.0) -> None:
+    def __init__(self, size: int, max_tasks: int = 500, grace_s: float = 15.0,
+                 task_timeout_s: float = 0.0) -> None:
         self.size, self.max_tasks, self.grace_s = size, max_tasks, grace_s
+        self.task_timeout_s = task_timeout_s
         self._pool: Optional[ProcessPool] = None
         self._lock = threading.Lock()
         self._closed = False
@@ -305,7 +341,7 @@ class ProcessIsolation:
             if self._closed:
                 raise RuntimeError("the process pool is closed")
             if self._pool is None:
-                self._pool = ProcessPool(self.size, self.max_tasks, self.grace_s)
+                self._pool = ProcessPool(self.size, self.max_tasks, self.grace_s, self.task_timeout_s)
                 log.debug("process pool: up to %d workers, replaced after %d calls",
                           self.size, self.max_tasks)
             return self._pool

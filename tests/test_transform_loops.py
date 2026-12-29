@@ -90,15 +90,28 @@ def test_nested_managed_calls_are_numbered_in_the_order_they_run():
     ("results += [r]", "reduce_iadd"),
     ("state['k'] = state['k'] + [r]", "reduce_concat"),
     ("state[item] = r", "reduce_setitem"),
+    ("results.extend([r])", "reduce"),
+    ("state |= {r}", "reduce_ior"),
+    ("state[item] += 1", "reduce_item_aug"),
+    ("state.count -= 1", "reduce_attr_aug"),
+    ("state.setdefault(item, []).append(r)", "reduce_setdefault_append"),
+    ("save(r, k=1)", "reduce_call"),
 ])
 def test_each_kind_of_reduction_is_handed_to_the_engine(stmt, helper):
     text = transform_source(src(f'''
+        import motif_ai
+
+        @motif_ai.reduction
+        def save(r, k=0):
+            pass
+
         def run(wf, items, results, state):
             for item in items:
                 r = wf.send("A", item).content
                 {stmt}
     '''), "m.py").text()
-    assert f"__motif_ctx__.reduce(__motif_rt__.{helper}" in text
+    assert f"__motif_ctx__.reduce(__motif_rt__.{helper}" in text or (
+        helper == "reduce" and "__motif_ctx__.reduce(results.extend" in text)
 
 
 def test_a_function_with_both_kinds_of_rewrite_keeps_its_bracket():

@@ -208,8 +208,25 @@ def loop_programs(draw, fail: bool = False) -> Program:
         return f"wf.call({name!r}, {token(expr())})"
 
     def reduction(indent: str) -> str:
-        kind = draw(st.sampled_from(["append", "append", "extend", "concat", "item"]))
+        kind = draw(st.sampled_from(["append", "append", "extend", "concat", "item", "lextend",
+                                     "add", "update", "ior", "attr", "entry", "group", "declared"]))
         value = expr()
+        if kind == "lextend":
+            return f"{indent}log.extend([{value}, {value}])"
+        if kind == "add":
+            return f"{indent}STATE['s'].add({value})"
+        if kind == "update":
+            return f"{indent}STATE['d'].update({{'u' + str(i): {value}}})"
+        if kind == "ior":
+            return f"{indent}STATE['s'] |= {{{value}}}"
+        if kind == "attr":
+            return f"{indent}STATE['o'].count {draw(st.sampled_from(['+=', '-=']))} len({value})"
+        if kind == "entry":
+            return f"{indent}STATE['n'][str(i % 3)] {draw(st.sampled_from(['+=', '-=']))} len({value})"
+        if kind == "group":
+            return f"{indent}STATE['g'].setdefault(str(i % 2), []).append({value})"
+        if kind == "declared":
+            return f"{indent}note({value})"
         if kind == "append":
             return f"{indent}log.append({value})"
         if kind == "extend":
@@ -268,6 +285,10 @@ def loop_programs(draw, fail: bool = False) -> Program:
         body.append("        log.append(len(wf.get_history('A')))")
     elif variant == "readlog":
         body.append("        log.append(len(log))")
+    lines.append("import motif_ai")
+    lines.append("@motif_ai.reduction")
+    lines.append("def note(x):")
+    lines.append("    STATE['r'].append(x)")
     lines.append("def run(wf, log):")
     if pre:
         lines.append("    pre = wf.send('C', 't0').content")

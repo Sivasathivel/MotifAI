@@ -203,17 +203,39 @@ class _LoopBody(ast.NodeTransformer):
             return self.generic_visit(node)
         self.generic_visit(node)                        # calls inside the expressions
         self.used.add(id(node))
-        return _loc(ast.Expr(value=build(reduction)), node)
+        return ast.fix_missing_locations(_loc(ast.Expr(value=build(reduction)), node))
 
-    def visit_Expr(self, node: ast.Expr):                # L.append(e)
-        def build(_):
+    def visit_Expr(self, node: ast.Expr):                # L.append(e), S.add(e), f(e), ...
+        def build(reduction):
             call = node.value
+            if reduction.kind == "setdefault_append":    # D.setdefault(k, d).append(e)
+                inner = call.func.value
+                return _ctx_call("reduce", [_rt("reduce_setdefault_append", node), inner.func.value,
+                                            inner.args[0], inner.args[1], call.args[0]], node)
+            if reduction.kind == "call":                 # a function declared @reduction
+                args = ast.Tuple(elts=list(call.args), ctx=ast.Load())
+                kwargs = ast.Dict(keys=[ast.Constant(k.arg) for k in call.keywords],
+                                  values=[k.value for k in call.keywords])
+                return _ctx_call("reduce", [_rt("reduce_call", node), call.func, args, kwargs], node)
             return _ctx_call("reduce", [call.func] + list(call.args), node)
         return self._reduction(node, build)
 
-    def visit_AugAssign(self, node: ast.AugAssign):      # L += [e]
-        return self._reduction(node, lambda _: _ctx_call(
-            "reduce", [_rt("reduce_iadd", node), _load(node.target, node), node.value], node))
+    def visit_AugAssign(self, node: ast.AugAssign):      # L += [e]   P.n += e   S |= e
+        def build(reduction):
+            target = node.target
+            if reduction.kind == "ior":
+                return _ctx_call("reduce", [_rt("reduce_ior", node), _load(target, node),
+                                            node.value], node)
+            if reduction.kind == "aug":
+                op = _rt("isub" if isinstance(node.op, ast.Sub) else "iadd", node)
+                if isinstance(target, ast.Attribute):
+                    return _ctx_call("reduce", [_rt("reduce_attr_aug", node), op, target.value,
+                                                ast.Constant(target.attr), node.value], node)
+                return _ctx_call("reduce", [_rt("reduce_item_aug", node), op, target.value,
+                                            target.slice, node.value], node)
+            return _ctx_call("reduce", [_rt("reduce_iadd", node), _load(target, node),
+                                        node.value], node)
+        return self._reduction(node, build)
 
     def visit_Assign(self, node: ast.Assign):            # X[k] = X[k] + [e]   and   D[k] = e
         def build(reduction):

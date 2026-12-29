@@ -107,7 +107,9 @@ def run_once(program: Program, transformed: bool) -> Dict[str, Any]:
     # A source with nothing to start early is run as written, as the import hook does.
     code = (result.compile() if result is not None and result.tree is not None
             else compile(program.source, "prog.py", "exec", dont_inherit=True))
-    state: Dict[str, Any] = {"k": [], "d": {}}
+    import types
+    state: Dict[str, Any] = {"k": [], "d": {}, "s": set(), "n": {"0": 0, "1": 0, "2": 0}, "g": {},
+                             "r": [], "o": types.SimpleNamespace(count=0)}
     namespace: Dict[str, Any] = {"LOCK": threading.Lock(), "STATE": state}
     exec(code, namespace)
     log: List[Any] = []

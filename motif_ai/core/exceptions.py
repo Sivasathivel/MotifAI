@@ -280,6 +280,12 @@ class WorkerCrashedError(WorkflowError):
     """
 
 
+class WorkerTimeoutError(WorkerCrashedError):
+    """A ``cpu_bound`` service call ran longer than ``runtime.process_task_timeout_s``: its worker process was
+    killed and replaced.  Only that call fails.  (A ``WorkerCrashedError``, so code that handles a dead worker
+    handles this too; a callable that wrote somewhere before the kill may have done part of its work.)"""
+
+
 class IsolationUnavailableError(WorkflowError):
     """A service node declared ``isolation="process"`` and its call cannot run on a worker
     process: the callable cannot be imported by name, or its arguments or result cannot be

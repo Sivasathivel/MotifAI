@@ -10,7 +10,7 @@ import time
 import pytest
 
 import pool_funcs as f
-from motif_ai import ServiceNode, Workflow, WorkerCrashedError, IsolationUnavailableError
+from motif_ai import ServiceNode, Workflow, WorkerCrashedError, WorkerTimeoutError, IsolationUnavailableError
 from motif_ai.core import isolation
 from motif_ai.runtime.procpool import ProcessIsolation, ProcessPool, RemoteTraceback
 from test_replay import env, motif, store_of  # noqa: F401  (fixtures and helpers)
@@ -321,3 +321,69 @@ def test_the_cpu_time_of_the_worker_is_part_of_the_op(tmp_path, env):
     rows = store._query("SELECT cpu_time_s FROM ops WHERE run_id=? AND node_id='b'", (run,))
     store.close()
     assert rows[0]["cpu_time_s"] > 0.02                       # the parent thread alone used about 1 ms
+
+
+# -- the per-call timeout (M8e) ------------------------------------------------------------------
+def test_a_call_over_the_time_limit_is_killed_and_fails_alone():
+    p = ProcessPool(2, max_tasks=500, grace_s=2, task_timeout_s=0.5)
+    results, errors = {}, {}
+
+    def call(i, seconds):
+        try:
+            results[i] = p.run("t", f.sleep_then, (i, seconds), {})
+        except BaseException as exc:                      # noqa: BLE001
+            errors[i] = exc
+    try:
+        threads = [threading.Thread(target=call, args=(0, 0.1)), threading.Thread(target=call, args=(1, 30))]
+        started = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert time.monotonic() - started < 10                      # not 30 s
+        assert results == {0: 0}
+        assert list(errors) == [1] and isinstance(errors[1], WorkerTimeoutError)
+        assert isinstance(errors[1], WorkerCrashedError) and "0.5 s" in str(errors[1])
+        assert p.run("sq", f.square, (6,), {}) == 36                # the pool carries on with a new worker
+    finally:
+        p.close(0)
+
+
+def test_without_a_limit_a_slow_call_is_left_alone():
+    p = ProcessPool(1, task_timeout_s=0.0)
+    try:
+        assert p.run("t", f.sleep_then, (1, 0.7), {}) == 1
+    finally:
+        p.close(0)
+
+
+def test_a_timeout_is_recorded_as_a_failed_op_and_the_run_goes_on(tmp_path, env):
+    (tmp_path / "heavy.py").write_text(MODULE)
+    script = tmp_path / "app.py"
+    script.write_text("import heavy\nfrom motif_ai import ServiceNode, Workflow, WorkerTimeoutError\n"
+                      "wf = Workflow('w')\nnode = ServiceNode(wf, 'h', heavy.hang, cpu_bound=True)\n"
+                      "try:\n    node.execute(wf, 1)\nexcept WorkerTimeoutError as exc:\n    print('timeout:', exc)\n"
+                      "print('after', ServiceNode(wf, 'w', heavy.work, cpu_bound=True).execute(wf, 4)['square'])\n")
+    (tmp_path / "motif-ai.toml").write_text("[runtime]\nprocess_task_timeout_s = 1\n")
+    done = motif(tmp_path, env, "run", str(script))
+    assert done.returncode == 0, done.stderr
+    assert "timeout:" in done.stdout and "after 16" in done.stdout
+    store = store_of(tmp_path)
+    run = store.list_runs()[0]["run_id"]
+    by_node = {o["node_id"]: o for o in store.ops_summary(run)}
+    store.close()
+    assert (by_node["h"]["ops"], by_node["h"]["errors"]) == (1, 1)
+
+
+def test_an_op_that_used_a_worker_says_so_in_its_cpu_basis(tmp_path, env):
+    (tmp_path / "heavy.py").write_text(MODULE)
+    script = tmp_path / "app.py"
+    script.write_text("import heavy\nfrom motif_ai import ServiceNode, Workflow\nwf = Workflow('w')\n"
+                      "ServiceNode(wf, 'b', heavy.burn, cpu_bound=True).execute(wf, 300000)\n"
+                      "ServiceNode(wf, 'plain', heavy.burn).execute(wf, 1000)\n")
+    assert motif(tmp_path, env, "run", str(script)).returncode == 0
+    store = store_of(tmp_path)
+    rows = {r["node_id"]: r for r in store._query("SELECT node_id, cpu_time_s, cpu_basis FROM ops")}
+    store.close()
+    assert rows["b"]["cpu_basis"] == "thread_time+worker" and rows["b"]["cpu_time_s"] > 0
+    assert rows["plain"]["cpu_basis"] == "thread_time"

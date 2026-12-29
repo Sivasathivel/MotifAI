@@ -49,10 +49,59 @@ APP = textwrap.dedent('''
 ''')
 
 
-def _run(tmp_path, env_extra=None, plain=False, flags=()):
+MORE = textwrap.dedent('''
+    import json, time
+    import motif_ai
+    from motif_ai import AgentNode, CustomLLM, Workflow
+
+    def model(prompt, context=None, **kw):
+        time.sleep(0.25)
+        return f"a-{context[-1].content[:8]}" if context else "a"
+
+    SAVED = []
+
+    @motif_ai.reduction
+    def save(index, text):
+        SAVED.append(f"{index}:{text}")
+
+    class Tally:
+        def __init__(self):
+            self.count = 0
+            self.words = []
+
+        @motif_ai.reduction
+        def keep(self, text):
+            self.words.append(text.upper())
+
+        def run(self, wf, cases):
+            tags, seen, groups, sizes = set(), set(), {}, {"n": 0}
+            for index, case in enumerate(cases):
+                text = wf.send(f"A{case}", f"case {case}").content
+                self.count += 1
+                sizes["n"] -= len(text)
+                tags.add(text)
+                seen |= {index % 2}
+                groups.setdefault(index % 2, []).append(text)
+                self.words.extend([text, text])
+                save(index, text)
+                self.keep(text)
+            return sorted(tags), sorted(seen), groups, sizes, self.count, self.words
+
+    wf = Workflow("e2e2", memory=None)
+    for n in range(1, 5):
+        AgentNode(wf, f"A{n}", role="r", llm=CustomLLM(model))
+    began = time.perf_counter()
+    out = Tally().run(wf, [1, 2, 3, 4])
+    took = time.perf_counter() - began
+    print(json.dumps({"out": out, "saved": SAVED}, sort_keys=True))
+    print("elapsed", round(took, 2))
+''')
+
+
+def _run(tmp_path, env_extra=None, plain=False, flags=(), app=None):
     tmp_path.mkdir(exist_ok=True)
     script = tmp_path / "app.py"
-    script.write_text(APP)
+    script.write_text(app or APP)
     env = dict(os.environ, MOTIF_AI_DATA_DIR=str(tmp_path / "data"), **(env_extra or {}))
     command = [sys.executable, str(script)] if plain else \
         [sys.executable, "-m", "motif_ai", "run", str(script), *flags]
@@ -95,3 +144,13 @@ def test_loops_off_and_parallelism_off_give_the_same_output_without_overlap(tmp_
     no_par, t_par = _run(tmp_path / "par", flags=("--parallelism", "off"))
     assert no_loops == plain and no_par == plain
     assert t_loops >= 0.25 * 3 * 4 * 0.9 and t_par >= 0.25 * 3 * 4 * 0.9
+
+
+def test_the_wider_reductions_overlap_and_commit_in_iteration_order(tmp_path):
+    plain, plain_time = _run(tmp_path / "plain", plain=True, app=MORE)
+    ours, our_time = _run(tmp_path / "ours", app=MORE)
+    assert ours == plain
+    assert ours["saved"][0].startswith("0:") and len(ours["saved"]) == 4
+    assert plain_time >= 0.25 * 4 * 0.9
+    assert our_time < plain_time * 0.7, (our_time, plain_time)
+    assert _note(tmp_path / "ours")["loop_modules"] == 1

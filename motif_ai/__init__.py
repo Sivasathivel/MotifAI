@@ -10,6 +10,7 @@ from motif_ai.core.episode import Episode, EpisodeStep, nash_convergence_detecto
 from motif_ai.core.pool import LLMCandidate, LLMPool
 from motif_ai.core.mcp_server import WorkflowMCPServer
 from motif_ai.core.facts import pin_facts
+from motif_ai.core.markers import reduction
 from motif_ai import events
 from motif_ai.events import annotate, emit, feedback
 from motif_ai.core.replay_hook import version_gate
@@ -60,6 +61,7 @@ from motif_ai.core.exceptions import (
     PoisonTurnError,
     ToolOutcomeUnknownError,
     WorkerCrashedError,
+    WorkerTimeoutError,
     StructuredOutputError,
     IsolationUnavailableError,
     WorkflowError,
@@ -96,6 +98,7 @@ __version__ = "0.3.1"
 __author__ = "Sivasathivel Kandasamy"
 
 __all__ = [
+    "reduction",
     # Workflow
     "Workflow",
     "AgentState",
@@ -169,6 +172,7 @@ __all__ = [
     "PoisonTurnError",
     "ToolOutcomeUnknownError",
     "WorkerCrashedError",
+    "WorkerTimeoutError",
     "StructuredOutputError",
     # Model providers (bring your own: see motif_ai.core.providers)
     "LLMBackend",

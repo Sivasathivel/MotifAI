@@ -21,12 +21,14 @@ Scope of version 1 (decided with the project owner, 2026-12-23):
   4.  **No dependence of one iteration on another.**  A name set in the body is read only after
       it is set in the same iteration on every path (``loop-carried`` otherwise), is not read by
       the code after the loop, and is not used by a nested function.  A write to anything that
-      exists before the loop is allowed only as a *reduction*: ``L.append(e)``, ``L += [e]``,
-      ``D[k] = e`` or ``X[k] = X[k] + [e]`` (``L``, ``D``, ``X`` a name or a path of attributes and
-      constant subscripts, e.g. ``self.state["escalations"]``).  A reduction target is not read
-      elsewhere in the body, is not mixed with another kind of reduction, and is not the iterable.
-      Any other write (``a.b = v``, ``count += 1``, ``d.update(..)``, ``x.pop()``, ``next(it)``) is
-      refused.
+      exists before the loop is allowed only as a *reduction*: ``L.append(e)``, ``L.extend(e)``,
+      ``L += [e]``, ``S.add(e)``, ``D.update(e)``, ``S |= e``, ``D[k] = e``, ``X[k] = X[k] + [e]``,
+      ``D.setdefault(k, []).append(e)``, a number added to an attribute or an entry
+      (``self.total += e``, ``D[k] -= e``) or a call of a function declared ``@reduction`` (``L``,
+      ``D``, ``X`` a name or a path of attributes and constant subscripts, e.g.
+      ``self.state["escalations"]``).  A reduction target is not read elsewhere in the body, is not
+      mixed with another kind of reduction, and is not the iterable.  Any other write (``a.b = v``,
+      ``count += 1`` on a name, ``x.pop()``, ``next(it)``) is refused.
   5.  A call ``self.m(..)`` that is not managed must be a method of the same class that writes
       nothing reached through ``self`` and calls no other method of ``self``.
 
@@ -82,10 +84,28 @@ class LoopSite:
         return {k: v for k, v in self.__dict__.items() if k != "node" and v not in (None, "", False)}
 
 
+LIST_KINDS = frozenset({"append", "concat", "extend"})
+SET_KINDS = frozenset({"add", "update", "ior"})
+METHOD_KINDS = frozenset({"append", "extend", "add", "update"})     # ``T.m(e)`` as a statement
+REDUCTION_DECORATORS = frozenset({"reduction"})
+
+
+def declared_reduction(node: ast.AST) -> bool:
+    """A function or method decorated ``@reduction`` (``@motif_ai.reduction``)."""
+    for decorator in getattr(node, "decorator_list", []):
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if name in REDUCTION_DECORATORS:
+            return True
+    return False
+
+
 @dataclass
 class Reduction:
     line: int
-    kind: str                       # "append", "concat" (``L += [e]`` or ``X[k] = X[k] + [e]``), "item"
+    kind: str                       # append, extend, add, update (``T.m(e)``), concat (``L += [e]`` or
+                                    # ``X[k] = X[k] + [e]``), item, ior (``S |= e``), aug (``T.a += n``,
+                                    # ``D[k] -= n``), setdefault_append, call (a declared @reduction)
     path: str
     stmt: Optional[ast.AST] = field(default=None, repr=False, compare=False)   # the statement
 
@@ -276,8 +296,10 @@ def _site_of(call: ast.Call, method: str) -> Tuple[str, str]:
 
 
 class _Loop:
-    def __init__(self, stmt: ast.For, index: int, function: ast.AST, methods: Dict[str, ast.AST]) -> None:
+    def __init__(self, stmt: ast.For, index: int, function: ast.AST, methods: Dict[str, ast.AST],
+                 reducers: Optional[Set[str]] = None) -> None:
         self.stmt, self.index, self.function, self.methods = stmt, index, function, methods
+        self.reducers = reducers or set()               # module-level functions declared @reduction
         self.report = LoopReport(line=stmt.lineno, end_line=stmt.end_lineno or stmt.lineno,
                                  index=index, iterable=ast.unparse(stmt.iter), node=stmt)
 
@@ -407,7 +429,8 @@ class _Loop:
         def reduce(path: Tuple[str, ...], kind: str, line: int, nodes: List[ast.AST],
                    stmt: ast.AST) -> None:
             known = reductions.get(path)
-            if known and known[0] != kind and {known[0], kind} != {"append", "concat"}:
+            if known and known[0] != kind and not {known[0], kind} <= LIST_KINDS \
+                    and not {known[0], kind} <= SET_KINDS:
                 raise _Refuse(f"{_text(path)} is changed in two ways ({known[0]} and {kind})")
             reductions.setdefault(path, (kind, line))
             self.report.reductions.append(Reduction(line, kind, _text(path), stmt))
@@ -416,8 +439,40 @@ class _Loop:
 
         statements = {id(n.value): n for stmt in self.stmt.body for n in ast.walk(stmt)
                       if isinstance(n, ast.Expr)}          # call -> the statement it is
+        handled: Set[int] = set()
+        for statement in statements.values():              # D.setdefault(k, []).append(e)
+            call = statement.value
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+                continue
+            inner = call.func.value
+            if (call.func.attr == "append" and len(call.args) == 1
+                    and not call.keywords and isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute) and inner.func.attr == "setdefault"
+                    and len(inner.args) == 2 and not inner.keywords):
+                p = _path(inner.func.value)
+                if shared(p):
+                    reduce(p, "setdefault_append", call.lineno, [call.func], statement)
+                    handled.update((id(call), id(inner)))
         for stmt in self.stmt.body:
             for n in ast.walk(stmt):
+                if id(n) in handled:
+                    continue
+                if isinstance(n, ast.Call) and self.declared_call(n) is not None:
+                    name = self.declared_call(n)
+                    statement = statements.get(id(n))
+                    if statement is None:
+                        raise _Refuse(f"{name}() is declared @reduction and its result is used")
+                    if any(isinstance(a, ast.Starred) for a in n.args) or any(
+                            k.arg is None for k in n.keywords):
+                        raise _Refuse(f"{name}() is declared @reduction and is called with * or **")
+                    self.report.reductions.append(Reduction(n.lineno, "call", name, statement))
+                    own.add(id(n.func))
+                    note = (f"{name}() is declared @reduction: it runs once the iteration is done, in "
+                            "iteration order, and is assumed to read nothing the loop's other iterations "
+                            "write and to change nothing the body reads")
+                    if note not in self.report.assumptions:
+                        self.report.assumptions.append(note)
+                    continue
                 if isinstance(n, ast.Assign) or isinstance(n, ast.AnnAssign):
                     targets = n.targets if isinstance(n, ast.Assign) else [n.target]
                     value = n.value
@@ -452,12 +507,23 @@ class _Loop:
                 elif isinstance(n, ast.AugAssign):
                     p = _path(n.target)
                     if shared(p):
-                        if isinstance(n.op, ast.Add) and isinstance(n.value, ast.List) \
-                                and isinstance(n.target, (ast.Name, ast.Attribute, ast.Subscript)):
+                        plain = isinstance(n.target, (ast.Name, ast.Attribute, ast.Subscript))
+                        if isinstance(n.op, ast.Add) and isinstance(n.value, ast.List) and plain:
                             reduce(p, "concat", n.lineno, [n.target], n)
+                        elif isinstance(n.op, ast.BitOr) and plain:
+                            reduce(p, "ior", n.lineno, [n.target], n)
+                        elif isinstance(n.op, (ast.Add, ast.Sub)) \
+                                and isinstance(n.target, (ast.Attribute, ast.Subscript)):
+                            reduce(p, "aug", n.lineno, [n.target], n)
+                        elif isinstance(n.target, ast.Name):
+                            raise _Refuse(f"the body changes the name {_text(p)} with an augmented "
+                                          "assignment: a name that exists before the loop cannot be "
+                                          "updated from the generated function (keep the total in an "
+                                          "attribute, `self.total += e`, or an entry, `totals[k] += e`)")
                         else:
                             raise _Refuse(f"the body changes {_text(p)} with an augmented assignment "
-                                          "that is not `+= [e]`")
+                                          "that is not `+= [e]`, `|= e`, or `+=`/`-=` of a number on an "
+                                          "attribute or an entry")
                 elif isinstance(n, ast.Delete):
                     for t in n.targets:
                         p = _path(t)
@@ -470,14 +536,17 @@ class _Loop:
                         if p is None:
                             continue
                         if shared(p):
-                            if func.attr == "append" and len(n.args) == 1 and not n.keywords:
+                            if func.attr in METHOD_KINDS and len(n.args) == 1 and not n.keywords \
+                                    and not isinstance(n.args[0], ast.Starred):
                                 statement = statements.get(id(n))
                                 if statement is None:
-                                    raise _Refuse(f"{_text(p)}.append() is used as a value")
-                                reduce(p, "append", n.lineno, [func], statement)
+                                    raise _Refuse(f"{_text(p)}.{func.attr}() is used as a value")
+                                reduce(p, func.attr, n.lineno, [func], statement)
                             else:
                                 raise _Refuse(f"{_text(p)}.{func.attr}() changes something that "
-                                              "exists before the loop (only .append is a reduction)")
+                                              "exists before the loop (the reductions are .append, "
+                                              ".extend, .add and .update with one argument, and "
+                                              ".setdefault(k, ..).append(e))")
                     elif isinstance(func, ast.Name) and func.id in MUTATING_BUILTINS:
                         for a in n.args[:1]:
                             p = _path(a)
@@ -522,13 +591,26 @@ class _Loop:
                         raise _Refuse(f"{_text(target)} is changed by the body and read at line "
                                       f"{n.lineno} ({_text(p)})")
 
+    def declared_call(self, node: ast.Call) -> Optional[str]:
+        """The name of the function when ``node`` calls one declared ``@reduction`` (a function of the
+        module, or a method of this class through ``self``), else ``None``."""
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in self.reducers:
+            return func.id
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
+                and func.value.id == "self" and "self" not in self.report.locals:
+            method = self.methods.get(func.attr)
+            if method is not None and declared_reduction(method):
+                return f"self.{func.attr}"
+        return None
+
     # self.method(...) -------------------------------------------------------------------------------
     def self_calls(self, local: Set[str]) -> None:
         for stmt in self.stmt.body:
             for n in ast.walk(stmt):
                 if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)):
                     continue
-                if _managed_call(n) or n.func.attr in MUTATORS:
+                if _managed_call(n) or n.func.attr in MUTATORS or self.declared_call(n) is not None:
                     continue
                 if isinstance(n.func.value, ast.Name) and n.func.value.id == "self" and "self" not in local:
                     self.check_method(n.func.attr)
@@ -608,10 +690,11 @@ def _has_managed(node: ast.AST) -> bool:
     return any(_managed_call(n) for n in _walk(node, into_scopes=False))
 
 
-def analyse_loops(function: ast.AST, methods: Optional[Dict[str, ast.AST]] = None) -> List[LoopReport]:
+def analyse_loops(function: ast.AST, methods: Optional[Dict[str, ast.AST]] = None,
+                  reducers: Optional[Set[str]] = None) -> List[LoopReport]:
     """The loops of ``function`` that hold a managed call.  ``methods`` maps the names of the
     methods of the class ``function`` belongs to onto their nodes (``self.m()`` is checked
-    against them)."""
+    against them); ``reducers`` names the functions of the module declared ``@reduction``."""
     methods = methods or {}
     reports: List[LoopReport] = []
     from motif_ai.runtime.analysis import _scan
@@ -624,7 +707,7 @@ def analyse_loops(function: ast.AST, methods: Optional[Dict[str, ast.AST]] = Non
         if not _has_managed(node):
             continue
         if id(node) in direct and isinstance(node, ast.For):
-            reports.append(_Loop(node, direct[id(node)], function, methods).run())
+            reports.append(_Loop(node, direct[id(node)], function, methods, reducers).run())
         else:
             reports.append(LoopReport(
                 line=node.lineno, end_line=node.end_lineno or node.lineno, index=-1,
