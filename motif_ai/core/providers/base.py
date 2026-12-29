@@ -315,6 +315,19 @@ class Provider:
     retry_statuses: tuple = ()
     #: ``True`` when the adapter sends ``provider_state`` of an assistant message back (others never see it)
     carries_state = False
+    #: ``True`` when the provider can keep the conversation on its side (``server_state=True`` on a call): the
+    #: adapter then sends only what is new.  Others send the whole history, as always.
+    server_state = False
+
+    def carries_turn_state(self, kwargs: Mapping[str, Any]) -> bool:
+        """Whether this call asks that what the reply's ``state`` holds (encrypted reasoning...) be kept with the
+        turn and sent back with the next turns, not only inside one tool loop.  Default: no."""
+        return False
+
+    def stale_anchor(self, status: int, detail: str) -> bool:
+        """Whether an error says the response a ``server_state`` request pointed to is gone (the call is then
+        sent again with the whole history).  Default: no."""
+        return False
 
     def url(self, llm: Any) -> str:
         raise NotImplementedError

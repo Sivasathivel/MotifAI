@@ -27,7 +27,7 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Callable, Iterator, List, Optional
+from typing import Any, Callable, Iterator, List, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError
 from motif_ai.core.thread_count import track
@@ -201,6 +201,14 @@ class _StepBreak:
 STEP_BREAK = _StepBreak()
 
 
+@dataclass(frozen=True)
+class FinalReply:
+    """The last item of ``AgentNode.stream_execute(final=True)``: the whole reply the text came from (it holds what
+    the provider wants kept with the turn: ``provider_state``, ``meta``).  A reader takes it, it is not text."""
+
+    message: Any
+
+
 class StreamedReply:
     """Reads one streamed model reply on a background thread.
 
@@ -231,6 +239,7 @@ class StreamedReply:
         self.finished = threading.Event()
         self.raw = ""
         self.state_text = ""
+        self.reply: Any = None                  # the whole reply, when the chunks end with a ``FinalReply``
         self.error: Optional[BaseException] = None
         self.stop = threading.Event()
         self._callbacks_lock = threading.Lock()
@@ -274,6 +283,9 @@ class StreamedReply:
             for chunk in self._chunks:
                 if self.stop.is_set():
                     break
+                if isinstance(chunk, FinalReply):
+                    self.reply = chunk.message
+                    continue
                 if chunk is STEP_BREAK:               # earlier text stays on the screen, not in the reply
                     if self._on_text is not None:
                         try:

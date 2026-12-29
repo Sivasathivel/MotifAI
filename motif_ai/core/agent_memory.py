@@ -372,6 +372,28 @@ class PreparedTurn:
         return None
 
 
+def _kept(reply: Any) -> Optional[Dict[str, Any]]:
+    """What the provider wants kept with a turn (see ``MessageRecord.provider``): the reply's opaque state
+    when the call asked for it to be carried (``meta["turn_state"]``), and the id of the reply when the
+    provider stored it (``meta["server_state"]``).  ``None`` for an ordinary reply."""
+    meta = getattr(reply, "meta", None) or {}
+    state = getattr(reply, "provider_state", None) if meta.get("turn_state") == "kept" else None
+    response_id = meta.get("id") if meta.get("server_state") == "stored" else None
+    return {"state": state, "response_id": response_id} if state or response_id else None
+
+
+def _assistant(text: str, kept: Optional[Dict[str, Any]]) -> Message:
+    """The assistant message of a remembered exchange, with what the provider wants kept (when it does)."""
+    if not kept:
+        return Message(role="assistant", content=text)
+    meta: Dict[str, Any] = {}
+    if kept.get("state"):
+        meta["turn_state"] = "kept"
+    if kept.get("response_id"):
+        meta.update(id=kept["response_id"], server_state="stored")
+    return Message(role="assistant", content=text, provider_state=kept.get("state") or None, meta=meta)
+
+
 def _tool_key(name: str, arguments: Any) -> str:
     return name + "\0" + json.dumps(arguments, sort_keys=True, default=str)
 
@@ -451,6 +473,7 @@ class PendingTurn:
     done: threading.Event = field(default_factory=threading.Event)
     usable: bool = False
     overridden: Set[str] = field(default_factory=set)  # keys remembered since the reply
+    exchange: Optional[Tuple[Message, Message]] = None  # the pair put in ``recent`` for this turn
 
 
 class WorkflowGraph:
@@ -769,11 +792,12 @@ class AgentMemory:
                     self.turn = info["next_turn"]
                     for node in info["live"]:
                         self._adopt(node)
-                    for user, assistant in info["exchanges"]:
+                    states = info.get("exchange_states") or [None] * len(info["exchanges"])
+                    for (user, assistant), kept in zip(info["exchanges"], states):
                         if user is not None and assistant is not None:
                             self.recent.append((
                                 Message(role="user", content=user),
-                                Message(role="assistant", content=strip_control_blocks(assistant))))
+                                _assistant(strip_control_blocks(assistant), kept)))
                     self.messages_recorded = 2 * len(self.recent)
                     self._said = self._load_statements(store, info["conversation_id"])
                 self._take_up_open_turn(info.get("open_turn"))
@@ -1223,7 +1247,9 @@ class AgentMemory:
             # conversation history or get embedded.  (Journaled ones were stored as they happened.)
             role = "tool_call" if message.role == "assistant" else message.role
             records.append(record(role, message.content, tool_call_id=message.tool_call_id))
+        kept = _kept(response)
         records.append(record("assistant", raw, call_id=call_id))
+        records[-1].provider = kept
         self._commit([node], records)
         prepared.written_node, prepared.state_problems = node, list(parsed.problems)
 
@@ -1234,7 +1260,7 @@ class AgentMemory:
                 self._adopt_deferred()
                 self._adopt(node)
                 self.recent.append((Message(role="user", content=prepared.user_input),
-                                    Message(role="assistant", content=parsed.text)))
+                                    _assistant(parsed.text, kept)))
                 self.messages_recorded += 2
         return node
 
@@ -1280,20 +1306,22 @@ class AgentMemory:
             if current:
                 self._adopt_deferred()
                 self._adopt(node)
-                self.recent.append((Message(role="user", content=prepared.user_input),
-                                    Message(role="assistant", content=text)))
+                pending.exchange = (Message(role="user", content=prepared.user_input),
+                                    Message(role="assistant", content=text))
+                self.recent.append(pending.exchange)
                 self.messages_recorded += 2
             self._pending.append(pending)
         return pending
 
     def complete_early(
-        self, pending: PendingTurn, raw: str, error: Optional[BaseException] = None
+        self, pending: PendingTurn, raw: str, error: Optional[BaseException] = None, reply: Any = None
     ) -> StateNode:
-        """The whole reply has arrived: store it and the model's own node.  Never raises."""
+        """The whole reply has arrived: store it and the model's own node.  ``reply`` is the whole reply, when
+        there is one: what the provider wants kept with the turn is in it.  Never raises."""
         node = pending.node
         try:
             with cpu_permit(), self._foreground(), self._state_write:
-                node = self._complete(pending, raw, error)
+                node = self._complete(pending, raw, error, reply)
         except Exception:  # never leave a caller waiting
             logger.exception("Completing the state of agent %r failed", self.agent_id)
         finally:
@@ -1306,7 +1334,7 @@ class AgentMemory:
         return node
 
     def _complete(
-        self, pending: PendingTurn, raw: str, error: Optional[BaseException]
+        self, pending: PendingTurn, raw: str, error: Optional[BaseException], reply: Any = None
     ) -> StateNode:
         node = pending.node
         prepared = pending.prepared
@@ -1334,11 +1362,18 @@ class AgentMemory:
             nodes.append(final)
             node = final
             pending.usable = True
-        self._commit(nodes, [MessageRecord(
-            self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
-            "assistant", raw, call_id=pending.call_id)])
+        kept = _kept(reply) if error is None else None
+        record = MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
+                               "assistant", raw, call_id=pending.call_id)
+        record.provider = kept
+        self._commit(nodes, [record])
         prepared.written_node, prepared.state_problems = node, list(parsed.problems)
         with self._lock:
+            if kept and pending.exchange is not None:       # the pair of ``recent`` now holds what is kept
+                for i, pair in enumerate(self.recent):
+                    if pair is pending.exchange:
+                        self.recent[i] = (pair[0], _assistant(pair[1].content or "", kept))
+                        break
             if pending.current and prepared.conversation_id == self.conversation_id and nodes:
                 self.hot = [node if n.node_id == node.node_id else n for n in self.hot]
                 if node.node_id in self.graph:

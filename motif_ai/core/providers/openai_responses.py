@@ -33,7 +33,9 @@ from motif_ai.core.providers.structured import state_as_object, strict_form
 _REASON = {"max_output_tokens": "length", "content_filter": "content_filter"}
 
 
-def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _items(messages: List[Dict[str, Any]], carry: bool = False) -> List[Dict[str, Any]]:
+    """The ``input`` items.  An earlier turn's reasoning (``provider_state`` of a message that asked for no tool) is
+    sent only when ``carry`` (``reasoning.context="all_turns"``); inside a tool loop it always is."""
     out: List[Dict[str, Any]] = []
     for m in messages:
         role, content = m.get("role"), m.get("content")
@@ -41,13 +43,23 @@ def _items(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             out.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
                         "output": content if isinstance(content, str) else json.dumps(content)})
             continue
-        out.extend(m.get("provider_state") or [])           # reasoning items first, unchanged
+        if m.get("tool_calls") or carry:
+            out.extend(m.get("provider_state") or [])       # reasoning items first, unchanged
         if content:
             out.append({"role": role, "content": content})
         for call in m.get("tool_calls") or []:
             out.append({"type": "function_call", "call_id": call["id"],
                         "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
     return out
+
+
+def _after_anchor(messages: List[Dict[str, Any]]) -> Any:
+    """The messages after the newest reply the server stored (its id), and that id; the whole list and ``None``
+    when there is none."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "assistant" and messages[i].get("anchor"):
+            return [m for m in messages[:i] if m.get("role") == "system"] + messages[i + 1:], messages[i]["anchor"]
+    return messages, None
 
 
 def _text_block(role: str, text: str) -> Dict[str, Any]:
@@ -83,6 +95,17 @@ class OpenAIResponses(OpenAIFiles, Provider):
         return [{**{k: v for k, v in m.items() if k != "parts"}, "content": self.message_content(m, _text_block)}
                 if m.get("parts") else m for m in messages]
 
+    server_state = True
+
+    def carries_turn_state(self, kwargs: Mapping[str, Any]) -> bool:
+        reasoning = kwargs.get("reasoning")
+        return isinstance(reasoning, Mapping) and reasoning.get("context") == "all_turns"
+
+    def stale_anchor(self, status: int, detail: str) -> bool:
+        text = (detail or "").lower()
+        return status in (400, 404) and "previous" in text and "response" in text and (
+            "not found" in text or "expired" in text or "does not exist" in text)
+
     hosted_kinds = ("web_search", "file_search", "code_interpreter", "image_generation")
 
     def hosted_wire(self, tool: Any) -> Dict[str, Any]:
@@ -93,8 +116,21 @@ class OpenAIResponses(OpenAIFiles, Provider):
 
     def build_request(self, llm: Any, messages: List[Dict[str, Any]], tools: Optional[list],
                       kwargs: Dict[str, Any], stream: bool = False) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"model": llm.model, "input": _items(self.with_media(messages))}
         extra = {k: v for k, v in kwargs.items() if not k.startswith("_")}
+        kept = self.with_media(messages)
+        mode = kwargs.get("_server_state")
+        if mode:                                              # the conversation lives on the server
+            if extra.get("store") is False:
+                raise LLMError("server_state=True needs the provider to store the reply; store=False says not to")
+            extra["store"] = True
+            kept, anchor = _after_anchor(kept) if mode is True else (kept, None)
+            system = "\n\n".join(str(m.get("content") or "") for m in kept if m.get("role") == "system")
+            kept = [m for m in kept if m.get("role") != "system"]
+            if system:
+                extra.setdefault("instructions", system)       # not inherited: sent with every request
+            if anchor:
+                extra["previous_response_id"] = anchor
+        payload: Dict[str, Any] = {"model": llm.model, "input": _items(kept, self.carries_turn_state(kwargs))}
         for chat_name in ("max_tokens", "max_completion_tokens"):
             if chat_name in extra:
                 extra.setdefault("max_output_tokens", extra.pop(chat_name))

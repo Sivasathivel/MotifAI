@@ -37,7 +37,7 @@ from motif_ai.core.exceptions import (
     PolicyViolationError, IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, StreamFinished, ToolCallMessage, ToolSchema
 from motif_ai.core.providers.base import TextDelta, check_meta
-from motif_ai.core.streaming import STEP_BREAK
+from motif_ai.core.streaming import STEP_BREAK, FinalReply
 from motif_ai.core.providers.media import MediaPart, parts_digest
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, op_add_cpu, op_begin, op_end, op_service_inputs, service_scope,
@@ -746,9 +746,11 @@ class AgentNode(BaseNode):
         system_prompt: Optional[str] = None,
         tool_journal: Any = None,
         steps: bool = False,
+        final: bool = False,
         **kwargs: Any,
     ) -> Iterator[str]:
-        """Like :meth:`execute`, but yields the reply as it is written.
+        """Like :meth:`execute`, but yields the reply as it is written.  With ``final=True`` the last item is a
+        :class:`~motif_ai.core.streaming.FinalReply` with the whole reply (what memory keeps of a turn is in it).
 
         A model without streaming yields the whole reply as one chunk.  An agent with tools (``toolset`` or
         ``hosted_tools``) runs its tool loop: the text of every model call is yielded as it is written, the
@@ -771,9 +773,17 @@ class AgentNode(BaseNode):
         elif context:
             messages.extend(context)
         if self.toolset or self.hosted_tools:
-            return (yield from self._stream_tool_loop(messages, kwargs, tool_journal, steps))
+            return (yield from self._stream_tool_loop(messages, kwargs, tool_journal, steps, final))
         if _policy.active():
             _policy.gate_model(self.workflow, self.name)
+        events = getattr(self.llm, "stream_events", None) if final else None
+        if events is not None:
+            for event in events(messages, **kwargs):
+                if isinstance(event, TextDelta):
+                    yield event.text
+                elif isinstance(event, StreamFinished):
+                    yield FinalReply(event.message)
+            return
         stream_chat = getattr(self.llm, "stream_chat", None)
         if stream_chat is None:
             yield self.llm.chat(messages, **kwargs).content or ""
@@ -783,7 +793,7 @@ class AgentNode(BaseNode):
     # -- streaming with tools ------------------------------------------------------------------
 
     def _stream_tool_loop(self, messages: List[Message], kwargs: Dict[str, Any], tool_journal: Any,
-                          steps: bool) -> Iterator[str]:
+                          steps: bool, final: bool = False) -> Iterator[str]:
         """The tool loop of :meth:`execute_async`, with each model call read as a stream."""
         durable = self._durable()
         tools = tool_runtime.run_sync(self._tool_list())
@@ -803,6 +813,8 @@ class AgentNode(BaseNode):
                                         provider_state=response.provider_state, meta={"paused": True}))
                 continue
             if not isinstance(response, ToolCallMessage):
+                if final:
+                    yield FinalReply(response)
                 return
             if spoke[0]:                                   # what was said before the tools ran is not the reply
                 yield STEP_BREAK if steps else "\n\n"
@@ -892,8 +904,8 @@ class AgentNode(BaseNode):
     async def _tool_round(self, response: ToolCallMessage, messages: List[Message],
                           transcript: Optional[List[Message]], tool_journal: Any, durable: bool) -> None:
         """Run the tools a reply asked for and add the request and the results to ``messages``."""
-        requested = Message(role="assistant", content=response.content,
-                            tool_calls=response.tool_calls, provider_state=response.provider_state)
+        requested = Message(role="assistant", content=response.content, tool_calls=response.tool_calls,
+                            provider_state=response.provider_state, meta=response.meta)
         messages.append(requested)
         if transcript is not None:
             transcript.append(requested)

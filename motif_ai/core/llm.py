@@ -108,9 +108,15 @@ class ReplyText(str):
 def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
     """A message as an OpenAI-compatible API takes it (``provider_state`` only for a provider that carries it)."""
     sent: Dict[str, Any] = {"role": message.role, "content": message.content}
-    if keep_state and message.provider_state and (message.tool_calls or (message.meta or {}).get("paused")):
-        # only inside a tool loop, or when the provider paused the turn and wants it back to carry on
+    meta = message.meta or {}
+    # what one provider kept is not sent to another (``keep_state`` is the provider's name when it carries state)
+    mine = keep_state and (not isinstance(keep_state, str) or meta.get("provider") in (None, keep_state))
+    if mine and message.provider_state and (message.tool_calls or meta.get("paused") or meta.get("turn_state") == "kept"):
+        # inside a tool loop, when the provider paused the turn and wants it back to carry on, or when the call
+        # asked that the reasoning of its turns be kept (``turn_state``)
         sent["provider_state"] = message.provider_state
+    if mine and message.role == "assistant" and meta.get("server_state") == "stored" and meta.get("id"):
+        sent["anchor"] = meta["id"]                       # the reply the provider stored (``server_state=True``)
     if message.tool_calls:
         sent["tool_calls"] = [
             {"id": c.tool_call_id, "type": "function",
@@ -180,6 +186,12 @@ class ToolCallMessage:
     parts: Optional[List[Any]] = field(default=None, compare=False)
 
 
+def _tell(name: str, data: Dict[str, Any]) -> None:
+    """A ``custom`` event for the run record (imported when used: ``events`` imports the core)."""
+    from motif_ai import events
+    events.emit(name, data)
+
+
 def _whole_reply_events(reply: Any) -> Generator[Any, None, None]:
     """The events of a reply that arrived whole (a model that does not stream): its text and calls in one go."""
     if reply.content:
@@ -233,6 +245,7 @@ class LLM:
         strict_schema: bool = False,
         model_version: Optional[str] = None,
         price: Optional[Dict[str, float]] = None,
+        options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
         #: How requests look and replies are read (``"openai"``: Chat Completions, the default).
@@ -266,6 +279,12 @@ class LLM:
         self.endpoint = endpoint or self.provider.default_endpoint() or None
         self.model = model
         self._extra_headers = headers or {}
+        #: Request options sent with every call of this LLM (``{"reasoning": {"context": "all_turns"},
+        #: "server_state": True, "temperature": 0.2}``): an agent's calls cannot pass keywords, so this is where its
+        #: model is told how to answer.  A keyword given to ``chat``/``stream_events`` wins.
+        if options is not None and not (isinstance(options, dict) and all(isinstance(k, str) for k in options)):
+            raise ValueError("LLM(options=) is a dict of request options (str keys)")
+        self.options: Dict[str, Any] = dict(options or {})
         self.timeout = timeout
         self.max_retries = max(0, max_retries)
         self.retry_base_delay = max(0.0, retry_base_delay)
@@ -430,12 +449,71 @@ class LLM:
             headers = getattr(resp, "headers", None) or {}
             provider_feedback(self.endpoint, status, self.provider.retry_after(headers))
 
+    @property
+    def _keep_state(self) -> Any:
+        """The provider's name when it sends ``provider_state`` back (see ``_wire``), else ``False``."""
+        return self.provider.name if self.provider.carries_state else False
+
+    def _call_options(self, kwargs: Dict[str, Any]) -> str:
+        """Take the call options that are not the API's out of ``kwargs`` (a provider that keeps the
+        conversation, ``server_state=True``): ``"on"``, ``"unsupported"`` (the provider has no such thing: the
+        call goes on with the whole history, as always, and says so once) or ``""``."""
+        if not kwargs.pop("server_state", False):
+            return ""
+        if self.provider.server_state:
+            kwargs["_server_state"] = True
+            return "on"
+        if not getattr(self, "_told_state", False):
+            self._told_state = True
+            _tell("llm.server_state_unsupported", {"provider": self.provider.name})
+        return "unsupported"
+
+    def _stale(self, exc: Exception, kwargs: Dict[str, Any]) -> bool:
+        """Whether ``exc`` says the stored reply a ``server_state`` request pointed to is gone."""
+        resp = getattr(exc, "response", None)
+        return (kwargs.get("_server_state") is True and resp is not None
+                and self.provider.stale_anchor(resp.status_code, str(exc)))
+
+    def _stamp(self, meta: Optional[Dict[str, Any]], state: Any, kwargs: Dict[str, Any], note: str) -> None:
+        """Say in a reply's ``meta`` what the call kept: ``turn_state`` (its ``state`` goes back with the next turns),
+        ``server_state`` (``stored``: the provider holds the reply, its ``id`` is the anchor of the next request;
+        ``unsupported``), ``state_fallback`` (the provider had lost the anchor: the call was sent whole)."""
+        if meta is None:
+            return
+        if state and self.provider.carries_turn_state(kwargs):
+            meta["turn_state"] = "kept"
+        if note == "unsupported":
+            meta["server_state"] = "unsupported"
+        elif note in ("on", "fallback"):
+            meta["server_state"] = "stored"
+            if note == "fallback":
+                meta["state_fallback"] = "the stored reply was gone; the whole history was sent"
+
     def _post(self, *args: Any, **kwargs: Any) -> Union[str, ToolCallMessage]:
         """:meth:`_send` under the provider's concurrency limit, if one is set."""
         with provider_permit(self.endpoint):
             return self._send(*args, **kwargs)
 
-    def _send(
+    def _send(self, messages: List[Dict[str, Any]], tools: Optional[List[ToolSchema]] = None,
+              _trace_id: str = "", _span_id: str = "", **kwargs: Any) -> Union[str, ToolCallMessage]:
+        """One request (:meth:`_send_request`), with the call options (``server_state``) taken care of: when the
+        provider has lost the stored reply the request pointed to, it is sent again with the whole history."""
+        for key, value in self.options.items():
+            kwargs.setdefault(key, value)
+        note = self._call_options(kwargs)
+        try:
+            result = self._send_request(messages, tools, _trace_id, _span_id, **kwargs)
+        except requests.HTTPError as exc:
+            if not self._stale(exc, kwargs):
+                raise
+            _tell("llm.server_state_fallback", {"provider": self.provider.name})
+            kwargs["_server_state"], note = "full", "fallback"
+            result = self._send_request(messages, tools, _trace_id, _span_id, **kwargs)
+        if result is not None:
+            self._stamp(getattr(result, "meta", None), getattr(result, "provider_state", None), kwargs, note)
+        return result
+
+    def _send_request(
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[ToolSchema]] = None,
@@ -584,7 +662,7 @@ class LLM:
                 "LLM.generate() requires 'endpoint' to be set. "
                 "Use CustomLLM for callable-based models with no HTTP endpoint."
             )
-        messages = _wire_all(list(context or []), self.provider.carries_state)
+        messages = _wire_all(list(context or []), self._keep_state)
         messages.append({"role": "user", "content": prompt})
         return self._post(messages, **kwargs)
 
@@ -604,7 +682,7 @@ class LLM:
             yield self.generate(prompt, context=context, **kwargs)
             return
 
-        messages = _wire_all(list(context or []), self.provider.carries_state)
+        messages = _wire_all(list(context or []), self._keep_state)
         messages.append({"role": "user", "content": prompt})
         yield from self._stream_messages(messages, **kwargs)
 
@@ -624,7 +702,7 @@ class LLM:
             yield self.chat(messages, **kwargs).content or ""
             return
         yield from self._stream_messages(
-            _wire_all(messages, self.provider.carries_state), **kwargs)
+            _wire_all(messages, self._keep_state), **kwargs)
 
     def stream_events(self, messages: List[Message], tools: Optional[List[ToolSchema]] = None,
                       **kwargs: Any) -> Generator[Any, None, None]:
@@ -642,7 +720,7 @@ class LLM:
             yield from _whole_reply_events(
                 self.chat(messages, tools=tools, **kwargs) if tools else self.chat(messages, **kwargs))
             return
-        wire = _wire_all(messages, self.provider.carries_state)
+        wire = _wire_all(messages, self._keep_state)
         text: List[str] = []
         with provider_permit(self.endpoint):
             core = self._stream_core(wire, tools, kwargs)
@@ -683,6 +761,33 @@ class LLM:
                 yield item
 
     def _stream_core(
+        self, messages: List[Dict[str, Any]], tools: Optional[List[ToolSchema]], kwargs: Dict[str, Any]
+    ) -> Generator[Any, None, Any]:
+        """:meth:`_stream_request` with the call options (``server_state``) taken care of, as :meth:`_send` does."""
+        for key, value in self.options.items():
+            kwargs.setdefault(key, value)
+        note = self._call_options(kwargs)
+        started = False
+        stream = self._stream_request(messages, tools, kwargs)
+        try:
+            while True:
+                try:
+                    item = next(stream)
+                except StopIteration as stop:
+                    end = stop.value
+                    break
+                started = True
+                yield item
+        except requests.HTTPError as exc:
+            if started or not self._stale(exc, kwargs):
+                raise
+            _tell("llm.server_state_fallback", {"provider": self.provider.name})
+            kwargs["_server_state"], note = "full", "fallback"
+            end = yield from self._stream_request(messages, tools, kwargs)
+        self._stamp(end.meta, end.state, kwargs, note)
+        return end
+
+    def _stream_request(
         self, messages: List[Dict[str, Any]], tools: Optional[List[ToolSchema]], kwargs: Dict[str, Any]
     ) -> Generator[Any, None, Any]:
         """One streamed request: yields the parser's items (text as ``str``, tool-call events) and returns the
@@ -809,7 +914,7 @@ class LLM:
             prompt_parts = [m.content for m in messages if m.role in ("system", "user") and m.content]
             prompt = "\n".join(prompt_parts)
             return Message(role="assistant", content=self.generate(prompt, context=messages, **kwargs))
-        payload_messages = _wire_all(messages, self.provider.carries_state)
+        payload_messages = _wire_all(messages, self._keep_state)
         result = self._post(payload_messages, tools=tools, **kwargs)
         if isinstance(result, ToolCallMessage):
             return result

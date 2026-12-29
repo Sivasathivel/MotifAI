@@ -196,6 +196,10 @@ class MessageRecord:
     # Set only on messages returned by vector search: cosine similarity to the query
     # (1.0 = identical).  Not stored, and not part of equality.
     similarity: Optional[float] = field(default=None, compare=False)
+    # On an assistant message only: what the provider wants kept with this turn (``state``: opaque items, such as
+    # encrypted reasoning; ``response_id``: the id of a reply the provider stored).  Written to ``turn_state``, a
+    # table of its own, never to ``messages``: it is not searched, embedded or shown.
+    provider: Optional[Dict[str, Any]] = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -333,6 +337,19 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_turn
     ON messages (workflow_id, agent_id, conversation_id, turn);
+
+-- What a provider wants kept with a turn's reply (encrypted reasoning, the id of a stored response); opaque,
+-- read only when a request sends it back.  ``seq`` is that of the assistant message.
+CREATE TABLE IF NOT EXISTS turn_state (
+    seq             INTEGER NOT NULL,
+    workflow_id     TEXT NOT NULL,
+    agent_id        TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn            INTEGER NOT NULL,
+    response_id     TEXT,
+    state           TEXT,
+    PRIMARY KEY (workflow_id, agent_id, conversation_id, turn)
+);
 
 CREATE TABLE IF NOT EXISTS nodes (
     seq         INTEGER PRIMARY KEY,
@@ -546,6 +563,14 @@ class SQLiteBackend:
                     for m in messages
                 ],
             )
+            kept = [(m.seq, m.workflow_id, m.agent_id, m.conversation_id, m.turn,
+                     m.provider.get("response_id"),
+                     json.dumps(m.provider["state"]) if m.provider.get("state") else None)
+                    for m in messages if m.provider]
+            if kept:
+                self._writer.executemany(
+                    "INSERT OR REPLACE INTO turn_state (seq, workflow_id, agent_id, conversation_id, turn, "
+                    "response_id, state) VALUES (?,?,?,?,?,?,?)", kept)
             for node in nodes:
                 self._writer.execute(
                     "INSERT INTO nodes (seq, workflow_id, agent_id, node_id, version, "
@@ -619,8 +644,16 @@ class SQLiteBackend:
                     (workflow_id, agent_id, conversation, last - raw_turns)):
                 by_turn.setdefault(turn, [None, None])[0 if role == "user" else 1] = content
             exchanges = [tuple(v) for _, v in sorted(by_turn.items())]  # type: ignore[misc]
+            kept = {r[0]: {"response_id": r[1], "state": json.loads(r[2]) if r[2] else None}
+                    for r in self._read(
+                        "SELECT turn, response_id, state FROM turn_state WHERE workflow_id = ? AND "
+                        "agent_id = ? AND conversation_id = ? AND turn > ?",
+                        (workflow_id, agent_id, conversation, last - raw_turns))}
+            exchange_states = [kept.get(t) for t, _ in sorted(by_turn.items())]
+        else:
+            exchange_states = []
         return {"conversation_id": conversation, "next_turn": 0 if last is None else last + 1,
-                "live": live, "exchanges": exchanges,
+                "live": live, "exchanges": exchanges, "exchange_states": exchange_states,
                 "open_turn": self._open_turn(workflow_id, agent_id, conversation, last)}
 
     def tagged_reply(self, workflow_id: str, agent_id: str, tag: str) -> Optional[str]:
@@ -748,6 +781,10 @@ class SQLiteBackend:
                 f"INSERT OR IGNORE INTO messages ({_MESSAGE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 batch)
             counts["messages"] += len(batch)
+        for batch in self._batches(
+                f"SELECT seq, workflow_id, agent_id, conversation_id, turn, response_id, state FROM turn_state "
+                f"WHERE {where}turn = ?", [*key, number]):
+            dest.executemany("INSERT OR IGNORE INTO turn_state VALUES (?,?,?,?,?,?,?)", batch)
         edges = set()
         seqs = []
         for batch in self._batches(
@@ -799,6 +836,10 @@ class SQLiteBackend:
             dest.executemany(
                 f"INSERT INTO messages ({_MESSAGE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)", batch)
             counts["messages"] += len(batch)
+        for batch in self._batches(
+                "SELECT seq, workflow_id, agent_id, conversation_id, turn, response_id, state FROM turn_state "
+                "WHERE workflow_id = ? AND seq <= ? ORDER BY seq", (workflow_id, cut)):
+            dest.executemany("INSERT OR IGNORE INTO turn_state VALUES (?,?,?,?,?,?,?)", batch)
         edges = set()
         for batch in self._batches(
                 "SELECT seq, workflow_id, agent_id, node_id, version, status, conversation_id, "

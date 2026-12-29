@@ -1103,9 +1103,9 @@ class Workflow:
     def _open_reader(self, state: AgentState, prepared: PreparedTurn, detect_recall: bool,
                      on_text=None) -> StreamedReply:
         agent = state.agent
-        extra = {}
+        extra: Dict[str, Any] = {"final": True}          # the whole reply too: memory keeps what the provider asks to
         if agent.toolset or agent.hosted_tools:        # the tool loop: what it did is stored as in a send
-            extra = {"steps": True, "tool_journal": state.memory.tool_journal(prepared) if agent.toolset else None}
+            extra.update(steps=True, tool_journal=state.memory.tool_journal(prepared) if agent.toolset else None)
         return StreamedReply(
             agent.stream_execute(prepared.context, system_prompt=prepared.system_prompt, **extra),
             detect_recall=detect_recall, on_text=on_text)
@@ -1117,7 +1117,7 @@ class Workflow:
         pending = state.memory.begin_early(prepared, visible_text, span_id)
 
         def block_arrived(finished: StreamedReply) -> None:
-            state.memory.complete_early(pending, finished.raw, finished.error)
+            state.memory.complete_early(pending, finished.raw, finished.error, finished.reply)
             op_state_stored(span_id, pending.usable, bool(prepared.recalls),
                             call.prompt_tokens if call else 0,
                             call.completion_tokens if call else 0, prepared)
