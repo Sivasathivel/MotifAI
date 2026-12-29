@@ -20,12 +20,17 @@ def add_parser(sub) -> None:
     for name, text in (("plan", "check everything a build would do; changes nothing"),
                        ("build", "write the build folder and build the image")):
         p = dsub.add_parser(name, help=text)
-        p.add_argument("path", metavar="PATH", help="the script of the application, in the repository")
-        p.add_argument("--workflow", required=True, metavar="ATTR", help="name defined by the script (as for `serve`)")
+        p.add_argument("path", metavar="PATH", nargs="?", help="the script of a single application, in the repository "
+                       "(omit it to deploy the services of [deploy.services] with --all or --service)")
+        p.add_argument("--all", action="store_true", help="every service of [deploy.services]")
+        p.add_argument("--service", action="append", default=[], metavar="NAME", help="a service of [deploy.services] (repeatable)")
+        p.add_argument("--workflow", metavar="ATTR", help="name defined by the script (as for `serve`), with PATH")
+        p.add_argument("--template", metavar="DIR", help="a folder of the repository with your own manifests ({{ name }} placeholders)")
         p.add_argument("--ref", required=True, metavar="REF", help="branch, tag or commit to deploy")
-        p.add_argument("--run", required=True, metavar="RUN", help="the finished run that tested it (id or prefix)")
+        p.add_argument("--run", action="append", default=[], metavar="RUN|NAME=RUN",
+                       help="the finished run that tested it (id or prefix); NAME=RUN for one service (repeatable)")
         p.add_argument("--name", metavar="LABEL", help="service name (default: the script's name)")
-        p.add_argument("--target", default="local", metavar="T", help="local (Dockerfile, run.sh) or compose")
+        p.add_argument("--target", default="local", metavar="T", help="local (Dockerfile, run.sh), compose, k8s or helm")
         p.add_argument("--base-image", metavar="NAME@sha256:DIGEST", help="the image to build on (no default; [deploy] base_image)")
         p.add_argument("--registry", metavar="PREFIX", help="registry prefix of the image ([deploy] registry)")
         p.add_argument("--image", metavar="NAME:TAG", help="the image name (default REGISTRY/NAME:COMMIT)")
@@ -54,7 +59,7 @@ def add_parser(sub) -> None:
     show.add_argument("--json", action="store_true")
 
 
-def _request(ns, build: bool):
+def _request(ns, build: bool):   # noqa: C901
     from motif_ai.runtime.deploy import service, source
     from motif_ai.runtime.config import ConfigError, load_config
     try:
@@ -62,17 +67,52 @@ def _request(ns, build: bool):
         cfg, _ = load_config(root, config_file=ns.config)
     except ConfigError as exc:
         raise DeployError(2, str(exc)) from None
-    rel = os.path.relpath(os.path.realpath(os.path.abspath(ns.path)), os.path.realpath(root))
-    if rel.startswith(".."):
-        raise DeployError(2, f"{ns.path} is not inside the repository {root}")
-    return service.Request(
-        ref=ns.ref, run=ns.run, path=rel.replace(os.sep, "/"), workflow=ns.workflow, repo=root, name=ns.name,
-        target=ns.target, base_image=ns.base_image, registry=ns.registry, image=ns.image, port=ns.port, env=ns.env,
-        secrets=ns.secret, allow_files=ns.allow_file, allow_dirty_run=ns.allow_dirty_run,
-        allow_unpinned=ns.allow_unpinned, application=ns.app, runtime=ns.runtime,
+    common = dict(
+        ref=ns.ref, repo=root, target=ns.target, base_image=ns.base_image, registry=ns.registry, allow_files=ns.allow_file,
+        allow_dirty_run=ns.allow_dirty_run, allow_unpinned=ns.allow_unpinned, application=ns.app, runtime=ns.runtime,
         dry_run=getattr(ns, "dry_run", False), push=getattr(ns, "push", False), out=getattr(ns, "out", None),
-        configured_base_image=cfg.deploy_base_image, configured_registry=cfg.deploy_registry,
-        configured_allow_files=cfg.deploy_allow_files)
+        template=ns.template, configured_base_image=cfg.deploy_base_image, configured_registry=cfg.deploy_registry,
+        configured_template=cfg.deploy_template, configured_allow_files=cfg.deploy_allow_files)
+    runs = {r.partition("=")[0]: r.partition("=")[2] for r in ns.run if "=" in r}
+    plain = [r for r in ns.run if "=" not in r]
+    if len(plain) > 1:
+        raise DeployError(2, "--run RUN is given more than once", "one RUN for all, or NAME=RUN for each service")
+    if ns.path:
+        if not ns.workflow or not plain:
+            raise DeployError(2, "a single application needs --workflow ATTR and --run RUN")
+        rel = os.path.relpath(os.path.realpath(os.path.abspath(ns.path)), os.path.realpath(root))
+        if rel.startswith(".."):
+            raise DeployError(2, f"{ns.path} is not inside the repository {root}")
+        return service.Request(run=plain[0], path=rel.replace(os.sep, "/"), workflow=ns.workflow, name=ns.name, image=ns.image,
+                               port=ns.port, env=ns.env, secrets=ns.secret, **common)
+    if not (ns.all or ns.service):
+        raise DeployError(2, "name what to deploy: a PATH, or --all / --service NAME for [deploy.services]")
+    if ns.env or ns.secret or ns.image or ns.name:
+        raise DeployError(2, "--env, --secret, --image and --name are for a single PATH", "set them per service in [deploy.services.NAME]")
+    chosen = list(cfg.deploy_services) if ns.all else ns.service
+    unknown = [n for n in chosen if n not in cfg.deploy_services]
+    if unknown or not chosen:
+        raise DeployError(2, "no such service in [deploy.services]: " + ", ".join(unknown or ["(none configured)"]))
+    stray = sorted(set(runs) - set(chosen))
+    if stray:
+        raise DeployError(2, "--run names a service that is not deployed: " + ", ".join(stray))
+    specs = []
+    for name in chosen:
+        e = cfg.deploy_services[name]
+        peers = {}
+        for callee, entry in dict(e.get("peers", {})).items():
+            if set(entry) - {"url"} or not isinstance(entry.get("url"), str):
+                raise DeployError(2, f"[deploy.services.{name}.peers.{callee}] takes url = \"...\" only")
+            peers[callee] = entry["url"]
+        try:
+            specs.append(service.ServiceSpec(
+                name=name, path=str(e.get("path", "")), workflow=str(e.get("workflow", "")),
+                run=runs.get(name) or (plain[0] if plain else str(e.get("run", ""))), ref=e.get("ref"),
+                port=e.get("port", 8000), env=list(e.get("env", [])), secrets=list(e.get("secrets", [])),
+                calls=list(e.get("calls", [])), peers=peers))
+        except TypeError as exc:
+            raise DeployError(2, f"[deploy.services.{name}]: {exc}") from None
+    return service.Request(services=specs, **common)
 
 
 def _show_plan(p: Dict[str, Any]) -> None:
@@ -84,6 +124,8 @@ def _show_plan(p: Dict[str, Any]) -> None:
     print(f"context    {p['files']} files, {p['bytes']} bytes, {p['context_hash'][:16]}")
     names = [*p["env"], *p["secrets"]]
     print("passes     MOTIF_MCP_TOKEN" + "".join(f", {n}" for n in names) + "  (names only; values come from the environment at start)")
+    for callee, peer in p.get("peers", {}).items():
+        print(f"calls      {callee} at {peer['url']}" + ("" if not peer["default"] else "  (default address)"))
     for w in p["warnings"]:
         print(f"warning    {w}")
 
@@ -100,11 +142,15 @@ def run(ns) -> int:
             req = _request(ns, cmd == "build")
             res = service.build(req) if cmd == "build" else service.plan(req)
             data = {**res.plan.as_dict(), "status": res.status, "out": res.out, "deployment": res.deploy_id,
-                    "image_digest": res.image_digest, "notes": res.notes}
+                    "deployments": res.deploy_ids, "image_digest": res.image_digest, "notes": res.notes,
+                    "services": [p.as_dict() for p in res.plans]}
             if ns.json:
                 _emit({"deploy": data})
                 return 0
-            _show_plan(res.plan.as_dict())
+            for plan in res.plans:
+                if len(res.plans) > 1:
+                    print(f"--- {plan.name}")
+                _show_plan(plan.as_dict())
             if cmd == "plan":
                 print("files      " + ", ".join(res.notes) + ", plan.json")
                 print("nothing was written")

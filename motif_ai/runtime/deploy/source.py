@@ -164,6 +164,23 @@ class Context:
     def names(self) -> List[str]:
         return [p for p, _, _ in self.files]
 
+    def refresh(self) -> None:
+        """Sort the files and hash the list (call again after a file is added)."""
+        self.files.sort()
+        h = hashlib.sha256()
+        for path, size, digest in self.files:
+            h.update(f"{path}\0{size}\0{digest}\n".encode("utf-8"))
+        self.context_hash = h.hexdigest()
+
+    def add(self, name: str) -> None:
+        """Record a file the tool itself wrote into the directory (an exported requirements file)."""
+        path = os.path.join(self.directory, name)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        self.files = [f for f in self.files if f[0] != name] + [(name, len(data), hashlib.sha256(data).hexdigest())]
+        self.total_bytes = sum(f[1] for f in self.files)
+        self.refresh()
+
 
 def extract(root: str, commit: str, entries: Sequence[Entry], parent: Optional[str] = None,
             allowed: Sequence[str] = (), secrets: Sequence[bytes] = ()) -> Context:
@@ -237,11 +254,7 @@ def _extract(root: str, commit: str, known: set, dest: str, allowed: Sequence[st
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-    ctx.files.sort()
-    h = hashlib.sha256()
-    for path, size, digest in ctx.files:
-        h.update(f"{path}\0{size}\0{digest}\n".encode("utf-8"))
-    ctx.context_hash = h.hexdigest()
+    ctx.refresh()
     return ctx
 
 

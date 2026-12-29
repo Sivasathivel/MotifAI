@@ -62,6 +62,11 @@ def _run(args: List[str], cwd: Optional[str], timeout: float) -> Tuple[int, List
     return code, list(tail)
 
 
+def run_tool(args: List[str], cwd: str, timeout: float = 120.0) -> Tuple[int, List[str]]:
+    """Run a helper (a lock-file exporter) as an argument list in ``cwd`` with the small environment; ``(exit code, last lines)``."""
+    return _run(args, cwd, timeout)
+
+
 def build(engine: str, context: str, image: str, timeout: float = BUILD_TIMEOUT_S) -> None:
     code, tail = _run([engine, "build", "-t", image, context], None, timeout)
     if code != 0:

@@ -48,6 +48,36 @@ def read(text: Optional[str]) -> Dependencies:
     return deps
 
 
+#: lock files the tool turns into a hashed requirements file when there is no requirements.txt (the file wins when both exist)
+_EXPORTERS = (
+    ("uv.lock", "uv", ["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--format", "requirements-txt",
+                       "--output-file", REQUIREMENTS]),
+    ("poetry.lock", "poetry", ["poetry", "export", "--format", "requirements.txt", "--output", REQUIREMENTS]),
+)
+
+
+def export_lock(directory: str) -> Optional[str]:
+    """Make ``requirements.txt`` from ``uv.lock`` or ``poetry.lock`` in the extracted commit.  Returns a sentence for the plan,
+    or None when there is nothing to export.  The exporter runs as an argument list, in the private directory, with the
+    small environment; a missing or failing exporter is an error, never a silent fallback to unpinned installs."""
+    import os
+    import shutil
+    from motif_ai.runtime.deploy import engine
+    if os.path.exists(os.path.join(directory, REQUIREMENTS)):
+        return None
+    for lock, tool, args in _EXPORTERS:
+        if not os.path.isfile(os.path.join(directory, lock)):
+            continue
+        if not shutil.which(tool):
+            raise DeployError(2, f"the commit has {lock} but {tool} is not on PATH",
+                              f"install {tool}, or commit a pinned {REQUIREMENTS} (pip freeze)")
+        code, tail = engine.run_tool(args, directory)
+        if code != 0 or not os.path.isfile(os.path.join(directory, REQUIREMENTS)):
+            raise DeployError(1, f"{tool} could not export {lock} (exit {code}):\n  " + "\n  ".join(tail[-10:]))
+        return f"{REQUIREMENTS} was exported from {lock} with {tool}"
+    return None
+
+
 def require(deps: Dependencies, allow_unpinned: bool) -> List[str]:
     """Warnings, or ``DeployError(6)`` when the dependencies are not pinned and the operator did not allow it."""
     if deps.pinned and deps.present:

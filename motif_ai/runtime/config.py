@@ -87,6 +87,8 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "deploy.base_image": ("str", None, "MOTIF_AI_DEPLOY_BASE_IMAGE"),
     "deploy.registry": ("str", None, "MOTIF_AI_DEPLOY_REGISTRY"),
     "deploy.allow_files": ("strs", None, None),
+    "deploy.template": ("str", None, "MOTIF_AI_DEPLOY_TEMPLATE"),
+    "deploy.services": ("services", None, None),
     "observability.events": ("enum", ("on", "off"), "MOTIF_AI_EVENTS"),
     "observability.otlp_content": ("enum", ("off", "preview", "full"), "MOTIF_AI_OTLP_CONTENT"),
     "observability.objective": ("hook", None, "MOTIF_AI_OBJECTIVE"),
@@ -151,6 +153,8 @@ class Config:
     mcp_allowed_hosts: Tuple[str, ...] = ()   # hosts a provider-run `mcp` tool may reach (https); empty: any (see providers/mcp.py)
     deploy_base_image: Optional[str] = None   # NAME@sha256:DIGEST of `motif-ai deploy` (no default: the operator chooses)
     deploy_registry: Optional[str] = None     # registry prefix `deploy build --push` pushes to
+    deploy_template: Optional[str] = None     # folder of the repository holding the user's deploy templates
+    deploy_services: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)   # [deploy.services.NAME]: see deploy-spec §9
     deploy_allow_files: Tuple[str, ...] = ()  # file names/globs the deploy tool may ship although they look secret
     objective: Optional[str] = None      # "module:function": names a turn's objective (opt-in; see provenance)
     tags: Tuple[str, ...] = ()           # "key=value" labels of the run (``runs list --tag``)
@@ -229,7 +233,8 @@ class Config:
             "prices": {k: dict(v) for k, v in self.prices.items()},
             "llm": {"mcp_allowed_hosts": list(self.mcp_allowed_hosts)},
             "deploy": {"base_image": self.deploy_base_image, "registry": self.deploy_registry,
-                       "allow_files": list(self.deploy_allow_files)},
+                       "allow_files": list(self.deploy_allow_files), "template": self.deploy_template,
+                       "services": {k: dict(v) for k, v in self.deploy_services.items()}},
             "observability": {"capture": self.capture, "events": self.events,
                               "otlp_content": self.otlp_content,
                               "redact_patterns": list(self.redact_patterns),
@@ -265,7 +270,7 @@ _FIELD_OF_KEY = {
     "runtime.code_snapshot": "code_snapshot",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
+    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
@@ -379,6 +384,17 @@ def _coerce(key: str, value: Any, origin: str, from_text: bool) -> Any:
             return {str(model): validate_price(entry, f"[prices.{model!r}]") for model, entry in value.items()}
         except ValueError as exc:
             raise bad(str(exc)) from None
+    if kind == "services":                 # shape only; the names and values are checked by the deploy tool
+        if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
+            raise bad("expected tables such as [deploy.services.billing]")
+        allowed = {"path", "workflow", "run", "ref", "port", "env", "secrets", "calls", "peers"}
+        for name, entry in value.items():
+            extra = sorted(set(entry) - allowed)
+            if extra:
+                raise bad(f"[deploy.services.{name}] has unknown key(s): {', '.join(extra)}")
+            if not isinstance(entry.get("peers", {}), dict) or not all(isinstance(v, dict) for v in entry.get("peers", {}).values()):
+                raise bad(f"[deploy.services.{name}.peers] must hold tables such as [deploy.services.{name}.peers.other]")
+        return {str(k): dict(v) for k, v in value.items()}
     if kind == "hook":
         if not isinstance(value, str) or not _HOOK.fullmatch(value.strip()):
             raise bad('expected "module:function"')

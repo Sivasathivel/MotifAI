@@ -403,10 +403,10 @@ def test_no_secret_value_reaches_a_generated_file(repo, tmp_path, monkeypatch):
 
 
 def test_targets_are_a_base_class_and_a_factory():
-    plan = targets._blank() if hasattr(targets, "_blank") else service._blank()
-    assert targets.names() == ["compose", "local"]
+    plan = service._blank()
+    assert targets.names() == ["compose", "helm", "k8s", "local"]
     assert isinstance(targets.get_target("compose", plan), targets.LocalTarget)
-    assert code_of(lambda: targets.get_target("k8s", plan))[0] == 2
+    assert code_of(lambda: targets.get_target("cloudrun", plan))[0] == 2
 
 
 @needs_git
@@ -416,7 +416,8 @@ def test_the_compose_file_is_valid_yaml_with_names_only(repo, tmp_path):
     doc = yaml.safe_load((tmp_path / "o" / "compose.yaml").read_text())
     svc = doc["services"]["app"]
     assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"] and svc["ports"] == ["127.0.0.1:8000:8000"]
-    assert svc["environment"] == ["MOTIF_MCP_TOKEN", "K1"]
+    assert svc["environment"]["MOTIF_MCP_TOKEN"] == "${MOTIF_MCP_TOKEN:?set MOTIF_MCP_TOKEN}"
+    assert svc["environment"]["K1"] == "${K1:?set K1}"
 
 
 # -- the store -----------------------------------------------------------------------------------
@@ -480,3 +481,297 @@ def test_versions_count_the_deployments_of_a_commit(repo, tmp_path, fake_engine,
     groups = json.loads(capsys.readouterr().out)["versions"]
     assert groups[0]["deployments"] == 1
     assert main(["versions"]) == 0 and "DEPLOYED" in capsys.readouterr().out
+
+
+# -- several services, k8s, helm, templates (M10b) -----------------------------------------------
+def two_services(repo, **peers):
+    if not (repo / "billing.py").exists():
+        (repo / "billing.py").write_text(APP)
+        git(repo, "add", "billing.py")
+        git(repo, "commit", "-q", "-m", "billing")
+    front = service.ServiceSpec(name="front", path="app.py", workflow="make", run="", calls=["billing"], peers=peers,
+                                secrets=["FRONT_SECRET_KEY"], env=["REGION"])
+    billing = service.ServiceSpec(name="billing", path="billing.py", workflow="make", run="", port=8100)
+    run = make_run(repo)
+    front.run = billing.run = run
+    return [front, billing], run
+
+
+def multi(repo, tmp_path, target="compose", **kw):
+    specs, run = two_services(repo, **kw.pop("peers", {}))
+    req = request(repo, "", services=specs, out=str(tmp_path / "o"), target=target, **kw)
+    return req, run
+
+
+@needs_git
+def test_services_get_a_folder_each_and_one_compose_file_that_links_them(repo, tmp_path):
+    yaml = pytest.importorskip("yaml")
+    req, _ = multi(repo, tmp_path, dry_run=True)
+    res = service.build(req)
+    out = tmp_path / "o"
+    assert sorted(os.listdir(out)) == ["billing", "compose.yaml", "front", "plan.json"]
+    assert sorted(os.listdir(out / "front")) == ["Dockerfile", "context.txt", "plan.json"]
+    doc = yaml.safe_load((out / "compose.yaml").read_text())
+    front, billing = doc["services"]["front"], doc["services"]["billing"]
+    assert front["environment"]["MOTIF_PEER_BILLING_URL"] == "http://billing:8100/sse"
+    assert front["environment"]["MOTIF_PEER_BILLING_TOKEN"] == "${BILLING_MCP_TOKEN:?set BILLING_MCP_TOKEN}"
+    assert front["environment"]["MOTIF_MCP_TOKEN"] == "${FRONT_MCP_TOKEN:?set FRONT_MCP_TOKEN}"       # one token per service
+    assert billing["environment"]["MOTIF_MCP_TOKEN"] == "${BILLING_MCP_TOKEN:?set BILLING_MCP_TOKEN}"
+    assert front["depends_on"] == ["billing"] and "depends_on" not in billing
+    assert "MOTIF_PEER_BILLING_URL" not in billing["environment"]                    # a callee gets no address of its caller
+    assert [p.name for p in res.plans] == ["front", "billing"] and res.plans[1].callers == ["front"]
+
+
+@needs_git
+def test_a_developer_can_set_the_address_of_a_peer(repo, tmp_path):
+    req, _ = multi(repo, tmp_path, dry_run=True, peers={"billing": "https://billing.internal.example.com/sse"})
+    res = service.build(req)
+    assert res.plans[0].peers["billing"]["url"] == "https://billing.internal.example.com/sse"
+    assert res.plans[0].peers["billing"]["default"] is False
+    assert "https://billing.internal.example.com/sse" in (tmp_path / "o" / "compose.yaml").read_text()
+
+
+@needs_git
+@pytest.mark.parametrize("url,code", [("http://billing.example.com/sse", 6), ("https://u:p@x.example.com/sse", 2),
+                                      ("https://x.example.com/sse?token=abc", 2), ("ftp://x/sse", 2), ("https:///sse", 2),
+                                      ("https://x.example.com/ s", 2)])
+def test_a_peer_address_that_would_leak_or_downgrade_is_refused(repo, tmp_path, url, code):
+    req, _ = multi(repo, tmp_path, dry_run=True, peers={"billing": url})
+    assert code_of(lambda: service.build(req))[0] == code
+
+
+@needs_git
+def test_links_and_names_are_checked(repo, tmp_path):
+    specs, run = two_services(repo)
+    def attempt(**change):
+        for key, value in change.items():
+            setattr(specs[0], key, value)
+        return code_of(lambda: service.plan(request(repo, "", services=specs, target="compose")))[0]
+    assert attempt(calls=["front"]) == 2                          # itself
+    assert attempt(calls=["nobody"]) == 2
+    assert attempt(calls=["billing"], peers={"other": "https://x.example.com/sse"}) == 2
+    assert attempt(peers={}, env=["MOTIF_MCP_TOKEN"]) == 2        # set by the tool in every service
+    assert attempt(env=["MOTIF_PEER_X_URL"]) == 2
+    specs[0].env = []
+    specs[1].name = "front"
+    assert code_of(lambda: service.plan(request(repo, "", services=specs, target="compose")))[0] == 2    # same name twice
+    specs[1].name = "billing"
+    assert code_of(lambda: service.plan(request(repo, "", services=specs, target="local")))[0] == 2      # nothing links them
+
+
+@needs_git
+def test_k8s_manifests_are_hardened_and_hold_no_secret(repo, tmp_path, monkeypatch):
+    yaml = pytest.importorskip("yaml")
+    monkeypatch.setenv("FRONT_SECRET_KEY", "front-live-secret-0123456789")
+    req, _ = multi(repo, tmp_path, target="k8s", dry_run=True)
+    service.build(req)
+    out = tmp_path / "o"
+    assert sorted(os.listdir(out)) == sorted(["SECRETS.md", "billing", "deployment.billing.yaml", "deployment.front.yaml",
+                                       "front", "networkpolicy.billing.yaml", "pvc.billing.yaml", "pvc.front.yaml", "plan.json",
+                                       "service.billing.yaml", "service.front.yaml"])
+    dep = yaml.safe_load((out / "deployment.front.yaml").read_text())
+    pod = dep["spec"]["template"]["spec"]
+    box = pod["containers"][0]
+    assert dep["spec"]["replicas"] == 1 and dep["spec"]["strategy"] == {"type": "Recreate"}
+    assert pod["securityContext"]["runAsNonRoot"] is True and pod["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert pod["automountServiceAccountToken"] is False
+    assert box["securityContext"] == {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                      "capabilities": {"drop": ["ALL"]}}
+    env = {e["name"]: e for e in box["env"]}
+    assert env["MOTIF_MCP_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": "front-secrets", "key": "MOTIF_MCP_TOKEN"}
+    assert env["FRONT_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "front-secrets"
+    assert env["REGION"]["valueFrom"]["configMapKeyRef"]["name"] == "front-env"
+    assert env["MOTIF_PEER_BILLING_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "billing-secrets"      # the callee's own token
+    assert env["MOTIF_PEER_BILLING_URL"]["value"] == "http://billing:8100/sse"
+    policy = yaml.safe_load((out / "networkpolicy.billing.yaml").read_text())
+    assert policy["spec"]["ingress"][0]["from"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "front"}}}]
+    assert not (out / "networkpolicy.front.yaml").exists()                      # nobody calls front
+    text = "".join(p.read_text() for p in out.rglob("*") if p.is_file())
+    assert "front-live-secret" not in text
+    assert "kubectl create secret generic front-secrets" in (out / "SECRETS.md").read_text() and "<value>" in (out / "SECRETS.md").read_text()
+
+
+@needs_git
+def test_the_chart_has_the_same_hardening_and_takes_its_values_from_values_yaml(repo, tmp_path):
+    yaml = pytest.importorskip("yaml")
+    req, _ = multi(repo, tmp_path, target="helm", dry_run=True, peers={"billing": "https://b.example.com/sse"})
+    service.build(req)
+    out = tmp_path / "o"
+    chart = yaml.safe_load((out / "Chart.yaml").read_text())
+    assert chart["apiVersion"] == "v2" and chart["appVersion"] == git(repo, "rev-parse", "HEAD")[:12]
+    values = yaml.safe_load((out / "values.yaml").read_text())["services"]
+    assert values["front"]["port"] == 8000 and values["billing"]["port"] == 8100 and values["front"]["storage"] == "1Gi"
+    assert values["front"]["peers"]["billing"]["url"] == "https://b.example.com/sse"
+    tpl = (out / "templates" / "deployment.front.yaml").read_text()
+    assert 'index .Values.services "front" "image"' in tpl and 'index .Values.services "front" "peers" "billing" "url"' in tpl
+    plain = tmp_path / "plain"
+    req2, _ = multi(repo, tmp_path, target="k8s", dry_run=True)
+    req2.out = str(plain)
+    service.build(req2)
+    for needle in ("runAsNonRoot: true", "readOnlyRootFilesystem: true", "drop: [ALL]", "allowPrivilegeEscalation: false",
+                   "seccompProfile: {type: RuntimeDefault}", "replicas: 1", "type: Recreate"):
+        assert needle in tpl and needle in (plain / "deployment.front.yaml").read_text()
+
+
+@needs_git
+def test_after_a_push_the_manifests_name_the_images_by_digest(repo, tmp_path, fake_engine):
+    req, run = multi(repo, tmp_path, target="k8s", registry="registry.example.com/team", push=True)
+    res = service.build(req)
+    text = (tmp_path / "o" / "deployment.billing.yaml").read_text()
+    assert f'image: "registry.example.com/team/billing@sha256:{"b" * 64}"' in text
+    assert len(res.deploy_ids) == 2 and res.status == "pushed"
+    store = runstore.RunStore(runstore.db_path_for("deploy-test"), create=False)
+    rows = store.deployments()
+    store.close()
+    assert sorted(r["image"].split("/")[-1].split(":")[0] for r in rows) == ["billing", "front"]
+    assert len(fake_engine.read_text().splitlines()) == 4                 # two builds, two pushes
+
+
+@needs_git
+def test_a_template_of_the_repository_replaces_the_generated_manifests(repo, tmp_path):
+    (repo / "deploy" / "templates").mkdir(parents=True)
+    (repo / "deploy" / "templates" / "deployment.service.yaml").write_text(
+        "name: {{ name }}\nimage: {{ image }}\nport: {{ port }}\ntoken: {{ token_var }}\nbilling: {{ address.billing }}\n{{ port.front }}\n")
+    (repo / "deploy" / "templates" / "notes.txt").write_text("{{ services }} at {{ commit12 }}\n")
+    git(repo, "add", "deploy")
+    git(repo, "commit", "-q", "-m", "templates")
+    specs, _ = two_services(repo)
+    specs[0].secrets = []
+    req = request(repo, "", services=specs, out=str(tmp_path / "o"), target="k8s", dry_run=True, template="deploy/templates")
+    res = service.build(req)
+    out = tmp_path / "o"
+    assert (out / "deployment.front.yaml").read_text() == (
+        f"name: front\nimage: motif-front:{res.plans[0].commit[:12]}\nport: 8000\ntoken: FRONT_MCP_TOKEN\n"
+        "billing: http://billing:8100/sse\n8000\n")
+    assert "front,billing at " in (out / "notes.txt").read_text()
+    assert not (out / "SECRETS.md").exists() and not (out / "networkpolicy.billing.yaml").exists()      # the target's own files are not mixed in
+    assert any("does not mention" in w for w in res.plans[0].warnings)
+
+
+@needs_git
+def test_a_template_is_checked(repo, tmp_path):
+    tdir = repo / "deploy" / "t"
+    tdir.mkdir(parents=True)
+    specs, _ = two_services(repo)
+    def attempt(text, folder="deploy/t"):
+        (tdir / "a.service.yaml").write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "t")
+        for s in specs:
+            s.run = make_run(repo)
+        return code_of(lambda: service.plan(request(repo, "", services=specs, target="k8s", template=folder)))
+    assert attempt("x: {{ nope }}\n")[0] == 2                                     # an unknown value
+    assert attempt("{{#each services}}x{{/each}}\n")[0] == 2                      # code is not a placeholder
+    assert attempt("ok: {{ name }}\n", folder="deploy/missing")[0] == 2
+    assert attempt("ok\n", folder="../x")[0] == 2
+    big = tdir / "big.yaml"
+    big.write_text("x" * (300 << 10))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "big")
+    for s in specs:
+        s.run = make_run(repo)
+    assert code_of(lambda: service.plan(request(repo, "", services=specs, target="k8s", template="deploy/t")))[0] == 6
+
+
+@needs_git
+def test_a_template_that_holds_a_secret_is_refused_without_repeating_it(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("SOME_API_KEY", "key-live-0123456789abcdef")
+    (repo / "t").mkdir()
+    (repo / "t" / "a.txt").write_text("token: key-live-0123456789abcdef\n")
+    git(repo, "add", "t")
+    git(repo, "commit", "-q", "-m", "t")
+    code, text = code_of(lambda: service.plan(request(repo, make_run(repo), template="t")))
+    assert code == 6 and "key-live" not in text
+
+
+@needs_git
+def test_the_command_line_reads_the_services_from_the_configuration(repo, tmp_path, capsys):
+    specs, run = two_services(repo)
+    (repo / "motif-ai.toml").write_text(f"""
+[deploy.services.front]
+path = "app.py"
+workflow = "make"
+calls = ["billing"]
+secrets = ["FRONT_SECRET_KEY"]
+[deploy.services.front.peers.billing]
+url = "https://billing.internal.example.com/sse"
+[deploy.services.billing]
+path = "billing.py"
+workflow = "make"
+port = 8100
+""")
+    common = ["--ref", "main", "--base-image", BASE, "--target", "compose", "--json"]
+    assert main(["deploy", "plan", "--all", "--run", run, *common]) == 0
+    data_ = json.loads(capsys.readouterr().out)["deploy"]
+    assert [s["name"] for s in data_["services"]] == ["front", "billing"]
+    assert data_["services"][0]["peers"]["billing"]["default"] is False
+    assert main(["deploy", "plan", "--service", "billing", "--run", f"billing={run}", *common]) == 0
+    assert [s["name"] for s in json.loads(capsys.readouterr().out)["deploy"]["services"]] == ["billing"]
+    assert main(["deploy", "plan", "--service", "nope", "--run", run, *common]) == 2
+    assert main(["deploy", "plan", "--all", "--run", run, "--env", "X", *common]) == 2
+    assert main(["deploy", "plan", "--run", run, *common]) == 2                          # nothing named
+    assert main(["deploy", "plan", "--all", "--run", f"ghost={run}", *common]) == 2
+    assert main(["deploy", "plan", "--all", *common]) == 2                               # no run for the services
+    capsys.readouterr()
+
+
+def test_the_services_table_is_checked_by_the_configuration(tmp_path):
+    from motif_ai.runtime.config import ConfigError, load_config
+    (tmp_path / "motif-ai.toml").write_text('[deploy.services.a]\npath = "a.py"\ncolour = "red"\n')
+    with pytest.raises(ConfigError):
+        load_config(str(tmp_path), env={})
+    (tmp_path / "motif-ai.toml").write_text('[deploy]\ntemplate = "deploy/t"\n[deploy.services.a]\npath = "a.py"\n')
+    cfg, _ = load_config(str(tmp_path), env={})
+    assert cfg.deploy_template == "deploy/t" and cfg.deploy_services["a"]["path"] == "a.py"
+
+
+# -- lock files ----------------------------------------------------------------------------------
+def fake_tool(tmp_path, monkeypatch, name, body, code=0):
+    bin_dir = tmp_path / "tools"
+    bin_dir.mkdir(exist_ok=True)
+    script = bin_dir / name
+    script.write_text(f"#!/bin/sh\n{body}\nexit {code}\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def lock_repo(repo, lock="uv.lock"):
+    git(repo, "rm", "-q", "requirements.txt")
+    (repo / lock).write_text("# a lock file\n")
+    git(repo, "add", lock)
+    git(repo, "commit", "-q", "-m", "lock")
+
+
+WRITE = 'out=""; while [ $# -gt 0 ]; do case "$1" in --output-file|--output) out="$2";; esac; shift; done; printf "%s\\n" "$CONTENT" > "$out"'
+
+
+@needs_git
+@pytest.mark.parametrize("lock,tool", [("uv.lock", "uv"), ("poetry.lock", "poetry")])
+def test_a_lock_file_is_exported_to_pinned_requirements(repo, tmp_path, monkeypatch, lock, tool):
+    lock_repo(repo, lock)
+    fake_tool(tmp_path, monkeypatch, tool, WRITE.replace("$CONTENT", "requests==2.31.0 \\\\\n    --hash=sha256:" + "a" * 64))
+    res = service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), dry_run=True))
+    assert any(f"exported from {lock} with {tool}" in w for w in res.plan.warnings)
+    assert res.plan.has_requirements and "requirements.txt" in (tmp_path / "o" / "context.txt").read_text()
+
+
+@needs_git
+def test_a_missing_or_failing_exporter_is_an_error_not_a_fallback(repo, tmp_path, monkeypatch):
+    lock_repo(repo)
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+    run = make_run(repo)
+    assert code_of(lambda: service.plan(request(repo, run, allow_unpinned=True)))[0] == 2
+    fake_tool(tmp_path, monkeypatch, "uv", "echo 'resolver exploded' >&2", code=3)
+    code, text = code_of(lambda: service.plan(request(repo, run)))
+    assert code == 1 and "resolver exploded" in text
+    fake_tool(tmp_path, monkeypatch, "uv", WRITE.replace("$CONTENT", "requests>=2"))
+    assert code_of(lambda: service.plan(request(repo, run)))[0] == 6                    # an export that is not pinned
+
+
+@needs_git
+def test_a_requirements_file_wins_over_a_lock_file(repo, tmp_path, monkeypatch):
+    (repo / "uv.lock").write_text("x\n")
+    git(repo, "add", "uv.lock")
+    git(repo, "commit", "-q", "-m", "both")
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")      # no uv: not needed
+    assert service.plan(request(repo, make_run(repo))).plan.has_requirements

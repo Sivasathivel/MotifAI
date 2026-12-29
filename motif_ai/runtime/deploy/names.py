@@ -101,3 +101,31 @@ def slug(text: str, fallback: str = "app") -> str:
     """A DNS label made from free text (a script's file name)."""
     out = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-")
     return out or fallback
+
+
+def check_peer_url(url: str) -> str:
+    """The address a service calls another at, when the developer sets it: ``https``, or ``http`` for a host inside the
+    platform (no dot, ``.svc``, ``.svc.cluster.local``); no user name, password, query or fragment (a token does not
+    belong in an address)."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise DeployError(2, f"{url!r} is not an address", "e.g. https://billing.internal.example.com/sse") from None
+    inside = bool(host) and ("." not in host or host.endswith((".svc", ".svc.cluster.local")))
+    if (not isinstance(url, str) or not host or parts.scheme not in ("http", "https") or parts.username or parts.password
+            or parts.query or parts.fragment or any(c.isspace() or ord(c) < 32 for c in url) or len(url) > 300):
+        raise DeployError(2, f"{url!r} is not an address a service may call", "https://HOST[:PORT]/PATH, no user name, password or query")
+    if parts.scheme == "http" and not inside:
+        raise DeployError(6, f"{url!r} sends the token over plain http outside the platform", "use https, or a service name inside the platform")
+    return url
+
+
+def check_dir_path(path: str, what: str = "folder") -> str:
+    """A folder of the repository, relative: no ``..``, no absolute path, no odd characters."""
+    parts = path.split("/") if isinstance(path, str) else []
+    if (not parts or path.startswith("/") or "\\" in path
+            or any(p in ("", ".", "..") or not _PATH_PART.fullmatch(p) for p in parts)):
+        raise DeployError(2, f"{path!r} is not a {what} inside the repository", "give it relative to the repository root, e.g. deploy/templates")
+    return path

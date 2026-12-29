@@ -1,8 +1,11 @@
-"""``plan`` and ``build``: the steps in order, each one refusing before the next one runs (MOTIF-DEPLOY-SPEC §5).
+"""``plan`` and ``build``: the steps in order, each one refusing before the next one runs (MOTIF-DEPLOY-SPEC §5, §9).
 
-``plan`` changes nothing: it extracts the commit into a private temporary directory, looks, and removes it.  ``build``
-writes ``--out``, then calls the container engine, then records the deployment in the store of the promoted run.  With
-``dry_run`` it writes the same files, except ``app/`` (a ``context.txt`` lists the files instead), and calls nothing."""
+``plan`` changes nothing: it extracts each commit into a private temporary directory, looks, and removes it.  ``build``
+writes ``--out``, then calls the container engine, then records a deployment per service in the store of its promoted run.
+With ``dry_run`` it writes the same files, except ``app/`` (a ``context.txt`` lists the files instead), and calls nothing.
+
+One service is the M10a layout (files directly in ``--out``).  Several services each get a folder ``--out/NAME/`` (Dockerfile,
+app, plan.json) and the files of the whole deployment (compose.yaml, manifests, chart) sit in ``--out``."""
 from __future__ import annotations
 
 import json
@@ -12,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from motif_ai import __version__
 from motif_ai.runtime import runstore
-from motif_ai.runtime.deploy import contract, deps, engine, names, settings, source, targets
+from motif_ai.runtime.deploy import contract, deps, engine, names, settings, source, targets, template
 from motif_ai.runtime.deploy.errors import DeployError
 from motif_ai.runtime.deploy.targets import Plan
 
@@ -20,11 +23,28 @@ PLAN_FILE = "plan.json"
 
 
 @dataclass
+class ServiceSpec:
+    """One service of a deployment (``[deploy.services.NAME]``)."""
+
+    name: str
+    path: str
+    workflow: str
+    run: str
+    ref: Optional[str] = None                   # default: the deployment's ref
+    port: int = targets.DEFAULT_PORT
+    env: List[str] = field(default_factory=list)
+    secrets: List[str] = field(default_factory=list)
+    calls: List[str] = field(default_factory=list)
+    peers: Dict[str, str] = field(default_factory=dict)     # callee -> address, when the developer sets it
+    image: Optional[str] = None
+
+
+@dataclass
 class Request:
     ref: str
-    run: str
-    path: str                                  # the script, relative to the repository root
-    workflow: str
+    run: str = ""
+    path: str = ""                             # the script, relative to the repository root (a single service)
+    workflow: str = ""
     repo: str = "."
     name: Optional[str] = None
     target: str = "local"
@@ -42,95 +62,190 @@ class Request:
     out: Optional[str] = None
     application: Optional[str] = None
     runtime: Optional[str] = None
+    services: List[ServiceSpec] = field(default_factory=list)     # several services; empty: the single one above
+    template: Optional[str] = None             # a folder of the repository (read from the commit)
     # the configuration, read by the caller
     configured_base_image: Optional[str] = None
     configured_registry: Optional[str] = None
+    configured_template: Optional[str] = None
     configured_allow_files: Tuple[str, ...] = ()
 
 
 @dataclass
 class Result:
-    plan: Plan
+    plans: List[Plan]
     out: Optional[str] = None
-    deploy_id: Optional[str] = None
+    deploy_ids: List[str] = field(default_factory=list)
     status: str = "planned"
     image_digest: Optional[str] = None
     notes: List[str] = field(default_factory=list)
 
+    @property
+    def plan(self) -> Plan:
+        return self.plans[0]
 
-def _validate(req: Request) -> Tuple[str, str]:
-    names.check_ref(req.ref)
-    names.check_attr(req.workflow)
-    names.check_app_path(req.path)
-    names.check_port(req.port)
-    for name in [*req.env, *req.secrets]:
-        names.check_env_name(name)
-    if req.name:
-        names.check_label(req.name, "--name")
-    if req.image:
-        names.check_image(req.image)
-    kind = targets.get_target(req.target, _blank()).name
-    name = req.name or names.slug(os.path.splitext(os.path.basename(req.path))[0])
-    return kind, names.check_label(name, "the service name")
+    @property
+    def deploy_id(self) -> Optional[str]:
+        return self.deploy_ids[0] if self.deploy_ids else None
+
+
+@dataclass
+class _Item:
+    spec: ServiceSpec
+    plan: Plan
+    ctx: "source.Context"
+    store: Any
 
 
 def _blank() -> Plan:
     return Plan("x", "x", "0" * 40, "x", "x.py", "x", 1, "x", "x", "0", False, False)
 
 
-def _prepare(req: Request, io: settings.Io, scratch: Optional[str]) -> Tuple[Plan, "source.Context", Any, Any]:
-    """The checks and the extraction.  Returns (plan, extracted context, open store, promotion); the caller closes the
-    store and removes the context."""
-    kind, name = _validate(req)
-    root = source.repo_root(req.repo)
-    commit = source.resolve(root, req.ref)
+def _specs(req: Request) -> List[ServiceSpec]:
+    if req.services:
+        return list(req.services)
+    name = req.name or names.slug(os.path.splitext(os.path.basename(req.path or "app.py"))[0])
+    return [ServiceSpec(name=name, path=req.path, workflow=req.workflow, run=req.run, port=req.port, env=list(req.env),
+                        secrets=list(req.secrets), image=req.image)]
+
+
+def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
+    names.check_ref(req.ref)
+    kind = targets.get_target(req.target, _blank()).name
+    if req.template:
+        names.check_dir_path(req.template, "template folder")
+    specs = _specs(req)
+    if len({s.name for s in specs}) != len(specs):
+        raise DeployError(2, "two services have the same name")
+    if len(specs) > 1 and kind == "local":
+        raise DeployError(2, "several services need a target that links them", "--target compose, k8s or helm")
+    for s in specs:
+        names.check_label(s.name, "the service name")
+        names.check_attr(s.workflow)
+        names.check_app_path(s.path)
+        names.check_port(s.port)
+        if not s.run:
+            raise DeployError(2, f"service {s.name!r} has no promoted run", "--run RUN, or --run NAME=RUN for each service")
+        if s.ref:
+            names.check_ref(s.ref)
+        if s.image:
+            names.check_image(s.image)
+        for var in [*s.env, *s.secrets]:
+            names.check_env_name(var)
+            if var in targets.RESERVED_ENV or var.startswith("MOTIF_PEER_"):
+                raise DeployError(2, f"{var} is set by the tool in every service", "choose another name")
+        for callee in s.calls:
+            if callee == s.name or callee not in {t.name for t in specs}:
+                raise DeployError(2, f"service {s.name!r} calls {callee!r}, which is not another service of this deployment")
+        for callee, url in s.peers.items():
+            if callee not in s.calls:
+                raise DeployError(2, f"service {s.name!r} sets an address for {callee!r} but does not call it", "add it to calls")
+            names.check_peer_url(url)
+    return kind, specs
+
+
+def _link(plans: List[Plan], specs: List[ServiceSpec]) -> None:
+    """Fill the links: each caller gets the address and the token variable of each callee; each callee its callers."""
+    by_name = {p.name: p for p in plans}
+    for plan, spec in zip(plans, specs):
+        plan.multi = len(plans) > 1
+    for plan, spec in zip(plans, specs):
+        plan.calls = list(dict.fromkeys(spec.calls))
+        for callee in plan.calls:
+            other = by_name[callee]
+            url = spec.peers.get(callee)
+            plan.peers[callee] = {"url": url or f"http://{callee}:{other.port}/sse", "port": other.port,
+                                  "token_var": other.token_var, "default": url is None}
+            other.callers.append(plan.name)
+
+
+def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dependencies, List[str]]:
+    directory = ctx.directory
+    exported = deps.export_lock(directory)
+    if exported:
+        ctx.add(deps.REQUIREMENTS)
+    path = os.path.join(directory, deps.REQUIREMENTS)
+    text = None
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(1 << 20)
+    found = deps.read(text)
+    return found, ([exported] if exported else []) + deps.require(found, allow_unpinned)
+
+
+def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, scratch: Optional[str], root: str,
+                 choices: Dict[str, str], count: int) -> _Item:
+    ref = spec.ref or req.ref
+    commit = source.resolve(root, ref)
     try:
-        store, row = runstore.find_run(req.run, req.application)
+        store, row = runstore.find_run(spec.run, req.application)
     except (runstore.RunNotFound, runstore.AmbiguousRun) as exc:
         raise DeployError(2, str(exc), "motif-ai runs list shows the runs") from None
     try:
         promotion = contract.check(row, commit, root, __version__, req.allow_dirty_run)
         entries = source.tree(root, commit)
-        if req.path not in {e.path for e in entries}:
-            raise DeployError(2, f"{req.path} is not a file of {commit[:12]}", "commit the script, or name the right path")
+        if spec.path not in {e.path for e in entries}:
+            raise DeployError(2, f"{spec.path} is not a file of {commit[:12]}", "commit the script, or name the right path")
         allowed = [*req.configured_allow_files, *req.allow_files]
         source.scan_names(entries, allowed)
-        secrets = source.environment_secrets(req.secrets)
-        ctx = source.extract(root, commit, entries, parent=scratch, allowed=allowed, secrets=secrets)
+        ctx = source.extract(root, commit, entries, parent=scratch, allowed=allowed,
+                             secrets=source.environment_secrets([*spec.secrets]))
     except BaseException:
         store.close()
         raise
     try:
-        req_path = os.path.join(ctx.directory, deps.REQUIREMENTS)
-        text = None
-        if os.path.isfile(req_path):
-            with open(req_path, "r", encoding="utf-8", errors="replace") as handle:
-                text = handle.read(1 << 20)
-        dependencies = deps.read(text)
-        warnings = list(promotion.warnings) + deps.require(dependencies, req.allow_unpinned)
-        base = settings.resolve("base_image", req.base_image, req.configured_base_image, names.check_base_image,
-                                "base image (NAME@sha256:DIGEST, the one your organisation builds on):", root, io)
-        image = req.image
-        registry = None
+        dependencies, dep_warnings = _dependencies(ctx, req.allow_unpinned)
+        if "base" not in choices:
+            choices["base"] = settings.resolve("base_image", req.base_image, req.configured_base_image, names.check_base_image,
+                                               "base image (NAME@sha256:DIGEST, the one your organisation builds on):", root, io)
+        image = spec.image
         if not image:
-            if req.push or req.registry or req.configured_registry:
-                registry = settings.resolve("registry", req.registry, req.configured_registry, names.check_registry,
-                                            "registry prefix to push to (e.g. registry.example.com/team):", root, io)
-            image = names.check_image(f"{registry}/{name}:{commit[:12]}" if registry else f"motif-{name}:{commit[:12]}")
+            wants_registry = req.push or req.registry or req.configured_registry
+            if wants_registry and "registry" not in choices:
+                choices["registry"] = settings.resolve("registry", req.registry, req.configured_registry, names.check_registry,
+                                                       "registry prefix to push to (e.g. registry.example.com/team):", root, io)
+            registry = choices.get("registry")
+            image = names.check_image(f"{registry}/{spec.name}:{commit[:12]}" if registry else f"motif-{spec.name}:{commit[:12]}")
         elif req.push and "/" not in image.split(":")[0]:
-            raise DeployError(2, f"--push needs an image name with a registry, not {image!r}",
-                              "e.g. registry.example.com/team/app:tag")
-        plan = Plan(name=name, ref=req.ref, commit=commit, run_id=promotion.run_id, app=req.path, workflow=req.workflow,
-                    port=req.port, base_image=base, image=image, sdk=__version__,
+            raise DeployError(2, f"--push needs an image name with a registry, not {image!r}", "e.g. registry.example.com/team/app:tag")
+        plan = Plan(name=spec.name, ref=ref, commit=commit, run_id=promotion.run_id, app=spec.path, workflow=spec.workflow,
+                    port=spec.port, base_image=choices["base"], image=image, sdk=__version__,
                     install_sdk=not dependencies.pins("motif-ai"), has_requirements=dependencies.present,
-                    env=list(dict.fromkeys(req.env)), secrets=list(dict.fromkeys(req.secrets)),
-                    dirty_run=promotion.dirty, target=kind, warnings=warnings, context_hash=ctx.context_hash,
-                    files=len(ctx.files), total_bytes=ctx.total_bytes, runtime=engine.find(req.runtime))
-        return plan, ctx, store, promotion
+                    env=list(dict.fromkeys(spec.env)), secrets=list(dict.fromkeys(spec.secrets)),
+                    dirty_run=promotion.dirty, target=kind, warnings=[*promotion.warnings, *dep_warnings],
+                    context_hash=ctx.context_hash, files=len(ctx.files), total_bytes=ctx.total_bytes,
+                    runtime=engine.find(req.runtime))
+        return _Item(spec, plan, ctx, store)
     except BaseException:
         store.close()
         source.remove_tree(ctx.directory)
         raise
+
+
+def _prepare(req: Request, io: settings.Io, scratch: Optional[str]) -> Tuple[List[_Item], Optional[List[Tuple[str, str]]]]:
+    """All the checks and the extractions.  Returns the services and the developer's template files (None: none).  The
+    caller closes the stores and removes the contexts (:func:`_release`)."""
+    kind, specs = _validate(req)
+    root = source.repo_root(req.repo)
+    choices: Dict[str, str] = {}
+    items: List[_Item] = []
+    try:
+        for spec in specs:
+            items.append(_prepare_one(req, spec, kind, io, scratch, root, choices, len(specs)))
+        _link([i.plan for i in items], specs)
+        folder = req.template or req.configured_template
+        files = template.load(items[0].ctx.directory, folder) if folder else None
+        return items, files
+    except BaseException:
+        _release(items)
+        raise
+
+
+def _release(items: List[_Item]) -> None:
+    for item in items:
+        item.store.close()
+        if os.path.isdir(item.ctx.directory):
+            source.remove_tree(item.ctx.directory)
 
 
 def _assert_clean(texts: Dict[str, str]) -> None:
@@ -143,29 +258,53 @@ def _assert_clean(texts: Dict[str, str]) -> None:
                               "this is a bug of the tool: do not use the output")
 
 
+def _group(plans: List[Plan], files: Optional[List[Tuple[str, str]]], warnings: List[str]) -> Dict[str, str]:
+    """The files of the whole deployment: the developer's template, or what the target writes."""
+    if files is not None:
+        rendered = template.render(files, plans)
+        gaps = template.hardening_gaps(rendered)
+        if gaps:
+            warnings.append("the template does not mention " + ", ".join(gaps) + ": check them, the tool cannot")
+        return rendered
+    return type(targets.get_target(plans[0].target, plans[0])).group_files(plans)
+
+
 def plan(req: Request, io: Optional[settings.Io] = None) -> Result:
     """Everything a build would do, checked; nothing is written and no engine is called."""
-    plan_, ctx, store, _ = _prepare(req, io or settings.Io(), None)
+    items, files = _prepare(req, io or settings.Io(), None)
     try:
-        files = targets.get_target(plan_.target, plan_).files()
-        _assert_clean({**files, PLAN_FILE: json.dumps(plan_.as_dict())})
-        res = Result(plan_)
-        res.notes = sorted(files)
+        plans = [i.plan for i in items]
+        warnings: List[str] = []
+        names_: List[str] = []
+        texts: Dict[str, str] = {}
+        for p in plans:
+            per = targets.get_target(p.target, p).files()
+            texts.update({f"{p.name}/{k}": v for k, v in per.items()})
+            names_ += sorted(per)
+        group = _group(plans, files, warnings)
+        texts.update(group)
+        texts[PLAN_FILE] = json.dumps([p.as_dict() for p in plans])
+        _assert_clean(texts)
+        for p in plans:
+            p.warnings.extend(warnings)
+        res = Result(plans)
+        res.notes = sorted(set(names_) | set(group))
         return res
     finally:
-        store.close()
-        source.remove_tree(ctx.directory)
+        _release(items)
 
 
 def _write(directory: str, name: str, text: str) -> None:
     path = os.path.join(directory, name)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700 if name.endswith(".sh") else 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
 
 
-def _out_dir(req: Request, plan_: Plan) -> str:
-    out = os.path.abspath(req.out or f"motif-deploy-{plan_.name}-{plan_.commit[:12]}")
+def _out_dir(req: Request, plans: List[Plan]) -> str:
+    stem = plans[0].name if len(plans) == 1 else "deployment"
+    out = os.path.abspath(req.out or f"motif-deploy-{stem}-{plans[0].commit[:12]}")
     if os.path.exists(out):
         if not os.path.isdir(out) or os.listdir(out):
             raise DeployError(2, f"{out} exists and is not empty", "give --out a new folder")
@@ -173,43 +312,72 @@ def _out_dir(req: Request, plan_: Plan) -> str:
 
 
 def build(req: Request, io: Optional[settings.Io] = None) -> Result:
-    """Write the context and the files of the target to ``--out``, then build (and push) the image."""
+    """Write the context and the files of the target to ``--out``, then build (and push) the images."""
     io = io or settings.Io()
     out_parent = os.path.dirname(os.path.abspath(req.out)) if req.out else os.getcwd()
     if not os.path.isdir(out_parent):
         raise DeployError(2, f"{out_parent} is not a folder", "create it, or give --out inside an existing folder")
-    plan_, ctx, store, _ = _prepare(req, io, out_parent)
+    items, tfiles = _prepare(req, io, out_parent)
     try:
-        files = targets.get_target(plan_.target, plan_).files()
-        listing = "".join(f"{p}\t{s}\t{h}\n" for p, s, h in ctx.files)
-        _assert_clean({**files, PLAN_FILE: json.dumps(plan_.as_dict()), "context.txt": listing})
-        out = _out_dir(req, plan_)
+        plans = [i.plan for i in items]
+        multi = len(plans) > 1
+        warnings: List[str] = []
+        per_service: List[Dict[str, str]] = [targets.get_target(p.target, p).files() for p in plans]
+        group = _group(plans, tfiles, warnings)
+        for p in plans:
+            p.warnings.extend(warnings)
+        listings = ["".join(f"{path}\t{size}\t{digest}\n" for path, size, digest in i.ctx.files) for i in items]
+        texts: Dict[str, str] = dict(group)
+        for p, files, listing in zip(plans, per_service, listings):
+            texts.update({f"{p.name}/{k}": v for k, v in files.items()})
+            texts[f"{p.name}/context.txt"] = listing
+            texts[f"{p.name}/{PLAN_FILE}"] = json.dumps(p.as_dict())
+        _assert_clean(texts)
+        out = _out_dir(req, plans)
         os.makedirs(out, mode=0o700, exist_ok=True)
-        for name, text in files.items():
-            _write(out, name, text)
-        _write(out, PLAN_FILE, json.dumps(plan_.as_dict(), indent=2, sort_keys=True) + "\n")
-        res = Result(plan_, out=out)
+        res = Result(plans, out=out)
+        folders = [os.path.join(out, p.name) if multi else out for p in plans]
+        for item, files, listing, folder in zip(items, per_service, listings, folders):
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            for name, text in files.items():
+                _write(folder, name, text)
+            _write(folder, PLAN_FILE, json.dumps(item.plan.as_dict(), indent=2, sort_keys=True) + "\n")
+            if req.dry_run:
+                _write(folder, "context.txt", listing)
+        if multi:
+            _write(out, PLAN_FILE, json.dumps({"services": [p.as_dict() for p in plans]}, indent=2, sort_keys=True) + "\n")
         if req.dry_run:
-            _write(out, "context.txt", listing)
-            source.remove_tree(ctx.directory)
+            for name, text in group.items():
+                _write(out, name, text)
             res.status = "dry-run"
             return res
-        os.rename(ctx.directory, os.path.join(out, "app"))
-        os.chmod(os.path.join(out, "app"), 0o755)
-        if not plan_.runtime:
+        for item, folder in zip(items, folders):
+            os.rename(item.ctx.directory, os.path.join(folder, "app"))
+            os.chmod(os.path.join(folder, "app"), 0o755)
+        if not plans[0].runtime:
+            for name, text in group.items():
+                _write(out, name, text)
             res.notes.append("neither docker nor podman is on PATH: the folder is ready, build it where one is")
             return res
-        engine.build(plan_.runtime, out, plan_.image)
+        for plan_, folder in zip(plans, folders):
+            engine.build(plan_.runtime, folder, plan_.image)
         res.status = "built"
         if req.push:
-            res.image_digest = engine.push(plan_.runtime, plan_.image)
+            for plan_ in plans:
+                plan_.image_digest = engine.push(plan_.runtime, plan_.image)
             res.status = "pushed"
-        res.deploy_id = store.add_deployment({
-            "ref": plan_.ref, "commit": plan_.commit, "run_id": plan_.run_id, "target": plan_.target,
-            "workflow": plan_.workflow, "image": plan_.image, "image_digest": res.image_digest,
-            "base_image": plan_.base_image, "plan": plan_.as_dict(), "status": res.status, "note": None})
+            res.image_digest = plans[0].image_digest
+        if any(p.image_digest for p in plans):                # the manifests name the images by what was pushed
+            group = _group(plans, tfiles, [])
+            _assert_clean(group)
+        for name, text in group.items():
+            _write(out, name, text)
+        for item in items:
+            p = item.plan
+            res.deploy_ids.append(item.store.add_deployment({
+                "ref": p.ref, "commit": p.commit, "run_id": p.run_id, "target": p.target, "workflow": p.workflow,
+                "image": p.image, "image_digest": p.image_digest, "base_image": p.base_image, "plan": p.as_dict(),
+                "status": res.status, "note": "template" if tfiles is not None else None}))
         return res
     finally:
-        store.close()
-        if os.path.isdir(ctx.directory):
-            source.remove_tree(ctx.directory)
+        _release(items)
