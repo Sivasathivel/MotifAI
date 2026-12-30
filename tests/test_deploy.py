@@ -778,6 +778,115 @@ def test_a_requirements_file_wins_over_a_lock_file(repo, tmp_path, monkeypatch):
     assert service.plan(request(repo, make_run(repo))).plan.has_requirements
 
 
+# -- template sections and more lock files (M10b-2) ----------------------------------------------
+def fill(text, **values):
+    from motif_ai.runtime.deploy import template
+    return template._fill(text, values, "t")
+
+
+def test_a_section_repeats_for_a_list_shows_once_for_a_flag_and_the_inverse_shows_when_empty():
+    assert fill("a\n{{#l}}\n- {{n}} of {{who}}\n{{/l}}\nb\n", l=[{"n": "1"}, {"n": "2"}], who="x") == "a\n- 1 of x\n- 2 of x\nb\n"
+    assert fill("{{#f}}yes{{/f}}{{^f}}no{{/f}}", f=True) == "yes" and fill("{{#f}}yes{{/f}}{{^f}}no{{/f}}", f=False) == "no"
+    assert fill("{{#t}}[{{t}}]{{/t}}{{^t}}none{{/t}}", t="") == "none" and fill("{{#t}}[{{t}}]{{/t}}", t="x") == "[x]"
+    assert fill("{{#l}}x{{/l}}{{^l}}empty{{/l}}", l=[]) == "empty"
+    assert fill("{{! note }}\nx\n  {{! c }}  \ny") == "x\ny"                              # a comment alone on its line leaves no line
+    assert fill("{{#o}}{{#i}}{{a}}{{/i}}{{/o}}", o=[{"i": [{"a": "1"}, {"a": "2"}]}]) == "12"   # an item's list, nested
+
+
+def test_a_section_is_checked():
+    for text, match in (("{{#nope}}x{{/nope}}", "not a value"), ("{{#f}}x", "not closed"), ("x{{/f}}", "not open"),
+                        ("{{#f}}x{{/g}}", "not open"), ("{{& f}}", "not a placeholder"),
+                        ("{{> part}}", "not a placeholder"), ("{{ f | upper }}", "not a placeholder"),
+                        ("{{ l }}", "list or a flag"), ("{{ flag }}", "list or a flag"), ("{{ a.b }}", "not a value")):
+        with pytest.raises(DeployError, match=match):
+            fill(text, f="x", l=[{"n": "1"}], flag=True)
+
+
+def test_a_template_cannot_run_away():
+    deep = "{{#l}}" * 5 + "x" + "{{/l}}" * 5
+    with pytest.raises(DeployError, match="nest more than 4"):
+        fill(deep, l=[{"l": [{}]}])
+    ok = "{{#l}}" * 4 + "x" + "{{/l}}" * 4
+    assert fill(ok, l=[{"l": [{"l": [{"l": [{}]}]}]}]) == "x"
+    wide = [{"l": [{"l": [{"l": [{}] * 60}] * 60}] * 60}] * 60              # 60 ** 4 loops: stopped by the step limit
+    with pytest.raises(DeployError) as stopped:
+        fill("{{#l}}{{#l}}{{#l}}{{#l}}{{/l}}{{/l}}{{/l}}{{/l}}", l=wide)
+    assert stopped.value.code == 6
+    with pytest.raises(DeployError, match="KiB of output") as big:
+        fill("{{#l}}" + "y" * 5000 + "{{/l}}", l=[{}] * 300)
+    assert big.value.code == 6
+
+
+def test_a_value_that_looks_like_a_tag_is_text_and_never_read_again():
+    assert fill("{{ v }}", v="{{#f}}x{{/f}} {{ other }}") == "{{#f}}x{{/f}} {{ other }}"
+
+
+@needs_git
+def test_a_template_lists_the_peers_the_secrets_and_the_services(repo, tmp_path):
+    (repo / "deploy" / "t").mkdir(parents=True)
+    (repo / "deploy" / "t" / "env.service.txt").write_text(
+        "{{name}}\n{{#has_peers}}\ncalls:\n{{#peers}}\n  - {{callee}} {{url_env}} {{token_env}} {{url}}\n{{/peers}}\n{{/has_peers}}\n"
+        "{{^has_peers}}\nno calls\n{{/has_peers}}\n{{#secrets}}\nsecret {{name}}\n{{/secrets}}\n{{#called}}\ncalled by {{#callers}}{{name}} {{/callers}}\n{{/called}}\n")
+    (repo / "deploy" / "t" / "all.txt").write_text("{{#service_list}}\n{{name}} {{port}} {{address}}\n{{/service_list}}\n")
+    git(repo, "add", "deploy")
+    git(repo, "commit", "-q", "-m", "templates")
+    specs, _ = two_services(repo)
+    res = service.build(request(repo, "", services=specs, out=str(tmp_path / "o"), target="k8s", dry_run=True, template="deploy/t"))
+    out = tmp_path / "o"
+    front = (out / "env.front.txt").read_text()
+    assert front.startswith("front\ncalls:\n  - billing MOTIF_PEER_BILLING_URL MOTIF_PEER_BILLING_TOKEN http")
+    assert "secret FRONT_SECRET_KEY" in front and "called by" not in front
+    billing = (out / "env.billing.txt").read_text()
+    assert "no calls" in billing and "called by front" in billing
+    assert (out / "all.txt").read_text() == "front 8000 http://front:8000/sse\nbilling 8100 http://billing:8100/sse\n"
+    assert res.plans
+
+
+@needs_git
+@pytest.mark.parametrize("lock,tool,mark", [("pdm.lock", "pdm", "export"), ("Pipfile.lock", "pipenv", "requirements")])
+def test_pdm_and_pipenv_locks_are_exported_from_what_the_tool_prints(repo, tmp_path, monkeypatch, lock, tool, mark):
+    lock_repo(repo, lock)
+    fake_tool(tmp_path, monkeypatch, tool, f'[ "$1" = "{mark}" ] || exit 9\necho "requests==2.31.0"\necho "    --hash=sha256:{"b" * 64}"')
+    res = service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), dry_run=True))
+    assert any(f"exported from {lock} with {tool}" in w for w in res.plan.warnings)
+    assert res.plan.has_requirements
+
+
+@needs_git
+def test_a_failing_printing_exporter_is_an_error_with_its_message(repo, tmp_path, monkeypatch):
+    lock_repo(repo, "Pipfile.lock")
+    fake_tool(tmp_path, monkeypatch, "pipenv", "echo 'lock is out of date' >&2", code=2)
+    code, text = code_of(lambda: service.plan(request(repo, make_run(repo))))
+    assert code == 1 and "lock is out of date" in text
+    fake_tool(tmp_path, monkeypatch, "pipenv", 'echo "requests>=2"')
+    assert code_of(lambda: service.plan(request(repo, make_run(repo))))[0] == 6          # not pinned: still refused
+
+
+@needs_git
+def test_with_several_lock_files_the_first_is_used_and_the_others_are_named(repo, tmp_path, monkeypatch):
+    lock_repo(repo, "uv.lock")
+    (repo / "pdm.lock").write_text("x\n")
+    git(repo, "add", "pdm.lock")
+    git(repo, "commit", "-q", "-m", "two locks")
+    fake_tool(tmp_path, monkeypatch, "uv", WRITE.replace("$CONTENT", "requests==2.31.0 \\\n    --hash=sha256:" + "a" * 64))
+    res = service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), dry_run=True))
+    note = [w for w in res.plan.warnings if "exported from uv.lock" in w][0]
+    assert "also found pdm.lock (not used" in note
+
+
+@needs_git
+def test_a_conda_environment_is_not_exported_and_the_way_out_is_said(repo, tmp_path):
+    git(repo, "rm", "-q", "requirements.txt")
+    (repo / "environment.yml").write_text("name: x\n")
+    git(repo, "add", "environment.yml")
+    git(repo, "commit", "-q", "-m", "conda")
+    run = make_run(repo)
+    code, text = code_of(lambda: service.plan(request(repo, run)))
+    assert code == 6 and "conda" in text and "pip freeze" in text
+    res = service.plan(request(repo, run, allow_unpinned=True))
+    assert any("conda" in w for w in res.plan.warnings)
+
+
 # -- sizing and the serverless targets (M10c) ----------------------------------------------------
 def add_ops(run_id, ops, app="deploy-test"):
     """CPU-using ops in a run: ``(started, ended, cpu_s)``."""

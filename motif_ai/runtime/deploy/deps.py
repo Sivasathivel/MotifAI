@@ -75,11 +75,16 @@ def read(text: Optional[str]) -> Dependencies:
 
 
 #: lock files the tool turns into a hashed requirements file when there is no requirements.txt (the file wins when both exist)
+#: ``(lock file, tool, arguments, prints the requirements to standard output)``; the first one found is used, in this order
 _EXPORTERS = (
     ("uv.lock", "uv", ["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--format", "requirements-txt",
-                       "--output-file", REQUIREMENTS]),
-    ("poetry.lock", "poetry", ["poetry", "export", "--format", "requirements.txt", "--output", REQUIREMENTS]),
+                       "--output-file", REQUIREMENTS], False),
+    ("poetry.lock", "poetry", ["poetry", "export", "--format", "requirements.txt", "--output", REQUIREMENTS], False),
+    ("pdm.lock", "pdm", ["pdm", "export", "--format", "requirements", "--prod"], True),
+    ("Pipfile.lock", "pipenv", ["pipenv", "requirements", "--hash"], True),
 )
+#: environments of conda: a different kind of package, not exported (see :func:`conda_note`)
+_CONDA = ("conda-lock.yml", "conda-lock.yaml", "environment.yml", "environment.yaml")
 
 
 def export_lock(directory: str) -> Optional[str]:
@@ -91,25 +96,40 @@ def export_lock(directory: str) -> Optional[str]:
     from motif_ai.runtime.deploy import engine
     if os.path.exists(os.path.join(directory, REQUIREMENTS)):
         return None
-    for lock, tool, args in _EXPORTERS:
-        if not os.path.isfile(os.path.join(directory, lock)):
-            continue
-        if not shutil.which(tool):
-            raise DeployError(2, f"the commit has {lock} but {tool} is not on PATH",
-                              f"install {tool}, or commit a pinned {REQUIREMENTS} (pip freeze)")
-        code, tail = engine.run_tool(args, directory)
-        if code != 0 or not os.path.isfile(os.path.join(directory, REQUIREMENTS)):
-            raise DeployError(1, f"{tool} could not export {lock} (exit {code}):\n  " + "\n  ".join(tail[-10:]))
-        return f"{REQUIREMENTS} was exported from {lock} with {tool}"
-    return None
+    found = [e for e in _EXPORTERS if os.path.isfile(os.path.join(directory, e[0]))]
+    if not found:
+        return None
+    lock, tool, args, prints = found[0]
+    if not shutil.which(tool):
+        raise DeployError(2, f"the commit has {lock} but {tool} is not on PATH",
+                          f"install {tool}, or commit a pinned {REQUIREMENTS} (pip freeze)")
+    target = os.path.join(directory, REQUIREMENTS)
+    code, tail = engine.run_tool(args, directory, stdout_to=target if prints else None)
+    if code != 0 or not os.path.isfile(target):
+        raise DeployError(1, f"{tool} could not export {lock} (exit {code}):\n  " + "\n  ".join(tail[-10:]))
+    sentence = f"{REQUIREMENTS} was exported from {lock} with {tool}"
+    if len(found) > 1:                                    # the order is fixed; what is not used is said, never hidden
+        sentence += "; also found " + ", ".join(e[0] for e in found[1:]) + " (not used: commit a " + REQUIREMENTS + " to choose)"
+    return sentence
 
 
-def require(deps: Dependencies, allow_unpinned: bool) -> List[str]:
-    """Warnings, or ``DeployError(6)`` when the dependencies are not pinned and the operator did not allow it."""
+def conda_note(directory: str) -> Optional[str]:
+    """A sentence when the commit describes a conda environment (which this tool does not turn into pip requirements)."""
+    import os
+    names = [n for n in _CONDA if os.path.isfile(os.path.join(directory, n))]
+    if not names:
+        return None
+    return (f"the commit has {', '.join(names)} (conda): a conda environment is not exported, because it installs conda "
+            f"packages and not the wheels this image installs; commit a pinned {REQUIREMENTS} (pip freeze, or pip-compile)")
+
+
+def require(deps: Dependencies, allow_unpinned: bool, note: Optional[str] = None) -> List[str]:
+    """Warnings, or ``DeployError(6)`` when the dependencies are not pinned and the operator did not allow it.  ``note`` is
+    a sentence about why (a conda environment): it is added to the hint, or to the warnings."""
     if deps.pinned and deps.present:
         return []
     if not allow_unpinned:
         shown = "; ".join(deps.problems[:3]) + ("; ..." if len(deps.problems) > 3 else "")
         raise DeployError(6, f"the dependencies are not pinned: {shown}",
-                          f"pin every requirement in {REQUIREMENTS} (pip freeze > {REQUIREMENTS}), or pass --allow-unpinned")
-    return ["the dependencies are not pinned: two builds of this commit can differ"]
+                          note or f"pin every requirement in {REQUIREMENTS} (pip freeze > {REQUIREMENTS}), or pass --allow-unpinned")
+    return ["the dependencies are not pinned: two builds of this commit can differ"] + ([note] if note else [])

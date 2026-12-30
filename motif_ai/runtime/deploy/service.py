@@ -225,7 +225,8 @@ def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dep
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             text = handle.read(1 << 20)
     found = deps.read(text)
-    return found, ([exported] if exported else []) + deps.require(found, allow_unpinned), text
+    note = None if exported or found.present else deps.conda_note(directory)
+    return found, ([exported] if exported else []) + deps.require(found, allow_unpinned, note), text
 
 
 def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, scratch: Optional[str], root: str,
