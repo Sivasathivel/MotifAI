@@ -177,6 +177,7 @@ class MemoryConfig:
     retrieval_mode: str = "sync"         # "sync": search before the call; "lagged": see below
     retrieval_limit: int = 3
     early_return: bool = True
+    turn_state_max_bytes: int = 256 * 1024   # the most the tool steps of one turn may keep for reasoning.context=all_turns
     block_wait_timeout: float = 15.0
     min_similarity: Optional[float] = 0.40
     protocol: StateProtocolConfig = field(default_factory=StateProtocolConfig)
@@ -372,13 +373,45 @@ class PreparedTurn:
         return None
 
 
-def _kept(reply: Any) -> Optional[Dict[str, Any]]:
+def _step_wire(steps: Any, cap: int) -> Optional[List[Dict[str, Any]]]:
+    """The steps of a turn's tool loop as they go back to the provider: the reasoning with the call it belongs to and the
+    call's result, in order (an API takes a reasoning item only with the item that follows it).  Text of calls and results
+    passes the application's redactor; the opaque reasoning does not.  ``None`` when no step has reasoning, or when the
+    steps are more than ``cap`` bytes: a partial record would be refused, so a turn keeps all of it or none."""
+    from motif_ai.core import guardrails
+    from motif_ai.core.llm import _tell, _wire
+    out: List[Dict[str, Any]] = []
+    for message in steps or ():
+        if message.role == "assistant" and not message.tool_calls:
+            continue
+        wired = _wire(message, True)
+        wired.pop("anchor", None)
+        if isinstance(wired.get("content"), str):
+            wired["content"] = guardrails.redacted(wired["content"])
+        for call in wired.get("tool_calls") or ():
+            call["function"]["arguments"] = guardrails.redacted(call["function"]["arguments"])
+        out.append(wired)
+    if not any(w.get("provider_state") for w in out):
+        return None
+    size = len(json.dumps(out, default=str))
+    if cap and size > cap:
+        _tell("llm.turn_state_dropped", {"bytes": size, "limit": cap, "steps": len(out)})
+        return None
+    return out
+
+
+def _kept(reply: Any, steps: Any = None, cap: int = 0) -> Optional[Dict[str, Any]]:
     """What the provider wants kept with a turn (see ``MessageRecord.provider``): the reply's opaque state
-    when the call asked for it to be carried (``meta["turn_state"]``), and the id of the reply when the
-    provider stored it (``meta["server_state"]``).  ``None`` for an ordinary reply."""
+    when the call asked for it to be carried (``meta["turn_state"]``), with the tool steps that came before it
+    (``{"final": [...], "steps": [...]}``; a conversation the provider stores itself keeps none), and the id of the reply
+    when the provider stored it (``meta["server_state"]``).  ``None`` for an ordinary reply."""
     meta = getattr(reply, "meta", None) or {}
     state = getattr(reply, "provider_state", None) if meta.get("turn_state") == "kept" else None
     response_id = meta.get("id") if meta.get("server_state") == "stored" else None
+    if state and steps and not response_id:
+        wired = _step_wire(steps, cap)
+        if wired:
+            state = {"final": state, "steps": wired}
     return {"state": state, "response_id": response_id} if state or response_id else None
 
 
@@ -401,11 +434,17 @@ def _assistant(text: str, kept: Optional[Dict[str, Any]]) -> Message:
     if not kept:
         return Message(role="assistant", content=text)
     meta: Dict[str, Any] = {}
-    if kept.get("state"):
+    state = kept.get("state")
+    if isinstance(state, dict):                                 # the tool steps of the turn came with it
+        meta["steps"] = state.get("steps") or None
+        state = state.get("final")
+    if state:
         meta["turn_state"] = "kept"
     if kept.get("response_id"):
         meta.update(id=kept["response_id"], server_state="stored")
-    return Message(role="assistant", content=text, provider_state=kept.get("state") or None, meta=meta)
+    if not meta.get("steps"):
+        meta.pop("steps", None)
+    return Message(role="assistant", content=text, provider_state=state or None, meta=meta)
 
 
 def _tool_key(name: str, arguments: Any) -> str:
@@ -1262,7 +1301,7 @@ class AgentMemory:
             # conversation history or get embedded.  (Journaled ones were stored as they happened.)
             role = "tool_call" if message.role == "assistant" else message.role
             records.append(record(role, message.content, tool_call_id=message.tool_call_id))
-        kept = _kept(response)
+        kept = _kept(response, transcript, self.config.turn_state_max_bytes)
         records.append(record("assistant", raw, call_id=call_id))
         records[-1].provider = kept
         self._commit([node], records)
@@ -1329,14 +1368,15 @@ class AgentMemory:
         return pending
 
     def complete_early(
-        self, pending: PendingTurn, raw: str, error: Optional[BaseException] = None, reply: Any = None
+        self, pending: PendingTurn, raw: str, error: Optional[BaseException] = None, reply: Any = None,
+        steps: Any = None
     ) -> StateNode:
         """The whole reply has arrived: store it and the model's own node.  ``reply`` is the whole reply, when
         there is one: what the provider wants kept with the turn is in it.  Never raises."""
         node = pending.node
         try:
             with cpu_permit(), self._foreground(), self._state_write:
-                node = self._complete(pending, raw, error, reply)
+                node = self._complete(pending, raw, error, reply, steps)
         except Exception:  # never leave a caller waiting
             logger.exception("Completing the state of agent %r failed", self.agent_id)
         finally:
@@ -1349,7 +1389,7 @@ class AgentMemory:
         return node
 
     def _complete(
-        self, pending: PendingTurn, raw: str, error: Optional[BaseException], reply: Any = None
+        self, pending: PendingTurn, raw: str, error: Optional[BaseException], reply: Any = None, steps: Any = None
     ) -> StateNode:
         node = pending.node
         prepared = pending.prepared
@@ -1381,7 +1421,7 @@ class AgentMemory:
         elif getattr(reply, "meta", None) and _evidence(reply, prepared.turn):
             node.evidence = _evidence(reply, prepared.turn)       # no usable block: the provisional node gets it
             nodes.append(node)
-        kept = _kept(reply) if error is None else None
+        kept = _kept(reply, steps, self.config.turn_state_max_bytes) if error is None else None
         record = MessageRecord(self.workflow_id, self.agent_id, prepared.conversation_id, prepared.turn,
                                "assistant", raw, call_id=pending.call_id)
         record.provider = kept

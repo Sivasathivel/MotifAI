@@ -115,6 +115,8 @@ def _wire(message: Message, keep_state: bool = False) -> Dict[str, Any]:
         # inside a tool loop, when the provider paused the turn and wants it back to carry on, or when the call
         # asked that the reasoning of its turns be kept (``turn_state``)
         sent["provider_state"] = message.provider_state
+    if mine and meta.get("turn_state") == "kept" and meta.get("steps"):
+        sent["steps"] = meta["steps"]                     # the tool steps of that turn, kept with it (``agent_memory``)
     if mine and message.role == "assistant" and meta.get("server_state") == "stored" and meta.get("id"):
         sent["anchor"] = meta["id"]                       # the reply the provider stored (``server_state=True``)
     if message.tool_calls:

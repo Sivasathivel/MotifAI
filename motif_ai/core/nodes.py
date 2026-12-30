@@ -798,6 +798,7 @@ class AgentNode(BaseNode):
         durable = self._durable()
         tools = tool_runtime.run_sync(self._tool_list())
         paused = 0
+        first = len(messages)                              # what the loop adds is the steps of the turn
         for step in range(10):
             if _policy.active():
                 _policy.gate_model(self.workflow, self.name)
@@ -814,7 +815,7 @@ class AgentNode(BaseNode):
                 continue
             if not isinstance(response, ToolCallMessage):
                 if final:
-                    yield FinalReply(response)
+                    yield FinalReply(response, steps=[m for m in messages[first:] if m.tool_calls or m.role == "tool"])
                 return
             if spoke[0]:                                   # what was said before the tools ran is not the reply
                 yield STEP_BREAK if steps else "\n\n"

@@ -149,6 +149,11 @@ def configure(entries: Optional[Sequence["_Guard"]] = None, prompts: Sequence[st
         _redact = redact or (lambda value: value)
 
 
+def redacted(value: Any) -> Any:
+    """``value`` through the application's redactor (what the launcher installed; unchanged when none)."""
+    return _redact(value)
+
+
 def global_prompts() -> List[str]:
     return list(_prompt_global)
 

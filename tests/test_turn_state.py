@@ -12,7 +12,7 @@ import pytest
 from motif_ai import (AgentNode, LLM, MaintenanceConfig, MemoryConfig, MemoryStore, MessageRecord, StreamFinished,
                       Workflow)
 from motif_ai.core.exceptions import LLMError
-from motif_ai.core.llm import Message
+from motif_ai.core.llm import Message, ToolCallRequest, ToolSchema
 from motif_ai.core.providers import OpenAIChat
 from test_providers import JSON, SSE, server  # noqa: F401  (the local-server fixture)
 from test_stream_tools import sse
@@ -270,3 +270,158 @@ def test_the_unsupported_notice_is_given_once_per_llm(server):
     finally:
         core._tell = original
     assert told == ["llm.server_state_unsupported"]
+
+
+# -- the steps of a tool loop (M8h-1b) -----------------------------------------------------------------
+
+LOOKUP = ToolSchema("lookup", "find a city", {"type": "object", "properties": {"city": {"type": "string"}}})
+
+
+def call_answer(rid, early=False, call_id="c1"):
+    """A reply that reasons and asks for the tool ``lookup``."""
+    body = {"id": rid, "model": "gpt-x", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 2},
+            "output": [{"type": "reasoning", "id": f"rs_{rid}", "summary": [], "encrypted_content": f"enc-{rid}"},
+                       {"type": "function_call", "call_id": call_id, "name": "lookup", "arguments": '{"city": "Oslo"}'}]}
+    if early:
+        return 200, SSE, sse({"type": "response.completed", "response": body}, named=True)
+    return 200, JSON, json.dumps(body).encode()
+
+
+def with_tool(wf):
+    agent = wf.agent_states["A"].agent
+    agent.toolset = [{"name": "box"}]
+
+    async def schemas():
+        return [LOOKUP]
+
+    async def invoke(name, arguments):
+        return "rain in " + arguments["city"]
+    agent.get_tool_schemas, agent.invoke_tool = schemas, invoke
+    agent._tool_owner = {"lookup": "box"}
+
+
+def tool_turn(server, early, final_text="one", n=1):
+    """The replies of a turn in which the model reasons, calls the tool, reasons again and answers."""
+    server["answers"] += [call_answer(f"a{n}", early, f"c{n}"), answer(final_text, f"b{n}", early=early)]
+
+
+def turn(wf, text, early):
+    """One turn: read as a stream (early return) or sent whole."""
+    if not early:
+        return wf.send("A", text)
+    gen = wf.stream("A", text)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as done:
+        return done.value
+
+
+def build_tools(server, tmp_path, early, **kw):
+    cfg = kw.pop("memory", {})
+    llm = LLM(endpoint=server["url"], model="gpt-x", provider="openai-responses", api_key="k", max_retries=0,
+              options=kw or ALL)
+    store = MemoryStore(str(tmp_path / "m.db"), require_vectors=False)
+    wf = Workflow("w", memory=MemoryConfig(store=store, resume=True, require_vectors=False,
+                                          maintenance=MaintenanceConfig(enabled=False), early_return=early, **cfg))
+    AgentNode(wf, "A", role="r", llm=llm)
+    with_tool(wf)
+    return wf, store
+
+
+def test_the_steps_of_a_tool_loop_go_back_whole_and_in_order(server, tmp_path, early):
+    tool_turn(server, early)
+    server["answers"].append(answer("two", "r2", early=early))
+    wf, _ = build_tools(server, tmp_path, early)
+    turn(wf, "q0", early)
+    turn(wf, "q1", early)
+    last = server["bodies"][-1]
+    sent = items(last)
+    kinds_sent = [i.get("type") or i.get("role") for i in sent]
+    start = kinds_sent.index("reasoning")
+    assert kinds_sent[start:start + 5] == ["reasoning", "function_call", "function_call_output", "reasoning", "assistant"]
+    assert [i.get("encrypted_content") for i in sent if i.get("type") == "reasoning"] == ["enc-a1", "enc-b1"]
+    assert [i["output"] for i in sent if i.get("type") == "function_call_output"] == ["rain in Oslo"]
+    wf.close_sync()
+
+
+def test_without_the_option_no_step_of_an_earlier_turn_goes_back(server, tmp_path, early):
+    tool_turn(server, early)
+    server["answers"].append(answer("two", "r2", early=early))
+    wf, _ = build_tools(server, tmp_path, early, reasoning={"context": "current_turn"})
+    turn(wf, "q0", early)
+    turn(wf, "q1", early)
+    text = json.dumps(items(server["bodies"][-1]))
+    assert "enc-a1" not in text and "function_call_output" not in text
+    wf.close_sync()
+
+
+def test_the_steps_come_back_after_a_restart(server, tmp_path, early):
+    tool_turn(server, early)
+    wf, store = build_tools(server, tmp_path, early)
+    turn(wf, "q0", early)
+    wf.close_sync()
+    store.close()
+    server["answers"].append(answer("two", "r2", early=early))
+    wf2, _ = build_tools(server, tmp_path, early)
+    turn(wf2, "q1", early)
+    text = json.dumps(items(server["bodies"][-1]))
+    assert "enc-a1" in text and "enc-b1" in text and "rain in Oslo" in text
+    wf2.close_sync()
+
+
+def test_a_turn_over_the_limit_keeps_none_of_its_steps_and_says_so(server, tmp_path, early, monkeypatch):
+    told = []
+    monkeypatch.setattr("motif_ai.core.llm._tell", lambda name, data: told.append((name, data)))
+    tool_turn(server, early)
+    server["answers"].append(answer("two", "r2", early=early))
+    wf, _ = build_tools(server, tmp_path, early, memory={"turn_state_max_bytes": 20})
+    turn(wf, "q0", early)
+    turn(wf, "q1", early)
+    text = json.dumps(items(server["bodies"][-1]))
+    assert "enc-a1" not in text and "enc-b1" in text and "function_call_output" not in text      # all or none
+    assert told and told[0][0] == "llm.turn_state_dropped" and told[0][1]["limit"] == 20
+    wf.close_sync()
+
+
+def test_a_conversation_the_provider_stores_keeps_no_steps_of_its_own(server, tmp_path, early):
+    tool_turn(server, early)
+    wf, store = build_tools(server, tmp_path, early, reasoning={"context": "all_turns"}, server_state=True)
+    turn(wf, "q0", early)
+    wf.close_sync()
+    store.close()
+    conn = apsw.Connection(str(tmp_path / "m.db"), flags=apsw.SQLITE_OPEN_READONLY)
+    state = conn.execute("SELECT state FROM turn_state").fetchall()
+    conn.close()
+    assert "rain in Oslo" not in json.dumps(state) and "steps" not in json.dumps(state)
+
+
+def test_text_of_the_steps_passes_the_redactor_and_the_reasoning_does_not(server, tmp_path, early):
+    from motif_ai.core import guardrails
+    tool_turn(server, early)
+    server["answers"].append(answer("two", "r2", early=early))
+    wf, _ = build_tools(server, tmp_path, early)
+    guardrails.configure(redact=lambda v: v.replace("Oslo", "[city]") if isinstance(v, str) else v)
+    try:
+        turn(wf, "q0", early)
+        turn(wf, "q1", early)
+    finally:
+        guardrails.configure()
+    text = json.dumps(items(server["bodies"][-1]))
+    assert "rain in [city]" in text and '\\"city\\": \\"[city]\\"' in text and "enc-a1" in text
+    wf.close_sync()
+
+
+def test_steps_are_for_the_provider_that_kept_them_only():
+    from motif_ai.core.llm import _wire
+    kept = Message("assistant", "one", provider_state=[{"type": "reasoning"}],
+                   meta={"turn_state": "kept", "steps": [{"role": "tool", "tool_call_id": "c", "content": "x"}]})
+    assert "steps" in _wire(kept, True) and "steps" not in _wire(kept, False)
+    other = Message("assistant", "one", provider_state=[{"type": "reasoning"}], meta={**kept.meta, "provider": "other"})
+    assert "steps" not in _wire(other, "openai-responses")
+
+
+def test_a_loop_with_no_reasoning_keeps_no_steps():
+    from motif_ai.core.agent_memory import _step_wire
+    plain = [Message("assistant", "", tool_calls=[ToolCallRequest("c", "lookup", {})]), Message("tool", "x", tool_call_id="c")]
+    assert _step_wire(plain, 1000) is None

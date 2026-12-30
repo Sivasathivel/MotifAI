@@ -45,6 +45,8 @@ def _items(messages: List[Dict[str, Any]], carry: bool = False) -> List[Dict[str
             out.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
                         "output": content if isinstance(content, str) else json.dumps(content)})
             continue
+        if carry and m.get("steps"):                         # the turn's own tool steps, whole and in order
+            out.extend(_items(m["steps"], True))
         if m.get("tool_calls") or carry:
             out.extend(m.get("provider_state") or [])       # reasoning items first, unchanged
         if content:

@@ -207,6 +207,7 @@ class FinalReply:
     the provider wants kept with the turn: ``provider_state``, ``meta``).  A reader takes it, it is not text."""
 
     message: Any
+    steps: Any = None                  # the messages of the tool loop that came before it (see ``agent_memory``)
 
 
 class StreamedReply:
@@ -240,6 +241,7 @@ class StreamedReply:
         self.raw = ""
         self.state_text = ""
         self.reply: Any = None                  # the whole reply, when the chunks end with a ``FinalReply``
+        self.steps: Any = None                  # and the tool loop's earlier steps
         self.error: Optional[BaseException] = None
         self.stop = threading.Event()
         self._callbacks_lock = threading.Lock()
@@ -285,6 +287,7 @@ class StreamedReply:
                     break
                 if isinstance(chunk, FinalReply):
                     self.reply = chunk.message
+                    self.steps = chunk.steps
                     continue
                 if chunk is STEP_BREAK:               # earlier text stays on the screen, not in the reply
                     if self._on_text is not None:
