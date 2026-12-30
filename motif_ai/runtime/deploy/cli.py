@@ -16,7 +16,7 @@ def add_parser(sub) -> None:
                                      "Nothing is deployed from uncommitted code; no secret is written to any file. Exit "
                                      "codes: 0 ok, 2 usage, 6 refused by policy, 7 the run does not match the ref, 1 failure.")
     dep.set_defaults(deploy_parser=dep)
-    dsub = dep.add_subparsers(dest="deploy_command", metavar="{plan,build,list,show}")
+    dsub = dep.add_subparsers(dest="deploy_command", metavar="{plan,build,list,show,verify}")
     for name, text in (("plan", "check everything a build would do; changes nothing"),
                        ("build", "write the build folder and build the image")):
         p = dsub.add_parser(name, help=text)
@@ -56,11 +56,20 @@ def add_parser(sub) -> None:
             p.add_argument("--out", metavar="DIR", help="the build folder (new; default motif-deploy-NAME-COMMIT)")
             p.add_argument("--dry-run", action="store_true", help="write the files, build nothing, record nothing")
             p.add_argument("--push", action="store_true", help="push the image; the tool never asks for a password")
+            p.add_argument("--sign", action="store_true", help="after the push, run your signer ([deploy] sign_command; default cosign)")
     lst = dsub.add_parser("list", help="deployments recorded, newest first")
     lst.add_argument("--app", metavar="APPLICATION_ID")
     lst.add_argument("--limit", type=int, default=20)
     lst.add_argument("--json", action="store_true")
+    ver = dsub.add_parser("verify", help="check the evidence of one deployment (SBOM, run, image label, signature)",
+                          description="Exit 0 all checks that could run are ok, 7 one failed, 6 a signature is required and not proven.")
+    ver.add_argument("deployment", metavar="ID", help="an id or a prefix of it")
+    ver.add_argument("--app", metavar="APPLICATION_ID")
+    ver.add_argument("--runtime", choices=("docker", "podman"))
+    ver.add_argument("--config", metavar="FILE")
+    ver.add_argument("--json", action="store_true")
     show = dsub.add_parser("show", help="one deployment")
+    show.add_argument("--sbom", action="store_true", help="print the SBOM (CycloneDX JSON) of the deployment")
     show.add_argument("deployment", metavar="ID", help="an id or a prefix of it")
     show.add_argument("--app", metavar="APPLICATION_ID")
     show.add_argument("--json", action="store_true")
@@ -77,7 +86,9 @@ def _request(ns, build: bool):   # noqa: C901
     common = dict(
         ref=ns.ref, repo=root, target=ns.target, base_image=ns.base_image, registry=ns.registry, allow_files=ns.allow_file,
         allow_dirty_run=ns.allow_dirty_run, allow_unpinned=ns.allow_unpinned, application=ns.app, runtime=ns.runtime,
-        dry_run=getattr(ns, "dry_run", False), push=getattr(ns, "push", False), out=getattr(ns, "out", None),
+        dry_run=getattr(ns, "dry_run", False), push=getattr(ns, "push", False), sign=getattr(ns, "sign", False),
+        configured_sign_command=cfg.deploy_sign_command, configured_sign_env=cfg.deploy_sign_env,
+        configured_require_signature=cfg.deploy_require_signature, out=getattr(ns, "out", None),
         template=ns.template,
         cloud={k: v for k in ("azure_location", "azure_environment_id", "azure_key_vault") if (v := getattr(ns, k, None))},
         configured_cloud={k: v for k in ("azure_location", "azure_environment_id", "azure_key_vault")
@@ -178,6 +189,8 @@ def run(ns) -> int:
                     print(f"note       {note}")
             return 0
         from motif_ai.runtime.runstore import open_all
+        if cmd == "verify":
+            return _verify(ns)
         rows: List[Dict[str, Any]] = []
         for store in open_all(ns.app):
             try:
@@ -195,11 +208,17 @@ def run(ns) -> int:
                 raise DeployError(2, f"no such deployment: {ns.deployment}", "motif-ai deploy list shows them")
             row = rows[0]
             row["plan"] = json.loads(row.pop("plan_json") or "{}")
+            if ns.sbom:
+                if not row.get("sbom_json"):
+                    raise DeployError(2, "this deployment has no SBOM (it was made before M10f)")
+                print(row["sbom_json"], end="")
+                return 0
+            row.pop("sbom_json", None)
             if ns.json:
                 _emit({"deployment": row})
                 return 0
             for key in ("deploy_id", "created_at", "status", "ref", "commit_id", "run_id", "target", "workflow", "image",
-                        "image_digest", "base_image"):
+                        "image_digest", "base_image", "sbom_sha256", "signed", "signature_ref"):
                 value = _fmt_time(row[key]) if key == "created_at" else row[key]
                 print(f"{key:12} {value if value is not None else '-'}")
             return 0
@@ -207,6 +226,7 @@ def run(ns) -> int:
         if ns.json:
             for r in rows:
                 r.pop("plan_json", None)
+                r.pop("sbom_json", None)
             _emit({"deployments": rows})
             return 0
         if not rows:
@@ -217,3 +237,40 @@ def run(ns) -> int:
         return 0
     except DeployError as exc:
         raise CliError(str(exc), exc.code) from None
+
+
+def _verify(ns) -> int:
+    from motif_ai.cli.commands import CliError, _emit
+    from motif_ai.runtime.config import ConfigError, load_config
+    from motif_ai.runtime.deploy import service
+    from motif_ai.runtime.runstore import open_all
+    try:
+        cfg, _ = load_config(os.getcwd(), config_file=ns.config)
+    except ConfigError as exc:
+        raise DeployError(2, str(exc)) from None
+    found = None
+    for store in open_all(ns.app):
+        row = store.deployment(ns.deployment)
+        if row:
+            found = (store, row)
+            break
+        store.close()
+    if not found:
+        raise DeployError(2, f"no such deployment: {ns.deployment}", "motif-ai deploy list shows them")
+    store, row = found
+    try:
+        require = cfg.deploy_require_signature == "on"
+        checks = service.verify(row, store, cfg.deploy_verify_command, cfg.deploy_sign_env, require, ns.runtime)
+    finally:
+        store.close()
+    failed = any(c["status"] == "fail" for c in checks)
+    unproven = require and not any(c["check"] == "signature" and c["status"] == "ok" for c in checks)
+    code = 7 if failed else 6 if unproven else 0
+    if ns.json:
+        _emit({"verify": {"deployment": row["deploy_id"], "checks": checks, "exit": code}})
+    else:
+        for c in checks:
+            print(f"{c['status'].upper():8} {c['check']:12} {c['detail']}")
+    if code and not ns.json:
+        raise CliError("the evidence does not match" if failed else "[deploy] require_signature is on and no signature was proven", code)
+    return code

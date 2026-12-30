@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS ops_by_agent ON ops(run_id, workflow_id, agent_id);
 CREATE TABLE IF NOT EXISTS deployments(
   deploy_id TEXT PRIMARY KEY, created_at REAL NOT NULL, ref TEXT, commit_id TEXT NOT NULL, run_id TEXT NOT NULL,
   target TEXT NOT NULL, workflow TEXT, image TEXT, image_digest TEXT, base_image TEXT, plan_json TEXT,
-  status TEXT NOT NULL, note TEXT);
+  status TEXT NOT NULL, note TEXT, sbom_sha256 TEXT, sbom_json TEXT, signed INTEGER NOT NULL DEFAULT 0, signature_ref TEXT);
 CREATE INDEX IF NOT EXISTS ops_by_node ON ops(run_id, workflow_id, node_id);
 CREATE INDEX IF NOT EXISTS prov_by_agent ON turn_provenance(run_id, workflow_id, agent_id);
 CREATE INDEX IF NOT EXISTS sio_by_node ON service_io(run_id, workflow_id, node_id);
@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS op_parents_by_op ON op_parents(run_id, op_id);
 """
 _RUN_TABLES = ("ops", "op_parents", "turn_provenance", "service_io", "events", "run_blobs",
                "run_messages", "op_annotations", "feedback", "eval_cases")
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 DEFER_S = 0.25             # the writer lets turns finish their CPU phase, for this long at most
 SLICE_JOBS = 16            # jobs built between two looks at whether a turn is in its CPU phase
 SHED_AT = 0.8              # payload is shed (text left out, ids kept) above this share of the queue
@@ -102,6 +102,8 @@ BLOB_PREFIX = "blob:sha256:"
 MEDIA_PREFIX = "media:sha256:"     # the bytes of a picture, a sound...: a file named by its hash, kept with the run
 _OPS_ADDED_COLUMNS = {"state_json": "TEXT", "cpu_time_s": "REAL", "cpu_basis": "TEXT"}
 _PROVENANCE_ADDED_COLUMNS = {"reply_text": "TEXT", "written_json": "TEXT"}
+_DEPLOYMENTS_ADDED_COLUMNS = {"sbom_sha256": "TEXT", "sbom_json": "TEXT", "signed": "INTEGER NOT NULL DEFAULT 0",
+                              "signature_ref": "TEXT"}
 _JOB = "\0job"
 _RUNS_ADDED_COLUMNS = {"exit_code": "INTEGER", "dropped": "INTEGER NOT NULL DEFAULT 0",
                        "error_json": "TEXT", "trace_id": "TEXT", "kind": "TEXT",
@@ -204,6 +206,10 @@ class RunStore:
                 for column, kind in _PROVENANCE_ADDED_COLUMNS.items():
                     if column not in have_prov:
                         conn.execute(f"ALTER TABLE turn_provenance ADD COLUMN {column} {kind}")
+                have_dep = {row[1] for row in conn.execute("PRAGMA table_info(deployments)")}
+                for column, kind in _DEPLOYMENTS_ADDED_COLUMNS.items():
+                    if have_dep and column not in have_dep:                  # a schema 9 table
+                        conn.execute(f"ALTER TABLE deployments ADD COLUMN {column} {kind}")
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             try:
                 os.chmod(self.path, 0o600)
@@ -352,8 +358,8 @@ class RunStore:
 
     def add_deployment(self, record: Dict[str, Any]) -> str:
         """One deployment built from a promoted run (``motif-ai deploy build``).  The table is made here when the store
-        is older than schema 9.  ``record`` holds ref, commit, run_id, target, workflow, image, image_digest, base_image,
-        plan (a dict), status and note; no secret ever."""
+        is older than schema 9 (or lacks the columns of schema 10).  ``record`` holds ref, commit, run_id, target, workflow, image,
+        image_digest, base_image, plan (a dict), status, note, sbom_sha256, sbom_json, signed and signature_ref; no secret ever."""
         deploy_id = f"{time.time_ns():x}{os.urandom(3).hex()}"
 
         def go():
@@ -361,12 +367,19 @@ class RunStore:
                 for statement in _split(_DDL):
                     if "deployments" in statement:
                         self._conn.execute(statement)
+                have = {row[1] for row in self._conn.execute("PRAGMA table_info(deployments)")}
+                for column, kind in _DEPLOYMENTS_ADDED_COLUMNS.items():       # a table made by schema 9
+                    if column not in have:
+                        self._conn.execute(f"ALTER TABLE deployments ADD COLUMN {column} {kind}")
                 self._conn.execute(
                     "INSERT INTO deployments(deploy_id, created_at, ref, commit_id, run_id, target, workflow, image,"
-                    " image_digest, base_image, plan_json, status, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " image_digest, base_image, plan_json, status, note, sbom_sha256, sbom_json, signed, signature_ref)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (deploy_id, time.time(), record.get("ref"), record["commit"], record["run_id"], record["target"],
                      record.get("workflow"), record.get("image"), record.get("image_digest"), record.get("base_image"),
-                     json.dumps(record.get("plan") or {}, default=str), record["status"], record.get("note")))
+                     json.dumps(record.get("plan") or {}, default=str), record["status"], record.get("note"),
+                     record.get("sbom_sha256"), record.get("sbom_json"), 1 if record.get("signed") else 0,
+                     record.get("signature_ref")))
         self._guard("deployment", go)
         return deploy_id
 

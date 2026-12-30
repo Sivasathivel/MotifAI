@@ -88,6 +88,10 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "deploy.registry": ("str", None, "MOTIF_AI_DEPLOY_REGISTRY"),
     "deploy.allow_files": ("strs", None, None),
     "deploy.template": ("str", None, "MOTIF_AI_DEPLOY_TEMPLATE"),
+    "deploy.sign_command": ("strs", None, None),
+    "deploy.sign_env": ("strs", None, None),
+    "deploy.verify_command": ("strs", None, None),
+    "deploy.require_signature": ("enum", ("on", "off"), "MOTIF_AI_DEPLOY_REQUIRE_SIGNATURE"),
     "deploy.azure_location": ("str", None, "MOTIF_AI_DEPLOY_AZURE_LOCATION"),
     "deploy.azure_environment_id": ("str", None, "MOTIF_AI_DEPLOY_AZURE_ENVIRONMENT_ID"),
     "deploy.azure_key_vault": ("str", None, "MOTIF_AI_DEPLOY_AZURE_KEY_VAULT"),
@@ -159,6 +163,10 @@ class Config:
     deploy_azure_location: Optional[str] = None       # Container Apps: where the apps are made
     deploy_azure_environment_id: Optional[str] = None  # Container Apps: the managed environment's id
     deploy_azure_key_vault: Optional[str] = None      # Container Apps: the Key Vault holding the secrets
+    deploy_sign_command: Tuple[str, ...] = ()        # your signer as one argument list ({image}, {sbom}); empty: cosign
+    deploy_sign_env: Tuple[str, ...] = ()            # variables passed to the signer by name
+    deploy_verify_command: Tuple[str, ...] = ()      # your verifier as one argument list ({image})
+    deploy_require_signature: str = "off"            # on: a push without a successful signature is refused
     deploy_template: Optional[str] = None     # folder of the repository holding the user's deploy templates
     deploy_services: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)   # [deploy.services.NAME]: see deploy-spec §9
     deploy_allow_files: Tuple[str, ...] = ()  # file names/globs the deploy tool may ship although they look secret
@@ -239,7 +247,9 @@ class Config:
             "prices": {k: dict(v) for k, v in self.prices.items()},
             "llm": {"mcp_allowed_hosts": list(self.mcp_allowed_hosts)},
             "deploy": {"base_image": self.deploy_base_image, "registry": self.deploy_registry,
-                       "allow_files": list(self.deploy_allow_files), "template": self.deploy_template, "azure_location": self.deploy_azure_location,
+                       "allow_files": list(self.deploy_allow_files), "template": self.deploy_template, "sign_command": list(self.deploy_sign_command),
+                       "sign_env": list(self.deploy_sign_env), "verify_command": list(self.deploy_verify_command),
+                       "require_signature": self.deploy_require_signature, "azure_location": self.deploy_azure_location,
                        "azure_environment_id": self.deploy_azure_environment_id, "azure_key_vault": self.deploy_azure_key_vault,
                        "services": {k: dict(v) for k, v in self.deploy_services.items()}},
             "observability": {"capture": self.capture, "events": self.events,
@@ -277,7 +287,7 @@ _FIELD_OF_KEY = {
     "runtime.code_snapshot": "code_snapshot",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
+    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.sign_command": "deploy_sign_command", "deploy.sign_env": "deploy_sign_env", "deploy.verify_command": "deploy_verify_command", "deploy.require_signature": "deploy_require_signature", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",

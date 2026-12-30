@@ -2,6 +2,7 @@
 (MOTIF-DEPLOY-SPEC-001 §13).  Real temporary git repositories and a fake container engine on PATH."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -320,7 +321,7 @@ def test_a_dry_run_writes_the_files_but_not_the_app_and_calls_no_engine(repo, tm
     out = tmp_path / "dry"
     res = service.build(request(repo, make_run(repo), out=str(out), dry_run=True, target="compose"))
     assert res.status == "dry-run"
-    assert sorted(os.listdir(out)) == ["Dockerfile", "compose.yaml", "context.txt", "plan.json", "run.sh"]
+    assert sorted(os.listdir(out)) == ["Dockerfile", "compose.yaml", "context.txt", "plan.json", "run.sh", "sbom.cdx.json"]
     assert "app.py" in (out / "context.txt").read_text()
     assert not fake_engine.exists()
     store = runstore.RunStore(runstore.db_path_for("deploy-test"), create=False)
@@ -510,7 +511,7 @@ def test_services_get_a_folder_each_and_one_compose_file_that_links_them(repo, t
     res = service.build(req)
     out = tmp_path / "o"
     assert sorted(os.listdir(out)) == ["billing", "compose.yaml", "front", "plan.json"]
-    assert sorted(os.listdir(out / "front")) == ["Dockerfile", "context.txt", "plan.json"]
+    assert sorted(os.listdir(out / "front")) == ["Dockerfile", "context.txt", "plan.json", "sbom.cdx.json"]
     doc = yaml.safe_load((out / "compose.yaml").read_text())
     front, billing = doc["services"]["front"], doc["services"]["billing"]
     assert front["environment"]["MOTIF_PEER_BILLING_URL"] == "http://billing:8100/sse"
@@ -981,3 +982,212 @@ def test_the_command_line_takes_sizes_and_the_azure_settings(repo, tmp_path, cap
                  "--azure-key-vault", "https://v-vault1.vault.azure.net"]) == 0
     assert json.loads(capsys.readouterr().out)["deploy"]["cloud"]["azure_location"] == "westeurope"
     assert main([*base, "--target", "k8s", "--instances", "2"]) == 2
+
+
+# -- SBOM, signing, verify (M10f) ----------------------------------------------------------------
+HASHED = "requests==2.31.0 \\\n    --hash=sha256:" + "c" * 64 + " \\\n    --hash=sha256:" + "d" * 64 + "\nurllib3==2.0.7\n"
+
+
+def test_pins_are_read_with_their_hashes():
+    assert deps.parse_pins(HASHED) == [("requests", "2.31.0", ["c" * 64, "d" * 64]), ("urllib3", "2.0.7", [])]
+    assert deps.parse_pins("Some_Pkg[extra]==1.0 ; python_version>'3'\nloose>=1\n-e .\n") == [("some-pkg", "1.0", [])]
+    assert deps.parse_pins(None) == []
+
+
+@needs_git
+def test_the_sbom_lists_what_is_pinned_and_is_the_same_for_the_same_commit(repo, tmp_path):
+    (repo / "requirements.txt").write_text(HASHED)
+    git(repo, "commit", "-q", "-am", "hashes")
+    run = make_run(repo)
+    one = service.build(request(repo, run, out=str(tmp_path / "a"), dry_run=True))
+    two = service.build(request(repo, run, out=str(tmp_path / "b"), dry_run=True))
+    text = (tmp_path / "a" / "sbom.cdx.json").read_text()
+    assert text == (tmp_path / "b" / "sbom.cdx.json").read_text()                      # reproducible: time and serial come from the commit
+    doc = json.loads(text)
+    assert doc["bomFormat"] == "CycloneDX" and doc["specVersion"] == "1.5" and doc["serialNumber"].startswith("urn:uuid:")
+    by_ref = {c["bom-ref"]: c for c in doc["components"]}
+    assert by_ref["pkg:pypi/requests@2.31.0"]["hashes"] == [{"alg": "SHA-256", "content": "c" * 64}, {"alg": "SHA-256", "content": "d" * 64}]
+    assert by_ref["pkg:pypi/motif-ai@" + __version__]["version"] == __version__
+    base = by_ref["base-image"]
+    assert base["type"] == "container" and base["version"] == "sha256:" + "a" * 64 and base["purl"].startswith("pkg:oci/python@sha256%3A")
+    assert doc["metadata"]["component"]["version"] == one.plan.commit[:12]
+    assert doc["metadata"]["timestamp"].endswith("Z") and doc["metadata"]["timestamp"] == one.plan.commit_time
+    assert doc["dependencies"][0]["dependsOn"][-1] == "base-image"
+    assert one.plan.sbom_sha256 == two.plan.sbom_sha256 == hashlib.sha256(text.encode()).hexdigest()
+    docker = (tmp_path / "a" / "Dockerfile").read_text()
+    assert f'LABEL ai.motif.sbom="{one.plan.sbom_sha256}"' in docker
+    assert f'LABEL org.opencontainers.image.revision="{one.plan.commit}"' in docker
+    assert f'LABEL org.opencontainers.image.created="{one.plan.commit_time}"' in docker
+
+
+def cosign_tool(tmp_path, monkeypatch, code=0, name="cosign"):
+    log = tmp_path / f"{name}.log"
+    bin_dir = tmp_path / "signers"
+    bin_dir.mkdir(exist_ok=True)
+    script = bin_dir / name
+    script.write_text(f'#!/bin/sh\necho "$@ | pw=${{COSIGN_PASSWORD:-}} other=${{OTHER_SECRET_KEY:-}}" >> {log}\nexit {code}\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return log
+
+
+def stored(app="deploy-test"):
+    store = runstore.RunStore(runstore.db_path_for(app), create=False)
+    rows = store.deployments()
+    store.close()
+    return rows
+
+
+@needs_git
+def test_a_push_writes_the_commands_to_sign_and_signs_nothing_by_itself(repo, tmp_path, fake_engine):
+    res = service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), registry="registry.example.com/team", push=True))
+    text = (tmp_path / "o" / "SIGNING.md").read_text()
+    digest = "sha256:" + "b" * 64
+    assert f"cosign sign --yes registry.example.com/team/app@{digest}" in text
+    assert f"cosign attest --yes --type cyclonedx --predicate sbom.cdx.json registry.example.com/team/app@{digest}" in text
+    assert "cosign verify --certificate-identity" in text and "sign_command" in text
+    row = stored()[0]
+    assert row["signed"] == 0 and row["signature_ref"] is None and row["sbom_sha256"] == res.plan.sbom_sha256
+    assert json.loads(row["sbom_json"])["bomFormat"] == "CycloneDX"
+
+
+@needs_git
+def test_sign_runs_the_standard_commands_after_the_push_with_the_named_variables_only(repo, tmp_path, fake_engine, monkeypatch):
+    log = cosign_tool(tmp_path, monkeypatch)
+    monkeypatch.setenv("COSIGN_PASSWORD", "pw-value-123456")
+    monkeypatch.setenv("OTHER_SECRET_KEY", "other-value-123456")
+    res = service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), registry="registry.example.com/team", push=True, sign=True,
+                                configured_sign_env=("COSIGN_PASSWORD",)))
+    lines = log.read_text().splitlines()
+    assert lines[0].startswith("sign --yes registry.example.com/team/app@sha256:" + "b" * 64)
+    assert lines[1].startswith("attest --yes --type cyclonedx --predicate ") and lines[1].split("--predicate ")[1].split()[0].endswith("sbom.cdx.json")
+    assert "pw=pw-value-123456" in lines[0] and "other= " in lines[0] + " "                 # the named variable only
+    row = stored()[0]
+    assert row["signed"] == 1 and row["signature_ref"] == f"registry.example.com/team/app@sha256:{'b' * 64}"
+    assert any("signed" in n for n in res.notes)
+
+
+@needs_git
+def test_your_own_signer_replaces_cosign(repo, tmp_path, fake_engine, monkeypatch):
+    mine = cosign_tool(tmp_path, monkeypatch, name="mysigner")
+    cosign = cosign_tool(tmp_path, monkeypatch, name="cosign")
+    service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), registry="registry.example.com/team", push=True, sign=True,
+                          configured_sign_command=("mysigner", "--image", "{image}", "--sbom", "{sbom}")))
+    assert len(mine.read_text().splitlines()) == 1 and "--image registry.example.com/team/app@sha256:" in mine.read_text()
+    assert not cosign.exists()
+
+
+@needs_git
+def test_a_failed_signer_leaves_the_push_and_the_record_and_says_so(repo, tmp_path, fake_engine, monkeypatch):
+    cosign_tool(tmp_path, monkeypatch, code=4)
+    code, text = code_of(lambda: service.build(request(repo, make_run(repo), out=str(tmp_path / "o"),
+                                                       registry="registry.example.com/team", push=True, sign=True)))
+    assert code == 1 and "pushed but not signed" in text and "SIGNING.md" in text
+    assert stored()[0]["status"] == "pushed" and stored()[0]["signed"] == 0
+    monkeypatch.setenv("PATH", str(tmp_path / "none") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+    shutil.rmtree(tmp_path / "o")
+    code, text = code_of(lambda: service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), runtime="docker",
+                                                       registry="registry.example.com/team", push=True, sign=True)))
+    assert code == 2 and "--push needs docker or podman" in text and not (tmp_path / "o").exists()     # nothing is skipped quietly
+
+
+@needs_git
+def test_signing_options_are_checked(repo, tmp_path):
+    run = make_run(repo)
+    assert code_of(lambda: service.plan(request(repo, run, sign=True)))[0] == 2                      # nothing was pushed
+    assert code_of(lambda: service.plan(request(repo, run, push=True, registry="r.io/t", configured_require_signature="on")))[0] == 6
+    assert code_of(lambda: service.plan(request(repo, run, configured_sign_command=("sh -c x",))))[0] == 2
+    assert code_of(lambda: service.plan(request(repo, run, configured_sign_command=("ok",), configured_sign_env=("A B",))))[0] == 2
+    assert signing_check_ok()
+
+
+def signing_check_ok():
+    from motif_ai.runtime.deploy import signing
+    return signing.check_command(["cosign", "sign", "{image}"], "x") == ["cosign", "sign", "{image}"]
+
+
+def verify_of(row_id, **kw):
+    store = None
+    for s in runstore.open_all("deploy-test"):
+        store = s
+    row = store.deployment(row_id)
+    try:
+        return service.verify(row, store, kw.pop("verify_command", ()), kw.pop("sign_env", ()), kw.pop("require", False), "docker")
+    finally:
+        store.close()
+
+
+@needs_git
+def test_verify_checks_the_sbom_the_run_the_label_and_runs_your_verifier(repo, tmp_path, fake_engine, monkeypatch):
+    service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), registry="registry.example.com/team", push=True))
+    row = stored()[0]
+    monkeypatch.setattr(engine, "find", lambda preferred=None: None)
+    checks = {c["check"]: c for c in verify_of(row["deploy_id"])}
+    assert checks["sbom"]["status"] == "ok" and checks["run"]["status"] == "ok"
+    assert checks["image label"]["status"] == "skipped" and checks["signature"]["status"] == "skipped"
+    ok = cosign_tool(tmp_path, monkeypatch, name="verifier")
+    got = {c["check"]: c for c in verify_of(row["deploy_id"], verify_command=["verifier", "--image", "{image}"])}
+    assert got["signature"]["status"] == "ok" and "app@sha256:" + "b" * 64 in ok.read_text()
+    cosign_tool(tmp_path, monkeypatch, name="verifier", code=3)
+    assert {c["check"]: c for c in verify_of(row["deploy_id"], verify_command=["verifier", "{image}"])}["signature"]["status"] == "fail"
+    store = runstore.RunStore(runstore.db_path_for("deploy-test"), create=False)          # the stored SBOM is changed
+    store._conn.execute("UPDATE deployments SET sbom_json = sbom_json || ' '")
+    store._conn.execute("DELETE FROM runs WHERE run_id=?", (row["run_id"],))
+    store.close()
+    bad = {c["check"]: c["status"] for c in verify_of(row["deploy_id"])}
+    assert bad["sbom"] == "fail" and bad["run"] == "fail"
+
+
+@needs_git
+def test_verify_compares_the_image_label_when_the_image_is_here(repo, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "docker"
+    script.write_text('#!/bin/sh\nif [ "$1" = image ]; then echo "$LABEL_VALUE_FILE" >/dev/null; cat ' + str(tmp_path / "label") + '; fi\nexit 0\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    service.build(request(repo, make_run(repo), out=str(tmp_path / "o")))
+    row = stored()[0]
+    (tmp_path / "label").write_text(row["sbom_sha256"] + "\n")
+    assert {c["check"]: c["status"] for c in verify_of(row["deploy_id"])}["image label"] == "ok"
+    (tmp_path / "label").write_text("0" * 64 + "\n")
+    assert {c["check"]: c["status"] for c in verify_of(row["deploy_id"])}["image label"] == "fail"
+
+
+@needs_git
+def test_the_command_line_shows_the_sbom_and_verifies_with_exit_codes(repo, tmp_path, fake_engine, capsys, monkeypatch):
+    run = make_run(repo)
+    assert main(["deploy", "build", "app.py", "--ref", "main", "--run", run, "--workflow", "make", "--base-image", BASE,
+                 "--out", str(tmp_path / "o"), "--json"]) == 0
+    built = json.loads(capsys.readouterr().out)["deploy"]["deployment"]
+    monkeypatch.setattr(engine, "find", lambda preferred=None: None)
+    assert main(["deploy", "show", built[:10], "--sbom"]) == 0
+    assert json.loads(capsys.readouterr().out)["bomFormat"] == "CycloneDX"
+    assert main(["deploy", "show", built[:10], "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)["deployment"]
+    assert shown["sbom_sha256"] and "sbom_json" not in shown and shown["signed"] == 0
+    assert main(["deploy", "verify", built[:10], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verify"]["exit"] == 0
+    assert main(["deploy", "verify", "zz"]) == 2
+    (repo / "motif-ai.toml").write_text('[deploy]\nrequire_signature = "on"\n')
+    assert main(["deploy", "verify", built[:10]]) == 6                                  # a signature is required and not proven
+    capsys.readouterr()
+    store = runstore.RunStore(runstore.db_path_for("deploy-test"), create=False)
+    store._conn.execute("UPDATE deployments SET sbom_sha256 = 'x'")
+    store.close()
+    assert main(["deploy", "verify", built[:10]]) == 7
+
+
+@needs_git
+def test_a_schema_9_deployments_table_gets_the_new_columns(repo, data):
+    store = runstore.RunStore(runstore.db_path_for("deploy-test"))
+    store._conn.execute("DROP TABLE deployments")
+    store._conn.execute("CREATE TABLE deployments(deploy_id TEXT PRIMARY KEY, created_at REAL NOT NULL, ref TEXT, commit_id TEXT NOT NULL,"
+                        " run_id TEXT NOT NULL, target TEXT NOT NULL, workflow TEXT, image TEXT, image_digest TEXT, base_image TEXT,"
+                        " plan_json TEXT, status TEXT NOT NULL, note TEXT)")
+    store.add_deployment({"commit": "c" * 40, "run_id": "r1", "target": "local", "status": "built", "sbom_sha256": "s", "sbom_json": "{}", "signed": True})
+    row = store.deployments()[0]
+    store.close()
+    assert row["sbom_sha256"] == "s" and row["signed"] == 1
+    reopened = runstore.RunStore(runstore.db_path_for("deploy-test"))                    # opening an old store adds the columns too
+    reopened.close()

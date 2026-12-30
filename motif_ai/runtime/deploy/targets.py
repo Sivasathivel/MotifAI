@@ -57,6 +57,9 @@ class Plan:
     instances: int = 1
     volume: Optional[str] = None           # the platform's name for the volume of /data (cloud targets)
     cloud: Dict[str, str] = field(default_factory=dict)    # settings a platform needs (Azure location, ...)
+    commit_time: str = ""                  # the commit's own time (ISO 8601): what makes labels and the SBOM reproducible
+    sbom: Optional[str] = None             # the CycloneDX text (sbom.py); not part of plan.json, which holds its hash
+    sbom_sha256: Optional[str] = None
 
     @property
     def token_var(self) -> str:
@@ -73,7 +76,13 @@ class Plan:
 
     def labels(self) -> Dict[str, str]:
         out = {"ai.motif.commit": self.commit, "ai.motif.ref": self.ref, "ai.motif.run": self.run_id,
-               "ai.motif.sdk": self.sdk, "ai.motif.context": self.context_hash}
+               "ai.motif.sdk": self.sdk, "ai.motif.context": self.context_hash,
+               "org.opencontainers.image.revision": self.commit, "org.opencontainers.image.version": self.commit[:12],
+               "org.opencontainers.image.title": self.name}
+        if self.commit_time:
+            out["org.opencontainers.image.created"] = self.commit_time
+        if self.sbom_sha256:
+            out["ai.motif.sbom"] = self.sbom_sha256
         if self.dirty_run:
             out["ai.motif.dirty_run"] = "true"
         return out
@@ -86,7 +95,7 @@ class Plan:
                 "files": self.files, "bytes": self.total_bytes, "calls": self.calls, "peers": self.peers,
                 "callers": self.callers,
                 "sizing": self.sizing.as_dict() if self.sizing is not None else None, "instances": self.instances,
-                "volume": self.volume, "cloud": self.cloud}
+                "volume": self.volume, "cloud": self.cloud, "sbom_sha256": self.sbom_sha256}
 
 
 class Target:

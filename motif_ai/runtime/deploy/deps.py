@@ -27,6 +27,32 @@ class Dependencies:
         return _norm(name) in self.names
 
 
+_NAME_VERSION = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)")
+_HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+
+
+def parse_pins(text: Optional[str]) -> List[tuple]:
+    """``[(name, version, [sha256, ...])]`` of the pinned requirements of a file, in file order (hash lines are joined to
+    their requirement); a line that is not a pin is left out (the plan has already said so)."""
+    if not text:
+        return []
+    out: List[tuple] = []
+    logical = ""
+    for raw in text.splitlines():
+        line = raw.split(" #")[0].rstrip()
+        if line.startswith("#") or not line.strip():
+            continue
+        if line.endswith("\\"):
+            logical += line[:-1] + " "
+            continue
+        logical += line
+        found = _NAME_VERSION.match(logical.strip())
+        if found:
+            out.append((_norm(found.group(1)), found.group(2), _HASH.findall(logical)))
+        logical = ""
+    return out
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 

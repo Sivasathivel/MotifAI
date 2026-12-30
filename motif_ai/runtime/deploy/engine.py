@@ -34,11 +34,11 @@ def clean_env() -> Dict[str, str]:
     return {k: v for k, v in os.environ.items() if k in _PASS}
 
 
-def _run(args: List[str], cwd: Optional[str], timeout: float) -> Tuple[int, List[str]]:
+def _run(args: List[str], cwd: Optional[str], timeout: float, env: Optional[Dict[str, str]] = None) -> Tuple[int, List[str]]:
     redactor = DefaultRedactor()
     tail: Deque[str] = deque(maxlen=TAIL_LINES)
     try:
-        proc = subprocess.Popen(args, cwd=cwd, env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(args, cwd=cwd, env=env if env is not None else clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace")
     except OSError as exc:
         raise DeployError(1, f"could not start {args[0]}: {exc.strerror or exc}") from None
@@ -65,6 +65,14 @@ def _run(args: List[str], cwd: Optional[str], timeout: float) -> Tuple[int, List
 def run_tool(args: List[str], cwd: str, timeout: float = 120.0) -> Tuple[int, List[str]]:
     """Run a helper (a lock-file exporter) as an argument list in ``cwd`` with the small environment; ``(exit code, last lines)``."""
     return _run(args, cwd, timeout)
+
+
+def run_signer(args: List[str], env_names: List[str], cwd: str, timeout: float = 300.0) -> Tuple[int, List[str]]:
+    """Run the operator's signer (or verifier) as an argument list.  It gets the small environment plus the variables the
+    operator named (``[deploy] sign_env``), passed through by name: the tool never reads or shows their values."""
+    env = clean_env()
+    env.update({n: os.environ[n] for n in env_names if n in os.environ})
+    return _run(args, cwd, timeout, env)
 
 
 def build(engine: str, context: str, image: str, timeout: float = BUILD_TIMEOUT_S) -> None:

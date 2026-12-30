@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from motif_ai import __version__
 from motif_ai.runtime import runstore
-from motif_ai.runtime.deploy import contract, deps, engine, names, settings, sizing, source, targets, template
+from motif_ai.runtime.deploy import contract, deps, engine, names, sbom, settings, signing, sizing, source, targets, template
 from motif_ai.runtime.deploy.errors import DeployError
 from motif_ai.runtime.deploy.targets import Plan
 
@@ -63,6 +64,7 @@ class Request:
     allow_unpinned: bool = False
     dry_run: bool = False
     push: bool = False
+    sign: bool = False                         # run the signer after the push
     out: Optional[str] = None
     application: Optional[str] = None
     runtime: Optional[str] = None
@@ -79,6 +81,9 @@ class Request:
     configured_registry: Optional[str] = None
     configured_template: Optional[str] = None
     configured_allow_files: Tuple[str, ...] = ()
+    configured_sign_command: Tuple[str, ...] = ()
+    configured_sign_env: Tuple[str, ...] = ()
+    configured_require_signature: str = "off"
 
 
 @dataclass
@@ -123,6 +128,14 @@ def _specs(req: Request) -> List[ServiceSpec]:
 def _validate(req: Request) -> Tuple[str, List[ServiceSpec]]:
     names.check_ref(req.ref)
     kind = targets.get_target(req.target, _blank()).name
+    if req.sign and not req.push:
+        raise DeployError(2, "--sign signs what was pushed", "add --push")
+    if req.configured_sign_command:
+        signing.check_command(req.configured_sign_command, "sign_command")
+    for var in req.configured_sign_env:
+        names.check_env_name(var)
+    if req.push and req.configured_require_signature == "on" and not req.sign:
+        raise DeployError(6, "[deploy] require_signature is on: a push must be signed", "add --sign (see SIGNING.md for your signer)")
     if req.template:
         names.check_dir_path(req.template, "template folder")
     specs = _specs(req)
@@ -201,7 +214,7 @@ def _ask_address(caller: str, callee: str, kind: str, io: settings.Io) -> str:
     return names.check_peer_url(answer)
 
 
-def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dependencies, List[str]]:
+def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dependencies, List[str], Optional[str]]:
     directory = ctx.directory
     exported = deps.export_lock(directory)
     if exported:
@@ -212,7 +225,7 @@ def _dependencies(ctx: "source.Context", allow_unpinned: bool) -> Tuple[deps.Dep
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             text = handle.read(1 << 20)
     found = deps.read(text)
-    return found, ([exported] if exported else []) + deps.require(found, allow_unpinned)
+    return found, ([exported] if exported else []) + deps.require(found, allow_unpinned), text
 
 
 def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, scratch: Optional[str], root: str,
@@ -236,7 +249,7 @@ def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, sc
         store.close()
         raise
     try:
-        dependencies, dep_warnings = _dependencies(ctx, req.allow_unpinned)
+        dependencies, dep_warnings, requirements = _dependencies(ctx, req.allow_unpinned)
         if "base" not in choices:
             choices["base"] = settings.resolve("base_image", req.base_image, req.configured_base_image, names.check_base_image,
                                                "base image (NAME@sha256:DIGEST, the one your organisation builds on):", root, io)
@@ -264,7 +277,9 @@ def _prepare_one(req: Request, spec: ServiceSpec, kind: str, io: settings.Io, sc
                     dirty_run=promotion.dirty, target=kind, warnings=[*promotion.warnings, *dep_warnings],
                     instances=spec.instances, volume=spec.volume, cloud=cloud,
                     context_hash=ctx.context_hash, files=len(ctx.files), total_bytes=ctx.total_bytes,
-                    runtime=engine.find(req.runtime))
+                    runtime=engine.find(req.runtime), commit_time=source.commit_time(root, commit))
+        plan.sbom = sbom.build(plan, requirements)
+        plan.sbom_sha256 = sbom.digest(plan.sbom)
         plan.sizing = tcls.fit(sizing.derive(store.op_load(promotion.run_id), spec.cpu, spec.memory), plan, bool(spec.cpu))
         plan.warnings.extend(plan.sizing.notes)
         return _Item(spec, plan, ctx, store)
@@ -335,6 +350,7 @@ def plan(req: Request, io: Optional[settings.Io] = None) -> Result:
         texts: Dict[str, str] = {}
         for p in plans:
             per = targets.get_target(p.target, p).files()
+            per["sbom.cdx.json"] = p.sbom
             texts.update({f"{p.name}/{k}": v for k, v in per.items()})
             names_ += sorted(per)
         group = _group(plans, files, warnings)
@@ -377,8 +393,10 @@ def build(req: Request, io: Optional[settings.Io] = None) -> Result:
     try:
         plans = [i.plan for i in items]
         multi = len(plans) > 1
+        if req.push and not req.dry_run and not plans[0].runtime:
+            raise DeployError(2, "--push needs docker or podman on PATH", "build and push where one is; nothing was written")
         warnings: List[str] = []
-        per_service: List[Dict[str, str]] = [targets.get_target(p.target, p).files() for p in plans]
+        per_service: List[Dict[str, str]] = [{**targets.get_target(p.target, p).files(), "sbom.cdx.json": p.sbom} for p in plans]
         group = _group(plans, tfiles, warnings)
         for p in plans:
             p.warnings.extend(warnings)
@@ -425,15 +443,83 @@ def build(req: Request, io: Optional[settings.Io] = None) -> Result:
             res.image_digest = plans[0].image_digest
         if any(p.image_digest for p in plans):                # the manifests name the images by what was pushed
             group = _group(plans, tfiles, [])
-            _assert_clean(group)
+        if req.push:
+            group["SIGNING.md"] = signing.notes(plans, [p.name if multi else "" for p in plans], req.configured_sign_command)
+        _assert_clean(group)
         for name, text in group.items():
             _write(out, name, text)
+        signed: Dict[str, Tuple[bool, Optional[str], str]] = {}
+        if req.sign:
+            for plan_, folder in zip(plans, folders):
+                signed[plan_.name] = signing.sign(plan_, folder, req.configured_sign_command, req.configured_sign_env)
         for item in items:
             p = item.plan
+            ok, ref, _ = signed.get(p.name, (False, None, ""))
             res.deploy_ids.append(item.store.add_deployment({
                 "ref": p.ref, "commit": p.commit, "run_id": p.run_id, "target": p.target, "workflow": p.workflow,
                 "image": p.image, "image_digest": p.image_digest, "base_image": p.base_image, "plan": p.as_dict(),
-                "status": res.status, "note": "template" if tfiles is not None else None}))
+                "status": res.status, "note": "template" if tfiles is not None else None, "sbom_sha256": p.sbom_sha256,
+                "sbom_json": p.sbom, "signed": ok, "signature_ref": ref}))
+        failed = [f"{n}: {m}" for n, (ok, _, m) in signed.items() if not ok]
+        if failed:                                            # the push and the rows stand; the exit code says the signing did not
+            raise DeployError(1, "the image was pushed but not signed: " + "; ".join(failed), "sign by hand with the commands in SIGNING.md")
+        res.notes.extend(f"{n}: {m}" for n, (ok, _, m) in signed.items())
         return res
     finally:
         _release(items)
+
+
+def verify(row: Dict[str, Any], store: Any, verify_command: Sequence[str], sign_env: Sequence[str],
+           require_signature: bool, runtime: Optional[str] = None) -> List[Dict[str, str]]:
+    """What can be checked about one recorded deployment: ``[{"check", "status": ok|fail|skipped, "detail"}]``.  Nothing is
+    changed.  The signature is checked by the operator's own verifier (``[deploy] verify_command``, ``{image}`` replaced by the
+    pushed digest); without one it is skipped and the plan's SIGNING.md has the standard commands."""
+    out: List[Dict[str, str]] = []
+
+    def add(check: str, status: str, detail: str = "") -> None:
+        out.append({"check": check, "status": status, "detail": detail})
+    text, want = row.get("sbom_json"), row.get("sbom_sha256")
+    if not text or not want:
+        add("sbom", "fail", "the record has no SBOM (a deployment of an older version)")
+    elif sbom.digest(text) != want:
+        add("sbom", "fail", "the SBOM stored with the deployment does not match its recorded hash")
+    else:
+        add("sbom", "ok", f"sha256 {want[:16]}")
+    if store.find_runs(row["run_id"]):
+        add("run", "ok", f"{row['run_id'][:12]} is in the store")
+    else:
+        add("run", "fail", f"the promoted run {row['run_id'][:12]} is no longer in the store")
+    engine_name = engine.find(runtime)
+    if not engine_name or not row.get("image"):
+        add("image label", "skipped", "no container engine here")
+    else:
+        code, lines = engine.run_tool([engine_name, "image", "inspect", "--format",
+                                       '{{ index .Config.Labels "ai.motif.sbom" }}', row["image"]], os.getcwd(), 30.0)
+        if code != 0:
+            add("image label", "skipped", "the image is not on this machine")
+        elif lines and lines[-1].strip() == want:
+            add("image label", "ok", "ai.motif.sbom matches")
+        else:
+            add("image label", "fail", "the image's ai.motif.sbom label is not the recorded SBOM hash")
+    digest = row.get("image_digest")
+    ref = None
+    if digest and row.get("image"):
+        head, _, last = row["image"].rpartition("/")
+        ref = (head + "/" if head else "") + last.split(":")[0] + "@" + digest
+    if not verify_command:
+        add("signature", "skipped", "no [deploy] verify_command: the standard commands are in SIGNING.md")
+    elif not ref:
+        add("signature", "skipped", "the image was not pushed, so it has no digest to check")
+    else:
+        argv = signing.check_command(verify_command, "verify_command")
+        if not shutil.which(argv[0]):
+            add("signature", "skipped", f"{argv[0]} is not on PATH")
+        else:
+            code, lines = engine.run_signer(signing.fill(argv, ref, ""), [names.check_env_name(n) for n in sign_env], os.getcwd())
+            if code == 0:
+                add("signature", "ok", "the verifier accepted it")
+            else:
+                add("signature", "fail", f"the verifier refused it (exit {code}): " + " | ".join(lines[-2:]))
+    if require_signature and not row.get("signed") and out[-1]["status"] != "ok":
+        out[-1]["detail"] += " [deploy] require_signature is on"
+    return out

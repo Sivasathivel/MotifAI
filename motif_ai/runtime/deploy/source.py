@@ -73,6 +73,16 @@ def resolve(root: str, ref: str) -> str:
     return commit
 
 
+def commit_time(root: str, commit: str) -> str:
+    """The commit's own time in UTC (``2026-12-29T15:00:00Z``): the same for every build of the commit."""
+    from datetime import datetime, timezone
+    raw = _git(root, "show", "-s", "--format=%cI", commit)
+    try:
+        return datetime.fromisoformat(raw).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return ""
+
+
 @dataclass
 class Entry:
     path: str
