@@ -177,7 +177,9 @@ class MemoryConfig:
     retrieval_mode: str = "sync"         # "sync": search before the call; "lagged": see below
     retrieval_limit: int = 3
     early_return: bool = True
-    turn_state_max_bytes: int = 256 * 1024   # the most the tool steps of one turn may keep for reasoning.context=all_turns
+    # The most the tool steps of one turn may keep for reasoning.context=all_turns.  This store is the application's own
+    # data: it keeps text whatever the runtime's capture mode (capture governs the run's record only); limit it here.
+    turn_state_max_bytes: int = 256 * 1024
     block_wait_timeout: float = 15.0
     min_similarity: Optional[float] = 0.40
     protocol: StateProtocolConfig = field(default_factory=StateProtocolConfig)
