@@ -76,12 +76,14 @@ def test_a_streamed_responses_reply_records_them_too(server):
     assert events[-1].message.meta["hosted_calls"] == EXPECTED
 
 
-def test_a_request_to_approve_a_tool_is_an_error_and_nothing_is_approved(server):
+def test_a_request_to_approve_a_tool_is_a_tool_call_that_runs_nothing(server):
     ask = {"type": "mcp_approval_request", "id": "a", "server_label": "docs", "name": "delete_all", "arguments": "{}"}
     server["answers"] = [(200, JSON, json.dumps(final(ask)).encode())]
-    with pytest.raises(LLMError, match=r"approval.*'delete_all'.*'docs'.*require_approval"):
-        responses_llm(server).chat(HI)
-    assert len(server["bodies"]) == 1                                          # no answer was sent
+    reply = responses_llm(server).chat(HI)
+    assert [(c.tool_call_id, c.tool_name, c.arguments) for c in reply.tool_calls] == [
+        ("mcp-approval:a", "mcp:docs.delete_all", {})]
+    assert reply.meta["hosted_calls"] == [{"kind": "mcp_approval", "status": "requested", "detail": "docs.delete_all"}]
+    assert len(server["bodies"]) == 1                                          # and nothing was answered for you
 
 
 # -- Anthropic and Gemini ----------------------------------------------------------------------------------------
@@ -252,7 +254,7 @@ def test_the_hosts_are_configured_in_the_file_or_the_environment(tmp_path):
     (tmp_path / "motif-ai.toml").write_text('[llm]\nmcp_allowed_hosts = ["mcp.example.com", "docs.example.org"]\n')
     cfg, _ = load_config(str(tmp_path), env={})
     assert cfg.mcp_allowed_hosts == ("mcp.example.com", "docs.example.org")
-    assert cfg.to_dict()["llm"] == {"mcp_allowed_hosts": ["mcp.example.com", "docs.example.org"]}
+    assert cfg.to_dict()["llm"] == {"mcp_allowed_hosts": ["mcp.example.com", "docs.example.org"], "mcp_auto_approve": []}
     cfg, _ = load_config(str(tmp_path), env={"MOTIF_AI_MCP_HOSTS": "a.example.com, b.example.com"})
     assert cfg.mcp_allowed_hosts == ("a.example.com", "b.example.com")
     (tmp_path / "motif-ai.toml").unlink()

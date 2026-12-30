@@ -27,7 +27,7 @@ from motif_ai.core.exceptions import IncompleteReplyError, LLMError
 from motif_ai.core.providers.base import (MediaBuilder, Provider, Reply, StreamEnd, ToolCallBuilder, cite,
                                           current_structured, hosted_call, sse_events)
 from motif_ai.core.providers.files import OpenAIFiles
-from motif_ai.core.providers.mcp import mcp_wire
+from motif_ai.core.providers.mcp import APPROVAL_ID, APPROVED, approval_call, mcp_wire
 from motif_ai.core.providers.media import ImagePart, decode_media
 from motif_ai.core.providers.openai_chat import _cached, _meta
 from motif_ai.core.providers.structured import state_as_object, strict_form
@@ -42,7 +42,15 @@ def _items(messages: List[Dict[str, Any]], carry: bool = False) -> List[Dict[str
     for m in messages:
         role, content = m.get("role"), m.get("content")
         if role == "tool":
-            out.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
+            call_id = m.get("tool_call_id", "")
+            if call_id.startswith(APPROVAL_ID):               # the answer to a request to approve: only APPROVED approves
+                answer = {"type": "mcp_approval_response", "approval_request_id": call_id[len(APPROVAL_ID):],
+                          "approve": content == APPROVED}
+                if content != APPROVED and isinstance(content, str) and content:
+                    answer["reason"] = content[:500]
+                out.append(answer)
+                continue
+            out.append({"type": "function_call_output", "call_id": call_id,
                         "output": content if isinstance(content, str) else json.dumps(content)})
             continue
         if carry and m.get("steps"):                         # the turn's own tool steps, whole and in order
@@ -52,6 +60,11 @@ def _items(messages: List[Dict[str, Any]], carry: bool = False) -> List[Dict[str
         if content:
             out.append({"role": role, "content": content})
         for call in m.get("tool_calls") or []:
+            if call["id"].startswith(APPROVAL_ID):
+                label, _, tool = call["function"]["name"][4:].partition(".")
+                out.append({"type": "mcp_approval_request", "id": call["id"][len(APPROVAL_ID):],
+                            "server_label": label, "name": tool, "arguments": call["function"]["arguments"]})
+                continue
             out.append({"type": "function_call", "call_id": call["id"],
                         "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
     return out
@@ -67,14 +80,8 @@ def _after_anchor(messages: List[Dict[str, Any]]) -> Any:
 
 
 def _note_hosted(meta: Dict[str, Any], item: Dict[str, Any], llm: Any) -> None:
-    """What a tool the provider ran did, as ``meta["hosted_calls"]`` (a summary: never code, output or contents).  A
-    request to approve a tool is an error: nothing is approved on the developer's behalf."""
+    """What a tool the provider ran did, as ``meta["hosted_calls"]`` (a summary: never code, output or contents)."""
     kind = item.get("type")
-    if kind == "mcp_approval_request":
-        raise LLMError(f"the server asks approval to run tool {item.get('name')!r} of MCP server "
-                       f"{item.get('server_label')!r}; MotifAI does not answer approval requests (none is given for "
-                       "you): set require_approval to 'never' for the tools you trust",
-                       endpoint=llm.endpoint, model=llm.model)
     status = item.get("status") or ("failed" if item.get("error") else "completed")
     if kind == "web_search_call":
         action = item.get("action") or {}
@@ -216,9 +223,16 @@ class OpenAIResponses(OpenAIFiles, Provider):
             elif kind == "image_generation_call" and item.get("result"):      # a picture the model drew
                 images.append(decode_media(item["result"], None, kind=ImagePart))
                 hosted_call(sources, "image_generation", item.get("status") or "completed")
+            elif kind == "mcp_approval_request":              # a tool call that runs nothing (see providers/mcp.py)
+                call_id, name, arguments = approval_call(item)
+                calls.append(ToolCallRequest(tool_call_id=call_id, tool_name=name, arguments=arguments))
+                hosted_call(sources, "mcp_approval", "requested", name[4:])
             elif kind in _HOSTED_ITEMS:
                 _note_hosted(sources, item, llm)
             elif kind == "function_call":
+                if str(item.get("call_id", "")).startswith(APPROVAL_ID):      # the id of an approval is the provider's
+                    raise LLMError("a function call uses the id of an approval request; the reply is not used",
+                                   endpoint=llm.endpoint, model=llm.model)
                 calls.append(ToolCallRequest(tool_call_id=item["call_id"], tool_name=item["name"],
                                              arguments=json.loads(item.get("arguments") or "{}")))
         usage = body.get("usage") or {}

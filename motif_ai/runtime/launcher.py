@@ -34,7 +34,7 @@ from motif_ai.core.memory import configure_vector_search
 from motif_ai.core.observability import set_run_trace
 from motif_ai.core.isolation import configure_isolation, runner as _isolation_runner
 from motif_ai.core.permits import configure_provider_limits
-from motif_ai.core.providers.mcp import set_allowed_hosts
+from motif_ai.core.providers.mcp import set_allowed_hosts, set_auto_approve
 from motif_ai.core.provenance_sink import configure_sink
 from motif_ai.core.tool_runtime import configure_tool_lag
 from motif_ai.runtime.config import Config, ConfigError, load_config
@@ -91,6 +91,7 @@ def _apply_limits(config: Config, resources: Resources) -> None:
         log.warning("executor size not applied: %s", exc)
     configure_provider_limits(config.providers, config.adaptive_providers)
     set_allowed_hosts(config.mcp_allowed_hosts)
+    set_auto_approve(config.mcp_auto_approve)
     if config.providers:
         log.debug("provider limits: %s", dict(config.providers))
     threads, slots, busy = plan(resources, config.cpu_reserve,
@@ -457,6 +458,7 @@ def _reset_limits() -> None:
     """Give back every SDK setting :func:`_apply_limits` changed (the end of a run)."""
     configure_provider_limits(None)
     set_allowed_hosts(None)
+    set_auto_approve(None)
     configure_vector_search()
     configure_agent_fifo(False)
     configure_cpu_permits(None)

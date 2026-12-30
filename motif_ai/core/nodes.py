@@ -36,6 +36,7 @@ from motif_ai.core.exceptions import (
     GuardBlockedError, HumanRejectedError, IncompleteReplyError, InterruptRequired,
     PolicyViolationError, IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, StreamFinished, ToolCallMessage, ToolSchema
+from motif_ai.core.providers import mcp as _mcp
 from motif_ai.core.providers.base import TextDelta, check_meta
 from motif_ai.core.streaming import STEP_BREAK, FinalReply
 from motif_ai.core.providers.media import MediaPart, parts_digest
@@ -433,11 +434,14 @@ class AgentNode(BaseNode):
             async with tool_runtime.tool_call(config):
                 return await (await self._ensure_connected(config)).call_tool(original, arguments)
 
-    async def _observed_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        """:meth:`invoke_tool`, reported to the hook of the agent call it belongs to."""
+    async def _observed_tool_call(self, tool_name: str, arguments: Dict[str, Any], run: Any = None) -> str:
+        """:meth:`invoke_tool` (or ``run()``), reported to the hook of the agent call it belongs to."""
         call = current_call()
+        if run is None:
+            def run():
+                return self._call_tool(tool_name, arguments)
         if call is None:
-            return await self._call_tool(tool_name, arguments)
+            return await run()
         span_id = new_span_id()
         original = self._tool_original.get(tool_name, tool_name)
         call.tool_calls += 1
@@ -447,7 +451,7 @@ class AgentNode(BaseNode):
         started = time.time()
         failed, shown, raised = True, "", True
         try:
-            result = await self._call_tool(tool_name, arguments)
+            result = await run()
             failed, shown, raised = result.startswith("Tool error:"), result, False
             return result
         except Exception as exc:
@@ -475,7 +479,8 @@ class AgentNode(BaseNode):
                         self.workflow.name, self.name, bool(self.toolset))))
 
     def _has_approval(self) -> bool:
-        return any(entry.get("approval") for entry in self.toolset)
+        return (any(entry.get("approval") for entry in self.toolset)
+                or any(t.hosted_kind == "mcp" and _mcp.asks_approval(t.options) for t in self.hosted_tools))
 
     # -- --pause-on error: a failed model or tool call is put to a person --------------------------
 
@@ -575,6 +580,8 @@ class AgentNode(BaseNode):
             effects=effects, is_tool=True)
 
     def _needs_approval(self, tool_name: str) -> bool:
+        if _mcp.is_approval(tool_name):                  # a provider's request to approve a hosted MCP tool
+            return not _mcp.auto_approved(tool_name) or self._declared_point(tool_name) is not None
         owner = self._tool_owner.get(tool_name)
         original = self._tool_original.get(tool_name, tool_name)
         for config in self.toolset:
@@ -902,6 +909,25 @@ class AgentNode(BaseNode):
         own = await self.get_tool_schemas() if self.toolset else []
         return own + list(self.hosted_tools)
 
+    async def _answer_approval(self, req: Any, durable: bool) -> str:
+        """A provider's request to approve a tool of a hosted MCP server: ``APPROVED`` only when a rule
+        (``llm.mcp_auto_approve``) or a person says so and no guardrail changes the call; any other text refuses
+        it.  Nothing is run, and a request nobody can decide is refused."""
+        name = req.tool_name
+        if _mcp.approval_label(name) not in {t.options.get("server_label") for t in self.hosted_tools
+                                             if t.hosted_kind == "mcp"}:
+            return "rejected: not an MCP server of this agent"
+        if not durable:
+            if _mcp.auto_approved(name):
+                return _mcp.APPROVED
+            return "rejected: nobody can be asked to approve it in this run"
+        arguments, result = await self._gate_tool(name, req.arguments)
+        if result is not None:
+            return result
+        if arguments != req.arguments:                   # an edit (or a guardrail's change) cannot reach the server
+            return "rejected: the arguments of an approval cannot be changed"
+        return _mcp.APPROVED
+
     async def _tool_round(self, response: ToolCallMessage, messages: List[Message],
                           transcript: Optional[List[Message]], tool_journal: Any, durable: bool) -> None:
         """Run the tools a reply asked for and add the request and the results to ``messages``."""
@@ -920,7 +946,10 @@ class AgentNode(BaseNode):
                 _policy.check_tool(self.name, req.tool_name,
                                    self._tool_original.get(req.tool_name, req.tool_name),
                                    self.tool_has_effects(req.tool_name))
-            if durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
+            if _mcp.is_approval(req.tool_name):          # answered, never run: the provider runs the tool
+                result = await self._observed_tool_call(
+                    req.tool_name, req.arguments, run=lambda req=req: self._answer_approval(req, durable))
+            elif durable and self._gated(req.tool_name):   # approval, tool guardrails (FR-HITL-02)
                 arguments, result = await self._gate_tool(req.tool_name, req.arguments)
             if result is None and tool_journal is not None and not durable \
                     and self.tool_has_effects(req.tool_name):
