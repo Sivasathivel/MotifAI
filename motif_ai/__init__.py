@@ -47,6 +47,7 @@ from motif_ai.core.providers import (
     provider_names,
     register_provider,
 )
+from motif_ai.core.providers.mcp import register_mcp_auth, set_mcp_approver
 from motif_ai.core.providers.openai_chat import audio_output
 from motif_ai.core.providers.media import (
     AudioPart,
@@ -185,6 +186,8 @@ __all__ = [
     "get_provider",
     "provider_names",
     "register_provider",
+    "register_mcp_auth",
+    "set_mcp_approver",
     # Media in messages (images, documents, sound, video; in and out)
     "MediaPart",
     "ImagePart",

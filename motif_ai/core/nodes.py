@@ -606,14 +606,15 @@ class AgentNode(BaseNode):
     def _gated(self, tool_name: str) -> bool:
         return self._needs_approval(tool_name) or bool(self._tool_guards())
 
-    async def _gate_tool(self, tool_name: str, arguments: Dict[str, Any]):
+    async def _gate_tool(self, tool_name: str, arguments: Dict[str, Any], ask: Optional[bool] = None):
         """Approval, then the tool guardrails, before a tool runs.  Returns ``(arguments, None)``
         to go on (the arguments may have been edited) or ``(arguments, text)`` when the tool is
-        not to run: the text is what the model is told."""
+        not to run: the text is what the model is told.  ``ask`` says whether a person is asked
+        (``None``: when the tool needs approval)."""
         from motif_ai.core import interrupts
         original = self._tool_original.get(tool_name, tool_name)
         try:
-            if self._needs_approval(tool_name):
+            if self._needs_approval(tool_name) if ask is None else ask:
                 point = self._declared_point(tool_name)
                 if point is not None:
                     _pauses.hit(point)
@@ -917,11 +918,15 @@ class AgentNode(BaseNode):
         if _mcp.approval_label(name) not in {t.options.get("server_label") for t in self.hosted_tools
                                              if t.hosted_kind == "mcp"}:
             return "rejected: not an MCP server of this agent"
+        tool = name[4:].partition(".")[2]
+        verdict = _mcp.approver_says(_mcp.approval_label(name), tool, req.arguments, self.name)
+        if verdict is False:                              # an approver's refusal is final
+            return "rejected: refused by the approver"
+        decided = verdict is True or _mcp.auto_approved(name)     # a rule or an approver: nobody is asked
         if not durable:
-            if _mcp.auto_approved(name):
-                return _mcp.APPROVED
-            return "rejected: nobody can be asked to approve it in this run"
-        arguments, result = await self._gate_tool(name, req.arguments)
+            return _mcp.APPROVED if decided else "rejected: nobody can be asked to approve it in this run"
+        arguments, result = await self._gate_tool(
+            name, req.arguments, ask=(not decided) or self._declared_point(name) is not None)
         if result is not None:
             return result
         if arguments != req.arguments:                   # an edit (or a guardrail's change) cannot reach the server

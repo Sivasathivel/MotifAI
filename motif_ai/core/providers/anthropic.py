@@ -46,6 +46,7 @@ from motif_ai.core.providers.base import (Reply, StructuredRequest, cite, curren
                                           hosted_call)
 from motif_ai.core.providers.files import (FileSource, MultipartBody, UploadedFile, check_id, file_call,
                                            json_object)
+from motif_ai.core.providers.mcp import credential_text, mcp_server
 from motif_ai.core.providers.media import MediaPart
 from motif_ai.core.providers.conversation import (Conversation, TextPart, ToolResultPart,
                                                   ToolUsePart, Turn)
@@ -64,7 +65,8 @@ FILES_BETA = "files-api-2025-04-14"
 #: hosted kind -> (default ``type``, ``anthropic-beta`` value its type needs, if any)
 _HOSTED = {"web_search": ("web_search_20250305", None),
            "web_fetch": ("web_fetch_20250910", "web-fetch-2025-09-10"),
-           "code_execution": ("code_execution_20250522", "code-execution-2025-05-22")}
+           "code_execution": ("code_execution_20250522", "code-execution-2025-05-22"),
+           "mcp": ("mcp_toolset", "mcp-client-2025-11-20")}
 
 
 def _note_blocks(meta: Dict[str, Any], blocks: List[Dict[str, Any]]) -> None:
@@ -76,20 +78,27 @@ def _note_blocks(meta: Dict[str, Any], blocks: List[Dict[str, Any]]) -> None:
             given = block.get("input") or {}
             hosted_call(meta, block.get("name") or "server_tool", "called",
                         given.get("query") or given.get("url") or "")
+        elif kind == "mcp_tool_use":                            # the server and the tool, never the input
+            hosted_call(meta, "mcp", "called", f"{block.get('server_name')}.{block.get('name')}")
+        elif kind == "mcp_tool_listing":
+            tools = block.get("tools")
+            hosted_call(meta, "mcp_list_tools", "completed", block.get("mcp_server_name"),
+                        len(tools) if isinstance(tools, list) else None)
         elif kind and kind.endswith("_tool_result"):
             result = block.get("content")
-            failed = isinstance(result, dict) and (result.get("error_code") or str(result.get("type", "")).endswith("_error"))
+            failed = block.get("is_error") is True or (
+                isinstance(result, dict) and (result.get("error_code") or str(result.get("type", "")).endswith("_error")))
             calls = meta.get("hosted_calls") or []
             for entry in reversed(calls):                       # the newest call of this tool still awaiting its result
                 if entry["status"] == "called" and entry["kind"] == kind[:-len("_tool_result")]:
                     entry["status"] = "failed" if failed else "completed"
-                    if isinstance(result, list):
+                    if isinstance(result, list) and entry["kind"] != "mcp":
                         entry["results"] = len(result)
                     break
 
 
 def _is_server_block(kind: Optional[str]) -> bool:
-    return kind == "server_tool_use" or bool(kind and kind.endswith("_tool_result"))
+    return kind in ("server_tool_use", "mcp_tool_use", "mcp_tool_listing") or bool(kind and kind.endswith("_tool_result"))
 
 _STOP = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls",
          "max_tokens": "length", "model_context_window_exceeded": "length",
@@ -189,11 +198,47 @@ class AnthropicMessages(WireFormat):
     hosted_kinds = tuple(_HOSTED)
 
     def hosted_wire(self, tool: Any) -> Dict[str, Any]:
+        if tool.hosted_kind == "mcp":
+            return self._mcp_toolset(tool.options)
         options = dict(tool.options)
         return {"type": options.pop("type", _HOSTED[tool.hosted_kind][0]), "name": tool.hosted_kind, **options}
 
+    def _mcp_toolset(self, options: Mapping[str, Any]) -> Dict[str, Any]:
+        """The ``mcp_toolset`` of a hosted ``mcp`` tool; its server definition rides in ``_mcp_server`` until
+        :meth:`prepare` moves it to the request's ``mcp_servers`` (the connector API wants it there)."""
+        server, credential = mcp_server(options)
+        label = server["label"]
+        if server["connector_id"]:
+            raise LLMError(f"mcp tool {label!r}: Anthropic has no connector ids; give a server_url")
+        if server["require_approval"] != "never":
+            raise LLMError(f"mcp tool {label!r}: Anthropic runs the tools of an MCP server without asking, so "
+                           "require_approval must be 'never' (an acknowledgement; narrow it with allowed_tools) "
+                           "or the model gets a tool of your own instead")
+        entry: Dict[str, Any] = {"type": "mcp_toolset", "mcp_server_name": label, **server["options"]}
+        if options.get("allowed_tools") is not None:
+            names = server["allowed_tools"]
+            if names is None or "default_config" in entry or "configs" in entry:
+                raise LLMError(f"mcp tool {label!r}: allowed_tools is a list of tool names here (and not with "
+                               "default_config or configs)")
+            entry["default_config"] = {"enabled": False}
+            entry["configs"] = {name: {"enabled": True} for name in names}
+        definition: Dict[str, Any] = {"type": "url", "url": server["url"], "name": label}
+        if credential is not None:
+            definition["authorization_token"] = credential_text(credential, label)
+        entry["_mcp_server"] = definition
+        return entry
+
     def prepare(self, llm: Any, url: str, payload: Dict[str, Any], headers: Dict[str, str]):
-        """Add the ``anthropic-beta`` value the hosted tools of the request need (unless one is set)."""
+        """Add the ``anthropic-beta`` value the hosted tools of the request need (unless one is set), and move the
+        server definitions of ``mcp`` tools to ``mcp_servers``."""
+        tools = payload.get("tools") or ()
+        if any(isinstance(t, dict) and "_mcp_server" in t for t in tools):
+            servers = [t["_mcp_server"] for t in tools if isinstance(t, dict) and "_mcp_server" in t]
+            names = [d["name"] for d in servers]
+            if len(set(names)) != len(names):
+                raise LLMError("two mcp tools of one request have the same server_label; each needs its own")
+            payload = dict(payload, mcp_servers=servers, tools=[
+                {k: v for k, v in t.items() if k != "_mcp_server"} if isinstance(t, dict) else t for t in tools])
         betas = [beta for kind, (_t, beta) in _HOSTED.items() if beta and any(
             str(t.get("type") or "").startswith(kind + "_") for t in payload.get("tools") or ()
             if isinstance(t, dict))]
@@ -297,7 +342,7 @@ class AnthropicMessages(WireFormat):
                 for note in block.get("citations") or ():
                     cite(sources, note.get("url"), note.get("title"), note.get("cited_text"))
             elif _is_server_block(kind):
-                searched += kind == "server_tool_use"           # the provider ran a tool: nothing for us to call
+                searched += kind in ("server_tool_use", "mcp_tool_use")   # the provider ran a tool: nothing for us to call
                 result = block.get("content")
                 if isinstance(result, dict) and (result.get("error_code") or result.get("type", "").endswith("_error")):
                     errors.append(result.get("error_code") or result["type"])
@@ -360,7 +405,8 @@ class AnthropicMessages(WireFormat):
             if not (block.get("type") == "tool_use" and block.get("name") == FORCED_TOOL):
                 held[event.get("index", -1)] = block = dict(block)        # kept whole, in order (see TURN_BLOCKS)
             if _is_server_block(block.get("type")):
-                state.scratch["server"] = state.scratch.get("server", 0) + (block.get("type") == "server_tool_use")
+                state.scratch["server"] = state.scratch.get("server", 0) + (
+                    block.get("type") in ("server_tool_use", "mcp_tool_use"))
             if block.get("type") == "tool_use":
                 if block.get("name") == FORCED_TOOL:
                     forced_blocks.add(event.get("index", -1))

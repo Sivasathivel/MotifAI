@@ -85,6 +85,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "prices": ("prices", None, None),
     "llm.mcp_allowed_hosts": ("strs", None, "MOTIF_AI_MCP_HOSTS"),
     "llm.mcp_auto_approve": ("strs", None, "MOTIF_AI_MCP_APPROVE"),
+    "llm.mcp_allowed_connectors": ("strs", None, "MOTIF_AI_MCP_CONNECTORS"),
     "deploy.base_image": ("str", None, "MOTIF_AI_DEPLOY_BASE_IMAGE"),
     "deploy.registry": ("str", None, "MOTIF_AI_DEPLOY_REGISTRY"),
     "deploy.allow_files": ("strs", None, None),
@@ -159,6 +160,7 @@ class Config:
     otlp_content: str = "preview"        # text in `trace --format otlp`: off, preview (200 characters), full
     prices: Mapping[str, Mapping[str, float]] = field(default_factory=dict)   # [prices."model"]: USD per 1M tokens
     mcp_allowed_hosts: Tuple[str, ...] = ()   # hosts a provider-run `mcp` tool may reach (https); empty: any (see providers/mcp.py)
+    mcp_allowed_connectors: Tuple[str, ...] = ()   # connector ids a provider-run `mcp` tool may name; empty: any
     mcp_auto_approve: Tuple[str, ...] = ()    # `label.tool` patterns of provider-run `mcp` tools approved without asking; empty: none
     deploy_base_image: Optional[str] = None   # NAME@sha256:DIGEST of `motif-ai deploy` (no default: the operator chooses)
     deploy_registry: Optional[str] = None     # registry prefix `deploy build --push` pushes to
@@ -247,7 +249,8 @@ class Config:
                 "adaptive_providers": list(self.adaptive_providers),
             },
             "prices": {k: dict(v) for k, v in self.prices.items()},
-            "llm": {"mcp_allowed_hosts": list(self.mcp_allowed_hosts), "mcp_auto_approve": list(self.mcp_auto_approve)},
+            "llm": {"mcp_allowed_hosts": list(self.mcp_allowed_hosts), "mcp_auto_approve": list(self.mcp_auto_approve),
+                    "mcp_allowed_connectors": list(self.mcp_allowed_connectors)},
             "deploy": {"base_image": self.deploy_base_image, "registry": self.deploy_registry,
                        "allow_files": list(self.deploy_allow_files), "template": self.deploy_template, "sign_command": list(self.deploy_sign_command),
                        "sign_env": list(self.deploy_sign_env), "verify_command": list(self.deploy_verify_command),
@@ -289,7 +292,7 @@ _FIELD_OF_KEY = {
     "runtime.code_snapshot": "code_snapshot",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
-    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "llm.mcp_auto_approve": "mcp_auto_approve", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.sign_command": "deploy_sign_command", "deploy.sign_env": "deploy_sign_env", "deploy.verify_command": "deploy_verify_command", "deploy.require_signature": "deploy_require_signature", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
+    "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "llm.mcp_auto_approve": "mcp_auto_approve", "llm.mcp_allowed_connectors": "mcp_allowed_connectors", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.sign_command": "deploy_sign_command", "deploy.sign_env": "deploy_sign_env", "deploy.verify_command": "deploy_verify_command", "deploy.require_signature": "deploy_require_signature", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
     "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",

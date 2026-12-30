@@ -254,7 +254,8 @@ def test_the_hosts_are_configured_in_the_file_or_the_environment(tmp_path):
     (tmp_path / "motif-ai.toml").write_text('[llm]\nmcp_allowed_hosts = ["mcp.example.com", "docs.example.org"]\n')
     cfg, _ = load_config(str(tmp_path), env={})
     assert cfg.mcp_allowed_hosts == ("mcp.example.com", "docs.example.org")
-    assert cfg.to_dict()["llm"] == {"mcp_allowed_hosts": ["mcp.example.com", "docs.example.org"], "mcp_auto_approve": []}
+    assert cfg.to_dict()["llm"] == {"mcp_allowed_hosts": ["mcp.example.com", "docs.example.org"], "mcp_auto_approve": [],
+                                         "mcp_allowed_connectors": []}
     cfg, _ = load_config(str(tmp_path), env={"MOTIF_AI_MCP_HOSTS": "a.example.com, b.example.com"})
     assert cfg.mcp_allowed_hosts == ("a.example.com", "b.example.com")
     (tmp_path / "motif-ai.toml").unlink()
