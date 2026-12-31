@@ -121,6 +121,80 @@ def breakdown(store: RunStore, run_id: str, top: int = 10) -> Dict[str, Any]:
     }
 
 
+def _change(before: Optional[float], after: Optional[float]) -> Dict[str, Any]:
+    """``{"before", "after", "change", "percent"}``: ``None`` where a side or the base is missing or zero."""
+    out: Dict[str, Any] = {"before": before, "after": after, "change": None, "percent": None}
+    if before is not None and after is not None:
+        out["change"] = round(after - before, 6)
+        if before:
+            out["percent"] = round((after - before) / before * 100, 1)
+    return out
+
+
+def diff_breakdowns(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
+    """What changed between the reports of two runs (:func:`breakdown`), after minus before.  Times are those of the
+    two records: runs of different inputs or machines differ for reasons that are not the code, so the figures say
+    what changed, not why.  Hot spots (cProfile) are not in a record and are not compared."""
+    keys = ("wall_s", "op_seconds", "parallelism", "busy_s", "idle_s")
+    out: Dict[str, Any] = {"before": before["run_id"], "after": after["run_id"],
+                           "totals": {k: _change(before.get(k), after.get(k)) for k in keys}}
+    out["totals"]["ops"] = _change(float(before["ops"]), float(after["ops"]))
+    out["critical_path_s"] = _change(before["critical_path"]["seconds"], after["critical_path"]["seconds"])
+    bw, aw = before["waits"], after["waits"]
+    causes = sorted(set(bw["by_cause_s"]) | set(aw["by_cause_s"]))
+    out["waits"] = {"queued_s": _change(bw["queued_s"], aw["queued_s"]),
+                    "by_cause_s": {c: _change(bw["by_cause_s"].get(c, 0.0), aw["by_cause_s"].get(c, 0.0))
+                                   for c in causes}}
+    a_nodes = {n["node"]: n for n in before["nodes"]}
+    b_nodes = {n["node"]: n for n in after["nodes"]}
+    rows = []
+    for name in sorted(set(a_nodes) | set(b_nodes)):
+        x, y = a_nodes.get(name), b_nodes.get(name)
+        row: Dict[str, Any] = {"node": name, "status": "changed" if x and y else ("added" if y else "removed")}
+        for key in ("ops", "run_s", "model_s", "tool_s", "cpu_s", "queued_s", "tokens"):
+            row[key] = _change(float(x[key]) if x else None, float(y[key]) if y else None)
+        rows.append(row)
+    rows.sort(key=lambda r: abs(r["run_s"]["change"] or 0.0), reverse=True)     # the biggest movers first
+    out["nodes"] = rows
+    out["note"] = ("figures are those of the two records (after minus before); a different input, load or machine "
+                   "changes them too; cProfile hot spots are not part of a record")
+    return out
+
+
+def render_diff(d: Dict[str, Any]) -> Iterator[str]:
+    def cell(c: Dict[str, Any], unit: str = "s") -> str:
+        if c["change"] is None:
+            return f"{_fmt(c['before'])} -> {_fmt(c['after'])}"
+        sign = "+" if c["change"] > 0 else ""
+        pct = f" ({sign}{c['percent']:g}%)" if c["percent"] is not None else ""
+        return f"{_fmt(c['before'])} -> {_fmt(c['after'])}  {sign}{c['change']:.3f}{unit}{pct}"
+    yield f"profile {d['before'][:12]} -> {d['after'][:12]}"
+    for key, label in (("wall_s", "wall"), ("op_seconds", "op-seconds"), ("idle_s", "idle"), ("busy_s", "busy")):
+        yield f"{label:11} {cell(d['totals'][key])}"
+    yield f"{'parallelism':11} {cell(d['totals']['parallelism'], '')}"
+    yield f"{'critical':11} {cell(d['critical_path_s'])}"
+    yield f"{'queued':11} {cell(d['waits']['queued_s'])}"
+    for cause, c in d["waits"]["by_cause_s"].items():
+        yield f"  wait {cause}: {cell(c)}"
+    yield ""
+    yield f"{'NODE':32} {'RUN_S':>26}  {'MODEL_S':>8} {'TOOL_S':>8} {'QUEUED_S':>8}  {'OPS':>7}"
+    for n in d["nodes"]:
+        def short(key: str) -> str:
+            c = n[key]
+            return "-" if c["change"] is None else f"{c['change']:+.3f}"
+        run = n["run_s"]
+        yield (f"{n['node'][:32]:32} {_fmt(run['before']):>8} -> {_fmt(run['after']):>8} {short('run_s'):>8}  "
+               f"{short('model_s'):>8} {short('tool_s'):>8} {short('queued_s'):>8}  "
+               f"{_fmt(n['ops']['before'], 0)}->{_fmt(n['ops']['after'], 0)}"
+               + ("" if n["status"] == "changed" else f"  [{n['status']}]"))
+    yield ""
+    yield "note: " + d["note"]
+
+
+def _fmt(value: Optional[float], places: int = 3) -> str:
+    return "-" if value is None else f"{value:.{places}f}"
+
+
 def _rounded(row: Dict[str, Any]) -> Dict[str, Any]:
     out = {}
     for key, value in row.items():

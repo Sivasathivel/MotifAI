@@ -247,3 +247,120 @@ def test_without_git_the_script_hash_still_decides(tmp_path, env):
     refused = motif(tmp_path, env, "replay", run["run_id"])
     assert refused.returncode == 4 and "changed since the run" in refused.stderr
     assert "not under git" in motif(tmp_path, env, "runs", "show", run["run_id"]).stdout
+
+
+# -- M7d-b: the ignore list and the runs made from a run ------------------------------------------------------
+
+@needs_git
+def test_ignored_paths_count_for_neither_dirty_nor_the_hash(repo):
+    (repo / "logs").mkdir()
+    (repo / "logs" / "a.log").write_text("noise")
+    (repo / "cache.json").write_text("{}")
+    plain = coderef.collect(str(repo))[0]
+    assert plain["dirty"] and "ignore" not in plain
+    quiet = coderef.collect(str(repo), ignore=["logs/**", "cache.json"])[0]
+    assert quiet["dirty"] is False and quiet["diff_hash"] is None and quiet["ignore"] == ["logs/**", "cache.json"]
+    (repo / "app.py").write_text(APP + "\n# real change\n")
+    base = coderef.collect(str(repo), ignore=["logs/**", "cache.json"])[0]
+    assert base["dirty"] and base["diff_hash"]
+    (repo / "logs" / "a.log").write_text("more noise")
+    (repo / "logs" / "b.log").write_text("new noise")
+    assert coderef.collect(str(repo), ignore=["logs/**", "cache.json"])[0]["diff_hash"] == base["diff_hash"]
+    assert coderef.collect(str(repo))[0]["diff_hash"] != base["diff_hash"]               # without the list it counts
+
+
+@needs_git
+def test_a_tracked_file_that_changes_can_be_ignored_too(repo):
+    (repo / "app.py").write_text(APP + "\n# edit\n")
+    assert coderef.collect(str(repo), ignore=["app.py"])[0]["dirty"] is False
+
+
+@needs_git
+def test_the_patterns_are_from_the_repository_root_even_from_a_subfolder(repo):
+    (repo / "sub").mkdir()
+    (repo / "sub" / "run.py").write_text("print(1)\n")
+    git(repo, "add", "sub/run.py")
+    git(repo, "commit", "-q", "-m", "sub")
+    (repo / "out").mkdir()
+    (repo / "out" / "x").write_text("1")
+    assert coderef.collect(str(repo / "sub"), ignore=["out/**"])[0]["dirty"] is False
+    assert coderef.collect(str(repo / "sub"), ignore=["sub/out/**"])[0]["dirty"] is True
+
+
+def test_bad_patterns_are_refused():
+    for bad in ("/etc/passwd", "../x", "a/../b", ":(top)x", ":!x", "!x", "~x", "", "  ", "a\nb", "a\x00b", "x" * 201):
+        with pytest.raises(ValueError):
+            coderef.check_ignore([bad])
+    with pytest.raises(ValueError, match="at most"):
+        coderef.check_ignore([f"p{i}" for i in range(101)])
+    with pytest.raises(ValueError):
+        coderef.check_ignore([3])                                                      # type: ignore[list-item]
+    assert coderef.check_ignore(["a/**", "a/**", "b*.log"]) == ("a/**", "b*.log")      # duplicates dropped, order kept
+
+
+@needs_git
+def test_a_bad_pattern_gives_no_reference_not_a_crash(repo):
+    assert coderef.collect(str(repo), ignore=["../x"])[0] == {"source": "none"}
+
+
+@needs_git
+def test_the_config_key_is_checked_and_reaches_the_run(repo, tmp_path, env):
+    (repo / "motif-ai.toml").write_text('"runtime.code_ignore" = ["out/**"]\n')
+    (repo / "out").mkdir()
+    (repo / "out" / "x").write_text("1")
+    git(repo, "add", "motif-ai.toml")
+    git(repo, "commit", "-q", "-m", "cfg")
+    done = motif(repo, env, "run", str(repo / "app.py"))
+    assert done.returncode == 0, done.stderr
+    store = store_of(tmp_path)
+    ref = json.loads(store.list_runs()[0]["code_ref"])
+    store.close()
+    assert ref["dirty"] is False and ref["ignore"] == ["out/**"]
+    (repo / "motif-ai.toml").write_text('"runtime.code_ignore" = ["../x"]\n')
+    bad = motif(repo, env, "run", str(repo / "app.py"))
+    assert bad.returncode != 0 and "runtime.code_ignore" in bad.stderr
+
+
+def _row(run_id, parent, started, commit="a", kind=None, status="finished"):
+    row = {"run_id": run_id, "started": started, "status": status, "code_ref": json.dumps(ref(commit * 40)),
+           "code_hash": commit}
+    if parent:
+        row["parent_run_id"] = parent
+    if kind:
+        row["kind"] = kind
+    return row
+
+
+def test_descendants_are_the_replays_and_their_replays_oldest_first():
+    rows = [_row("root", None, 1), _row("r1", "root", 2, "a"), _row("r2", "root", 3, "b"),
+            _row("r1a", "r1", 4, "b"), _row("other", None, 5), _row("orphan", "missing", 6)]
+    got = coderef.descendants(rows, "root")
+    assert [(d["run_id"], d["depth"]) for d in got] == [("r1", 1), ("r2", 1), ("r1a", 2)]
+    assert [d["changed"] for d in got] == [False, True, True]
+    assert got[0]["parent_run_id"] == "root" and got[0]["kind"] == "run"
+    assert coderef.descendants(rows, "other") == [] and coderef.descendants(rows, "nope") == []
+
+
+def test_descendants_are_bounded_and_a_cycle_ends():
+    chain = [_row("n0", None, 0)] + [_row(f"n{i}", f"n{i - 1}", i) for i in range(1, 30)]
+    assert len(coderef.descendants(chain, "n0", depth=3)) == 3
+    assert len(coderef.descendants(chain, "n0", limit=5)) == 5
+    loop = [dict(_row("a", "b", 1)), dict(_row("b", "a", 2))]
+    assert [d["run_id"] for d in coderef.descendants(loop, "a")] == ["b"]
+
+
+@needs_git
+def test_runs_show_history_lists_the_replays(repo, tmp_path, env):
+    first = motif(tmp_path, env, "run", str(repo / "app.py"))
+    assert first.returncode == 0, first.stderr
+    store = store_of(tmp_path)
+    run = store.list_runs()[0]["run_id"]
+    store.close()
+    assert motif(tmp_path, env, "replay", run).returncode == 0
+    shown = motif(tmp_path, env, "runs", "show", run, "--history", "--json")
+    assert shown.returncode == 0, shown.stderr
+    data = json.loads(shown.stdout)
+    assert [h["run_id"] for h in data["history"]] == [run]
+    assert len(data["descendants"]) == 1 and data["descendants"][0]["parent_run_id"] == run
+    text = motif(tmp_path, env, "runs", "show", run, "--history").stdout
+    assert "made from it (1)" in text

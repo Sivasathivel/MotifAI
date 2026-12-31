@@ -189,3 +189,67 @@ def test_the_breakdown_handles_the_edges(tmp_path):
     path, seconds = profiling._critical_path(rows, edges)
     assert seconds in (2.0, 3.0) and len(path) <= 2
     assert profiling._critical_path([], []) == ([], 0.0)
+
+
+# -- M8a-b: profile --diff ------------------------------------------------------------------------------------
+
+def _report(run, wall, nodes, cp=1.0, queued=0.0, causes=None):
+    return {"run_id": run, "wall_s": wall, "op_seconds": wall, "parallelism": 1.0, "busy_s": wall, "idle_s": 0.0,
+            "ops": sum(n["ops"] for n in nodes), "critical_path": {"seconds": cp},
+            "waits": {"queued_s": queued, "by_cause_s": causes or {}}, "nodes": nodes}
+
+
+def _node(name, run_s, ops=1, **kw):
+    base = {"node": name, "ops": ops, "run_s": run_s, "model_s": 0.0, "tool_s": 0.0, "cpu_s": 0.0,
+            "queued_s": 0.0, "tokens": 0}
+    base.update(kw)
+    return base
+
+
+def test_the_diff_says_what_moved_after_minus_before():
+    before = _report("run-a", 2.0, [_node("w:A", 1.0, model_s=0.9), _node("w:B", 0.5), _node("w:Old", 0.2)],
+                     cp=1.5, queued=0.4, causes={"agent_fifo": 0.4})
+    after = _report("run-b", 1.0, [_node("w:A", 0.4, model_s=0.3), _node("w:B", 0.5), _node("w:New", 0.1)],
+                    cp=0.8, queued=0.1, causes={"provider": 0.1})
+    d = profiling.diff_breakdowns(before, after)
+    assert d["totals"]["wall_s"] == {"before": 2.0, "after": 1.0, "change": -1.0, "percent": -50.0}
+    assert d["critical_path_s"]["change"] == pytest.approx(-0.7)
+    assert d["waits"]["by_cause_s"]["agent_fifo"]["change"] == pytest.approx(-0.4)
+    assert d["waits"]["by_cause_s"]["provider"]["change"] == pytest.approx(0.1)
+    nodes = {n["node"]: n for n in d["nodes"]}
+    assert nodes["w:A"]["run_s"]["change"] == pytest.approx(-0.6) and nodes["w:A"]["model_s"]["change"] == pytest.approx(-0.6)
+    assert nodes["w:Old"]["status"] == "removed" and nodes["w:New"]["status"] == "added"
+    assert nodes["w:New"]["run_s"]["change"] is None and nodes["w:B"]["run_s"]["change"] == 0.0
+    assert d["nodes"][0]["node"] == "w:A"                                      # the biggest mover first
+    text = "\n".join(profiling.render_diff(d))
+    assert "wall" in text and "w:Old" in text and "[removed]" in text and "-50%" in text
+
+
+def test_a_change_from_nothing_has_no_percent():
+    d = profiling._change(0.0, 1.0)
+    assert d["change"] == 1.0 and d["percent"] is None
+    assert profiling._change(None, 1.0)["change"] is None
+
+
+def test_profile_diff_compares_two_recorded_runs(tmp_path, app):
+    script, env = app
+    runs = []
+    for _ in range(2):
+        done = motif(tmp_path, env, "profile", str(script), "--json", "--no-cprofile")
+        assert done.returncode == 0, done.stderr
+        runs.append(report_of(done)["profile"]["run_id"])
+    done = motif(tmp_path, env, "profile", "--diff", runs[0], runs[1], "--json")
+    assert done.returncode == 0, done.stderr
+    d = json.loads(done.stdout)["profile_diff"]
+    assert d["before"] == runs[0] and d["after"] == runs[1] and {n["node"] for n in d["nodes"]} == {"w:A", "w:B"}
+    text = motif(tmp_path, env, "profile", "--diff", runs[0][:12], runs[1][:12])
+    assert text.returncode == 0 and "wall" in text.stdout and "NODE" in text.stdout
+
+
+def test_profile_diff_refuses_other_arguments_and_unknown_runs(tmp_path, app):
+    script, env = app
+    for args in ([str(script)], ["--run", "x"], ["--no-cprofile"], ["--", "a"]):
+        done = motif(tmp_path, env, "profile", "--diff", "a", "b", *args)
+        assert done.returncode != 0 and done.stdout == "", args
+    missing = motif(tmp_path, env, "profile", "--diff", "nope", "nope2")
+    assert missing.returncode != 0 and missing.stdout == ""

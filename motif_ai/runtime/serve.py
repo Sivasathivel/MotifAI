@@ -47,7 +47,8 @@ DEFAULT_IDLE_S = 900.0
 DEFAULT_MAX_MESSAGE = 1 << 20
 EVENTS_BUFFER = 1000
 HEARTBEAT_S = 15.0
-PROGRESS_S = 15.0                          # a waiting call tells a client that asked for progress
+PROGRESS_S = 15.0                          # a waiting call tells a client that asked for progress (the default)
+PROGRESS_MIN_S, PROGRESS_MAX_S = 1.0, 600.0
 ANSWER_TOOL = "motif_answer"
 _connection: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
     "motif_serve_connection", default=None)
@@ -89,6 +90,7 @@ class Options:
     sock: Any = None                       # the listening socket, bound before anything is recorded
     protocol_out: Any = None               # stdio: the real standard output, kept for the protocol
     interrupt_timeout_s: float = 300.0     # how long a call waits for an answer (0: no limit)
+    progress_interval_s: float = PROGRESS_S    # how often a waiting call tells a client that asked for progress
     allow_mcp_answers: bool = False        # offer the tool motif_answer
     approve: tuple = ()                    # interrupt points, as `run` takes them
     pause_before: tuple = ()
@@ -246,7 +248,7 @@ class Service:
         self.sessions, self.surface, self.options, self.redact = sessions, surface, options, redact
         self.draining = False
         self.controller = controller                # answers interrupts (mode "serve"), None in unit tests
-        self.progress_s = PROGRESS_S
+        self.progress_s = options.progress_interval_s
         self.uvicorn: Any = None
         self.per_client = sessions.shared is None
         wf_name = surface["name"]
@@ -295,7 +297,8 @@ class Service:
                                   mimeType="application/json"),
                    types.Resource(uri=f"workflow://{wf_name}/pending", name="pending",
                                   description="Interrupts calls of this connection's session are waiting "
-                                              "for an answer to (payloads redacted).",
+                                              "for an answer to (payloads redacted). Add ?session=KEY "
+                                              "to read another session's.",
                                   mimeType="application/json")]
             for _, (agent, _) in surface["tools"].items():
                 out.append(types.Resource(
@@ -412,15 +415,35 @@ class Service:
             return _text(str(exc), True)
         return _text(f"answered {key!r}")
 
+    def _pending_of(self, uri: str, prefix: str) -> Optional[Any]:
+        """The session a ``pending`` address names: ``None`` when the address is not the pending resource,
+        ``""`` for this connection's own, else the key after ``?session=`` (checked as a session key).  Anyone
+        with the access token may name any session, as with the ``session`` argument of a call."""
+        base, _, query = uri.partition("?")
+        if base != prefix + "pending":
+            return None
+        if not query:
+            return ""
+        from urllib.parse import parse_qs
+        found = parse_qs(query, keep_blank_values=True, strict_parsing=False)
+        if set(found) != {"session"} or len(found["session"]) != 1:
+            raise ValueError("the pending resource takes one optional query: ?session=KEY")
+        if not self.per_client:
+            raise ValueError("this service has one shared conversation: there are no sessions to name")
+        return check_key(found["session"][0])
+
     async def read(self, uri: str) -> str:
+        prefix = f"workflow://{self.surface['name']}/"
+        named = self._pending_of(uri, prefix)
+        if named:                                    # a session named by the address: nothing of ours to open
+            return json.dumps(self.pending(named), indent=2, default=str)
         key = _connection.get() or uuid.uuid4().hex
         entry = await self.sessions.acquire(key, connection=True)
         try:
             wf = entry.wf
-            prefix = f"workflow://{self.surface['name']}/"
             if uri == prefix + "beliefs":
                 return json.dumps(wf.beliefs.snapshot(), indent=2, default=str)
-            if uri == prefix + "pending":
+            if named == "":
                 return json.dumps(self.pending(key if self.per_client else None), indent=2, default=str)
             for _, (agent, _) in self.surface["tools"].items():
                 if uri == f"{prefix}agents/{agent}/history":
@@ -781,6 +804,8 @@ def prepare(options: Options, env=None) -> None:
         raise ServeError("--max-ops must be at least 1")
     if options.interrupt_timeout_s < 0:
         raise ServeError("--interrupt-timeout-s must not be negative")
+    if not PROGRESS_MIN_S <= options.progress_interval_s <= PROGRESS_MAX_S:
+        raise ServeError(f"--progress-interval-s must be from {PROGRESS_MIN_S:g} to {PROGRESS_MAX_S:g} seconds")
     try:
         import mcp  # noqa: F401
         import uvicorn  # noqa: F401

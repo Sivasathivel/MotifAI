@@ -457,12 +457,15 @@ def _runs_show(ns) -> int:
             sys.stdout.write(store.read_blob(row["code_snapshot"]))
             return 0
         nodes = store.ops_summary(row["run_id"], ns.workflow, ns.agent, ns.node)
-        history = coderef.history({r["run_id"]: r for r in store.list_runs()}, row) if ns.history else None
+        every = {r["run_id"]: r for r in store.list_runs()} if ns.history else {}
+        history = coderef.history(every, row) if ns.history else None
+        later = coderef.descendants(every.values(), row["run_id"]) if ns.history else None
     finally:
         store.close()
     run = _public(row)
     if ns.json:
-        _emit({"run": run, "nodes": nodes, **({"history": history} if history is not None else {})})
+        _emit({"run": run, "nodes": nodes, **({"history": history, "descendants": later}
+                                              if history is not None else {})})
         return 0
     print(f"run          {run['run_id']}")
     print(f"application  {run['application_id']}")
@@ -476,6 +479,11 @@ def _runs_show(ns) -> int:
         for h in history:
             print(f"  {h['run_id']}  {h['kind']:4} {h['status']:10} {_fmt_time(h['started'])}  {h['code']}"
                   + ("   (code changed from the run below)" if h.get("changed") else ""))
+        if later:
+            print("made from it " + f"({len(later)})")
+            for d in later:
+                print(f"  {'  ' * (d['depth'] - 1)}{d['run_id']}  {d['kind']:4} {d['status']:10} "
+                      f"{_fmt_time(d['started'])}  {d['code']}" + ("   (code changed from its source)" if d["changed"] else ""))
     if run.get("error"):
         print(f"error        {run['error']['type']}: {run['error']['message']}")
         print("\n" + run["error"]["traceback"].rstrip())
@@ -856,8 +864,10 @@ def _profile(ns, app_args: List[str]) -> int:
     from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run, open_all
     if ns.top < 1:
         raise CliError("--top must be at least 1")
+    if ns.diff:
+        return _profile_diff(ns, app_args)
     if bool(ns.path) == bool(ns.run):
-        raise CliError("give an application PATH to run, or --run RUN to read a recorded run")
+        raise CliError("give an application PATH to run, or --run RUN to read a recorded run, or --diff A B")
     if ns.run and (app_args or ns.no_cprofile or ns.pstats or ns.parallelism or ns.config):
         raise CliError("--run reads a record: arguments, --no-cprofile, --pstats, --config and --parallelism "
                        "belong to running a PATH")
@@ -912,6 +922,32 @@ def _profile(ns, app_args: List[str]) -> int:
         print()
         _write_lines(profiling.render(report, hot))
     return code if ns.path else 0
+
+
+def _profile_diff(ns, app_args: List[str]) -> int:
+    """Compare the records of two runs (no code is run)."""
+    from motif_ai.runtime import profiling
+    from motif_ai.runtime.runstore import AmbiguousRun, RunNotFound, find_run
+    if ns.path or ns.run or app_args or ns.no_cprofile or ns.pstats or ns.parallelism or ns.config:
+        raise CliError("--diff A B reads two records: no PATH, --run, arguments or run options with it")
+    reports = []
+    for ref in ns.diff:
+        try:
+            store, row = find_run(ref)
+        except (RunNotFound, AmbiguousRun) as exc:
+            raise CliError(str(exc)) from None
+        try:
+            if row.get("kind") == "eval":
+                raise CliError(f"run {row['run_id']} is an eval run, not an application run")
+            reports.append(profiling.breakdown(store, row["run_id"], ns.top))
+        finally:
+            store.close()
+    diff = profiling.diff_breakdowns(*reports)
+    if ns.json:
+        _emit({"profile_diff": diff})
+    else:
+        _write_lines(profiling.render_diff(diff))
+    return 0
 
 
 def _versions(ns) -> int:
@@ -1102,6 +1138,7 @@ def _serve(ns) -> int:
                             token=token, ready_file=ns.ready_file, max_sessions=ns.max_sessions,
                             idle_s=ns.session_idle_s, max_message=ns.max_message_bytes,
                             max_ops=ns.max_ops, interrupt_timeout_s=ns.interrupt_timeout_s,
+                            progress_interval_s=ns.progress_interval_s,
                             allow_mcp_answers=ns.allow_mcp_answers, approve=tuple(ns.approve),
                             pause_before=tuple(ns.pause_before), pause_after=tuple(ns.pause_after),
                             pause_on=tuple(ns.pause_on))

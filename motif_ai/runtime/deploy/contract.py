@@ -43,7 +43,7 @@ def check(row: Dict[str, Any], commit: str, root: str, installed_sdk: str, allow
         if not allow_dirty_run:
             raise DeployError(7, f"run {run_id[:12]} ran uncommitted changes on {commit[:12]}",
                               "commit them and run again, or pass --allow-dirty-run (the image holds the commit only)")
-        current, _ = coderef.collect(root)
+        current, _ = coderef.collect(root, ignore=ref.get("ignore") or ())     # as the run was recorded
         if current.get("commit") != commit or not ref.get("diff_hash") or current.get("diff_hash") != ref.get("diff_hash"):
             raise DeployError(7, f"the changes the run saw on {commit[:12]} are not the changes in the working tree now",
                               "commit them, so that the run and the image are the same code")

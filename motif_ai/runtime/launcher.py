@@ -14,7 +14,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import runpy
 import signal
 import sys
@@ -508,7 +507,8 @@ def _close_journal(journal: Optional[RunJournal], status: str, store: RunStore,
 
 def _code_identity(script: str, config: Config):
     """``(code reference, diff text or None)`` of the repository the script lives in (M7d)."""
-    return coderef.collect(os.path.dirname(os.path.abspath(script)), config.code_snapshot == "diff")
+    return coderef.collect(os.path.dirname(os.path.abspath(script)), config.code_snapshot == "diff",
+                           config.code_ignore)
 
 
 def _keep_snapshot(store: RunStore, run_id: str, diff: Optional[str], redactor: Any) -> None:

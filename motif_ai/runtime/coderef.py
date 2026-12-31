@@ -11,6 +11,11 @@ Safety and cost, because this runs at every launch:
   ``core.fsmonitor`` (which can run programs named by a repository's config) are switched off;
 * one overall budget (``BUDGET_S``) for all of them; when git is missing, the directory is not in a repository,
   git refuses it or the budget runs out, the reference is ``{"source": "none"}`` and the run goes on;
+* ``runtime.code_ignore`` names paths (git globs from the repository root, ``**`` allowed) that an application
+  writes into its own repository (logs, caches, outputs): they count for neither "dirty" nor the change hash.
+  Git does the matching (``:(top,exclude,glob)`` pathspecs); a pattern that is absolute, climbs (``..``), begins
+  with ``:`` (git's own pathspec syntax) or holds a control character is refused, and the patterns used are
+  recorded in the reference (``"ignore"``), so that two runs are compared with the same rules;
 * the change hash reads at most ``HASH_CAP`` bytes (diff and untracked files together); beyond it the hash is
   ``None`` and comparisons fall back to the entry-script hash.
 
@@ -22,11 +27,13 @@ import hashlib
 import os
 import subprocess
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 BUDGET_S = 5.0                      # all git calls of one launch together
 HASH_CAP = 64 << 20                 # bytes read to hash uncommitted changes
 SNAPSHOT_CAP = 1 << 20              # bytes of diff kept when runtime.code_snapshot is diff
+MAX_IGNORE = 100                    # patterns of runtime.code_ignore
+MAX_IGNORE_LEN = 200
 NONE: Dict[str, Any] = {"source": "none"}
 
 _GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-c", "protocol.ext.allow=never")
@@ -92,25 +99,53 @@ class _Git:
         return complete, head[:keep], len(head) > keep
 
 
-def collect(directory: str, snapshot: bool = False) -> Tuple[Dict[str, Any], Optional[str]]:
+def check_ignore(patterns: Iterable[str]) -> Tuple[str, ...]:
+    """The patterns of ``runtime.code_ignore``, checked.  Raises ``ValueError`` naming the first bad one."""
+    out: List[str] = []
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("a code_ignore pattern is a non-empty string")
+        if len(pattern) > MAX_IGNORE_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in pattern):
+            raise ValueError(f"code_ignore pattern {pattern[:40]!r}: too long or holds a control character")
+        if pattern.startswith(("/", ":", "!", "\\")) or pattern.startswith("~") \
+                or any(part == ".." for part in pattern.replace("\\", "/").split("/")):
+            raise ValueError(f"code_ignore pattern {pattern!r}: write it from the repository root, without "
+                             "'/', '~', '!', ':' or '..' at the start or '..' inside")
+        out.append(pattern)
+    if len(out) > MAX_IGNORE:
+        raise ValueError(f"code_ignore takes at most {MAX_IGNORE} patterns")
+    return tuple(dict.fromkeys(out))
+
+
+def _pathspec(ignore: Tuple[str, ...]) -> List[str]:
+    """``["--", ":(top)", ":(top,exclude,glob)PATTERN", ...]``: everything in the repository but these (git does
+    the matching); empty without patterns, so that git's own behaviour is unchanged."""
+    if not ignore:
+        return []
+    return ["--", ":(top)", *(f":(top,exclude,glob){p}" for p in ignore)]
+
+
+def collect(directory: str, snapshot: bool = False, ignore: Iterable[str] = ()) -> Tuple[Dict[str, Any], Optional[str]]:
     """``(reference, diff text)`` of the repository holding ``directory``.  The diff text is None unless
     ``snapshot`` was asked, the tree is dirty and the diff fits ``SNAPSHOT_CAP`` (the reference then says
-    ``snapshot: "diff"``, or ``"too_large"`` / ``"none"`` when it was asked and cannot be kept)."""
+    ``snapshot: "diff"``, or ``"too_large"`` / ``"none"`` when it was asked and cannot be kept).  ``ignore``:
+    paths that do not count as changes (see :func:`check_ignore`; a bad pattern makes the reference ``none``)."""
     try:
-        return _collect(directory, snapshot)
+        return _collect(directory, snapshot, check_ignore(ignore))
     except (OSError, subprocess.SubprocessError, TimeoutError, ValueError):
         return dict(NONE), None
 
 
-def _collect(directory: str, snapshot: bool) -> Tuple[Dict[str, Any], Optional[str]]:
+def _collect(directory: str, snapshot: bool, ignore: Tuple[str, ...] = ()) -> Tuple[Dict[str, Any], Optional[str]]:
     git = _Git(directory, BUDGET_S)
+    spec = _pathspec(ignore)
     top = git.text("rev-parse", "--show-toplevel")
     if not top:
         return dict(NONE), None
     commit = git.text("rev-parse", "--verify", "-q", "HEAD")      # None in a repository without commits
     branch = git.text("symbolic-ref", "-q", "--short", "HEAD") or None
     tags = sorted(t for t in (git.text("tag", "--points-at", "HEAD") or "").split("\n") if t) if commit else []
-    status = git.text("status", "--porcelain", "--untracked-files=normal")
+    status = git.text("status", "--porcelain", "--untracked-files=normal", *spec)
     dirty = bool(status)
     diff_hash: Optional[str] = None
     diff_text: Optional[str] = None
@@ -121,10 +156,10 @@ def _collect(directory: str, snapshot: bool) -> Tuple[Dict[str, Any], Optional[s
         complete = True
         head, more = b"", False
         if commit:
-            complete, head, more = git.stream(("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"),
+            complete, head, more = git.stream(("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", *spec),
                                               digest, keep)
         if complete:
-            complete = _hash_untracked(git, top, digest)
+            complete = _hash_untracked(git, top, digest, spec)
         diff_hash = digest.hexdigest() if complete else None
         if snapshot:
             if more or not complete:
@@ -137,12 +172,14 @@ def _collect(directory: str, snapshot: bool) -> Tuple[Dict[str, Any], Optional[s
                            "dirty": dirty, "diff_hash": diff_hash, "root": top}
     if note:
         ref["snapshot"] = note
+    if ignore:
+        ref["ignore"] = list(ignore)
     return ref, diff_text
 
 
-def _hash_untracked(git: _Git, top: str, digest: Any) -> bool:
+def _hash_untracked(git: _Git, top: str, digest: Any, spec: Sequence[str] = ()) -> bool:
     """Add the names and contents of untracked (not ignored) files; False when over the cap."""
-    names = git.text("ls-files", "-o", "--exclude-standard", "-z", "--full-name")
+    names = git.text("ls-files", "-o", "--exclude-standard", "-z", "--full-name", *spec)
     budget = HASH_CAP
     for name in sorted(n for n in (names or "").split("\0") if n):
         path = os.path.join(top, name)
@@ -275,4 +312,37 @@ def history(rows_by_id: Dict[str, Dict[str, Any]], row: Dict[str, Any], limit: i
         out[-1]["changed"] = False
     for item in out:
         item.pop("_ref"), item.pop("_hash")
+    return out
+
+
+def descendants(rows: Iterable[Dict[str, Any]], run_id: str, limit: int = 200, depth: int = 8) -> List[Dict[str, Any]]:
+    """The runs made from ``run_id`` (its replays and resumes), and theirs in turn, oldest first: each with its
+    ``depth`` (1 for a direct one), kind, status, start and code reference, and ``changed`` where its code differs
+    from that of the run it came from.  At most ``limit`` runs and ``depth`` generations (a cycle ends)."""
+    children: Dict[str, List[Dict[str, Any]]] = {}
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        by_id[row["run_id"]] = row
+        if row.get("parent_run_id"):
+            children.setdefault(row["parent_run_id"], []).append(row)
+    out: List[Dict[str, Any]] = []
+    seen = {run_id}
+    frontier = [(run_id, 0)]
+    while frontier and len(out) < limit:
+        parent, level = frontier.pop(0)
+        if level >= depth:
+            continue
+        for row in sorted(children.get(parent, []), key=lambda r: (r.get("started") or 0.0, r["run_id"])):
+            if row["run_id"] in seen or len(out) >= limit:
+                continue
+            seen.add(row["run_id"])
+            ref, before = parse(row.get("code_ref")), parse(by_id[parent].get("code_ref"))
+            verdict = compare(before, ref)[0]
+            changed = verdict == "differs" or (verdict == "unknown" and bool(
+                by_id[parent].get("code_hash") and row.get("code_hash")
+                and by_id[parent]["code_hash"] != row["code_hash"]))
+            out.append({"run_id": row["run_id"], "parent_run_id": parent, "depth": level + 1,
+                        "kind": row.get("kind") or "run", "status": row["status"], "started": row["started"],
+                        "code": label(ref), "changed": changed})
+            frontier.append((row["run_id"], level + 1))
     return out

@@ -73,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
                           "(adds debug detail)")
 
     prof = sub.add_parser("profile", help="where the time of a run went (run it with cProfile, or read a recorded run)",
-                          usage=f"{PROG} profile (PATH | --run RUN) [--top N] [--json] [--no-cprofile] "
+                          usage=f"{PROG} profile (PATH | --run RUN | --diff A B) [--top N] [--json] [--no-cprofile] "
                                 "[--pstats FILE] [--config F] [--parallelism on|off] [-p LEVEL] [-- ARGS]",
                           description="PATH runs the application under the runtime as a normal recorded run "
                                       "(tagged motif.profile=ID) with cProfile on, then reports. cProfile slows "
@@ -81,9 +81,11 @@ def _build_parser() -> argparse.ArgumentParser:
                                       "--run RUN on a run recorded without it, gives timings. The report has the "
                                       "wall clock, parallelism, the critical path, why ops waited (provider, "
                                       "agent FIFO, CPU permits), a table by node, the slowest ops and the "
-                                      "hot spots.")
+                                      "hot spots. --diff A B compares the records of two runs (what moved, node by node; "
+                                      "no code is run).")
     prof.add_argument("path", nargs="?", metavar="PATH")
     prof.add_argument("--run", metavar="RUN", help="report a recorded run; no code is run")
+    prof.add_argument("--diff", nargs=2, metavar=("A", "B"), help="compare two recorded runs (after minus before)")
     prof.add_argument("--top", type=int, default=10, metavar="N")
     prof.add_argument("--json", action="store_true")
     prof.add_argument("--no-cprofile", action="store_true")
@@ -388,6 +390,9 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--interrupt-timeout-s", type=float, default=300.0, metavar="SECONDS",
                      help="how long a call waits for an answer before it fails (default 300; 0: no "
                           "limit); the server is never suspended")
+    srv.add_argument("--progress-interval-s", type=float, default=15.0, metavar="SECONDS",
+                     help="how often a call that waits for an answer tells a client that asked for progress "
+                          "(1 to 600; default 15)")
     srv.add_argument("--allow-mcp-answers", action="store_true",
                      help="add the tool motif_answer so an MCP client can answer the interrupts of "
                           "its own session; off by default, because a client that is a language "

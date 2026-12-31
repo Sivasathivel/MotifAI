@@ -300,3 +300,53 @@ def test_the_timeout_must_not_be_negative(tmp_path, env):
     done = motif(tmp_path, env, "serve", str(tmp_path / "app.py"), "--workflow", "make", "--port", "0",
                  "--interrupt-timeout-s", "-1")
     assert done.returncode == 2 and "interrupt-timeout" in done.stderr
+
+
+# -- M8b-b: the progress interval and the pending resource of a named session --------------------------------
+
+async def test_pending_of_a_named_session_and_of_one_s_own(tmp_path, env, desk):
+    s = desk()
+    run = run_id(tmp_path)
+    async with client(s.url) as c:
+        call = asyncio.create_task(c.call_tool("Asker", {"message": "go", "session": "named"}))
+        await asyncio.to_thread(waiting, tmp_path, env, run)
+        mine = json.loads((await c.read_resource("workflow://desk/pending")).contents[0].text)
+        theirs = json.loads((await c.read_resource("workflow://desk/pending?session=named")).contents[0].text)
+        other = json.loads((await c.read_resource("workflow://desk/pending?session=nobody")).contents[0].text)
+        assert mine == [] and other == []                 # this connection's own session waits for nothing
+        assert [row["key"] for row in theirs] == ["ask:named"] and "hunter7" not in json.dumps(theirs)
+        for bad in ("?session=", "?session=a/b", "?session=a&session=b", "?other=1", "?session=" + "x" * 101):
+            with pytest.raises(Exception):
+                await c.read_resource("workflow://desk/pending" + bad)
+        await asyncio.to_thread(answer, tmp_path, env, run, "ask:named", "--json", "1")
+        await asyncio.wait_for(call, 20)
+
+
+async def test_a_shared_conversation_has_no_sessions_to_name(tmp_path, env):
+    from motif_ai.runtime import serve
+
+    class Fake:
+        per_client = False
+        surface = {"name": "desk", "tools": {}}
+    with pytest.raises(ValueError, match="no sessions"):
+        serve.Service._pending_of(Fake(), "workflow://desk/pending?session=a", "workflow://desk/")
+    assert serve.Service._pending_of(Fake(), "workflow://desk/pending", "workflow://desk/") == ""
+    assert serve.Service._pending_of(Fake(), "workflow://desk/beliefs", "workflow://desk/") is None
+
+
+def test_the_progress_interval_is_checked_and_given_to_the_service(tmp_path, env):
+    for bad in ("0.5", "601", "nan"):
+        (tmp_path / "app.py").write_text("x = 1\n")
+        done = motif(tmp_path, env, "serve", "app.py", "--workflow", "x", "--progress-interval-s", bad)
+        assert done.returncode != 0 and done.stdout == "", bad
+        assert "--progress-interval-s must be from 1 to 600" in done.stderr, done.stderr
+
+
+def test_the_service_waits_as_long_as_the_option_says():
+    from motif_ai.runtime import serve
+
+    class Sessions:
+        shared = None
+    service = serve.Service(Sessions(), {"name": "desk", "tools": {}}, serve.Options(attr="x", progress_interval_s=2.5),
+                            lambda v: v)
+    assert service.progress_s == 2.5 and serve.Options(attr="x").progress_interval_s == serve.PROGRESS_S == 15.0

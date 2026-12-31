@@ -77,6 +77,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runtime.agent_fifo_timeout_s": ("num", 0, "MOTIF_AI_AGENT_FIFO_TIMEOUT_S"),
     "runtime.agent_fifo_on_timeout": ("enum", ("warn", "raise"), "MOTIF_AI_AGENT_FIFO_ON_TIMEOUT"),
     "runtime.code_snapshot": ("enum", ("off", "diff"), "MOTIF_AI_CODE_SNAPSHOT"),
+    "runtime.code_ignore": ("strs", None, None),
     "runtime.episode_concurrency": ("enum", ("on", "off"), "MOTIF_AI_EPISODE_CONCURRENCY"),
     "runtime.providers": ("providers", None, None),
     "runtime.adaptive_providers": ("strs", None, None),
@@ -151,6 +152,7 @@ class Config:
     embedder_threads: Any = "auto"         # "auto" or an int: ONNX threads (MEMCHG-4)
     agent_fifo: str = "on"                 # on: calls to one agent run in issue order (FR-SCH-02)
     agent_fifo_timeout_s: float = 60.0     # a call waiting this long for its turn is reported; 0 = never
+    code_ignore: Tuple[str, ...] = ()      # git globs (from the repository root) left out of the code reference's change hash
     code_snapshot: str = "off"             # diff: keep the (redacted) uncommitted diff of a dirty git tree with the run
     agent_fifo_on_timeout: str = "warn"    # warn: log it and keep waiting; raise: AgentQueueTimeoutError
     episode_concurrency: str = "on"        # on: the agents of an episode round run together (FR-EPI-01)
@@ -245,7 +247,7 @@ class Config:
                 "embedder_threads": self.embedder_threads,
                 "agent_fifo": self.agent_fifo, "agent_fifo_timeout_s": self.agent_fifo_timeout_s,
                 "agent_fifo_on_timeout": self.agent_fifo_on_timeout,
-                "code_snapshot": self.code_snapshot,
+                "code_snapshot": self.code_snapshot, "code_ignore": list(self.code_ignore),
                 "episode_concurrency": self.episode_concurrency,
                 "providers": {k: {"max_concurrency": v} for k, v in self.providers.items()},
                 "adaptive_providers": list(self.adaptive_providers),
@@ -292,7 +294,7 @@ _FIELD_OF_KEY = {
     "runtime.embedder_threads": "embedder_threads", "runtime.agent_fifo": "agent_fifo",
     "runtime.agent_fifo_timeout_s": "agent_fifo_timeout_s",
     "runtime.agent_fifo_on_timeout": "agent_fifo_on_timeout",
-    "runtime.code_snapshot": "code_snapshot",
+    "runtime.code_snapshot": "code_snapshot", "runtime.code_ignore": "code_ignore",
     "runtime.episode_concurrency": "episode_concurrency",
     "observability.capture": "capture", "observability.redact_patterns": "redact_patterns",
     "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "llm.mcp_auto_approve": "mcp_auto_approve", "llm.mcp_allowed_connectors": "mcp_allowed_connectors", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.sign_command": "deploy_sign_command", "deploy.sign_env": "deploy_sign_env", "deploy.verify_command": "deploy_verify_command", "deploy.require_signature": "deploy_require_signature", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
@@ -520,6 +522,12 @@ def load_config(start_dir: str, *, config_file: Optional[str] = None,
     if lacking:
         raise ConfigError("runtime.adaptive_providers: no max_concurrency (the ceiling) in "
                           f"[runtime.providers] for {', '.join(lacking)}")
+    if values.get("code_ignore"):
+        from motif_ai.runtime import coderef
+        try:
+            values["code_ignore"] = coderef.check_ignore(values["code_ignore"])
+        except ValueError as exc:
+            raise ConfigError(f"runtime.code_ignore: {exc}") from None
     keep = agentos_runs_keep(env)
     if keep is not None:                       # Agent OS is authoritative for retention
         values["runs_keep"] = keep
