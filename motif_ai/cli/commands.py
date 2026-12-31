@@ -603,8 +603,10 @@ def _eval(ns) -> int:
         return _eval_capture(ns)
     if ns.target == "show":
         return _eval_show(ns)
+    if ns.target == "diff":
+        return _eval_diff(ns)
     if ns.rest:
-        raise CliError(f"unexpected argument(s) {ns.rest}: eval takes one suite (or capture RUN, show RUN)")
+        raise CliError(f"unexpected argument(s) {ns.rest}: eval takes one suite (or capture RUN, show RUN, diff A B)")
     if ns.max_cost is not None and (ns.max_cost <= 0 or ns.mode != "live"):
         raise CliError("--max-cost needs --mode live and a positive amount")
     from motif_ai.runtime.identity import uuid7
@@ -614,10 +616,10 @@ def _eval(ns) -> int:
         config = _configured()
         redactor = build_redactor(config.redact_patterns)
         model = ns.judge or suite.judge
-        judge = ev.llm_judge(model) if (model and ns.mode == "live") else None
+        judge = ev.llm_judge(model, config.prices) if (model and ns.mode == "live") else None
         eval_id = uuid7()
         runner = ev.Runner(suite, ns.mode, prices=config.prices, judge=judge, redact=redactor.redact_text,
-                           max_cost=ns.max_cost, eval_id=eval_id)
+                           max_cost=ns.max_cost, eval_id=eval_id, jobs=ns.jobs)
         started = time.time()
         results = runner.run(ns.case)
     except ev.EvalError as exc:
@@ -668,6 +670,46 @@ def _eval_capture(ns) -> int:
         raise CliError(f"cannot write {ns.out}: {exc}", 5) from None
     print(f"wrote {ns.out}: fill in the output expectation, then {PROG} eval {ns.out}")
     return 0
+
+
+def _eval_diff(ns) -> int:
+    from motif_ai.runtime import eval as ev
+    if len(ns.rest) != 2:
+        raise CliError("eval diff takes two eval runs: eval diff BEFORE AFTER")
+    sides = []
+    for ref in ns.rest:
+        store, row = _open(ref)
+        try:
+            if row.get("kind") != "eval":
+                raise CliError(f"run {row['run_id']} is not an eval run")
+            sides.append((row, store.eval_cases_of(row["run_id"])))
+        finally:
+            store.close()
+    (first, before), (second, after) = sides
+    diff = ev.diff_evals(before, after)
+    modes = sorted(({c.get("mode") for c in before} | {c.get("mode") for c in after}) - {None})
+    diff.update(before=first["run_id"], after=second["run_id"], modes=modes)
+    if ns.json:
+        _emit(diff)
+        return 1 if diff["regressions"] else 0
+    print(f"eval {first['run_id'][:12]} -> {second['run_id'][:12]}"
+          + (f"  (modes differ: {', '.join(modes)})" if len(modes) > 1 else ""))
+    for label, names in (("REGRESSED", diff["regressions"]), ("FIXED", diff["fixes"]),
+                         ("ADDED", [n for n in diff["added"] if n not in diff["regressions"]]),
+                         ("REMOVED", diff["removed"])):
+        for name in names:
+            case = next(c for c in diff["cases"] if c["name"] == name)
+            was = (case["before"] or {}).get("status", "-")
+            now = (case["after"] or {}).get("status", "-")
+            print(f"{label:9} {name}  {was} -> {now}")
+    for case in diff["cases"]:
+        for key, unit in (("cost_usd", "$"), ("duration_s", "s")):
+            change = case.get(f"{key}_change")
+            if change:
+                print(f"          {case['name']}: {key} {'+' if change > 0 else ''}{change:g}{'' if unit == '$' else unit}")
+    print(f"{len(diff['regressions'])} regressed, {len(diff['fixes'])} fixed, {len(diff['added'])} added, "
+          f"{len(diff['removed'])} removed, {diff['unchanged']} unchanged")
+    return 1 if diff["regressions"] else 0
 
 
 def _eval_show(ns) -> int:

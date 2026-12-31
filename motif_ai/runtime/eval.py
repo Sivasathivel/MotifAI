@@ -23,7 +23,9 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -35,12 +37,13 @@ except ImportError:                          # pragma: no cover
 MODES = ("recorded", "live")
 ORDERS = ("exact", "subsequence", "set")
 DEFAULT_TIMEOUT_S = 600.0
+MAX_JOBS = 16                                # cases run at once, at most
 STDOUT_CAP = 4 * 1024 * 1024                 # standard output kept for the checks
 EXCERPT = 200
 _NAME = re.compile(r"[A-Za-z0-9_.:-][A-Za-z0-9_. :-]{0,127}")
 _CASE_KEYS = {"name", "source", "entry", "args", "timeout_s", "expect"}
 _EXPECT_KEYS = {"trajectory", "order", "output", "memory", "budget", "exit_code"}
-_OUTPUT_KEYS = {"exact", "contains", "regex", "schema", "rubric", "agent"}
+_OUTPUT_KEYS = {"exact", "contains", "regex", "schema", "rubric", "agent", "judge"}
 _MEMORY_KEYS = {"agent", "variable", "equals"}
 _BUDGET_KEYS = {"tokens", "cost_usd", "latency_s"}
 _STEP_KEYS = {"agent", "node", "tool"}
@@ -222,14 +225,20 @@ def _expect(expect: Any, where: str) -> Dict[str, Any]:
 
 def _step(step: Any, where: str) -> Tuple[str, str]:
     """A trajectory step as (kind, name): ``"Agent"`` (an agent or a service node), ``{tool = "t"}``,
-    ``{agent = "A"}`` or ``{node = "N"}``."""
+    ``{agent = "A"}``, ``{node = "N"}`` or ``{tool = "t", approval = true}`` (a call of the tool that a person
+    approved: kind ``approved_tool``)."""
     if isinstance(step, str) and step.strip():
         return ("any", step)
+    if isinstance(step, dict) and set(step) == {"tool", "approval"}:
+        if step["approval"] is not True:
+            raise EvalError(f"{where}: approval must be true (a step that must not have been approved is not "
+                            f"supported): {step!r}")
+        return ("approved_tool", _text(step["tool"], f"{where}: trajectory tool"))
     if isinstance(step, dict) and len(step) == 1 and set(step) <= _STEP_KEYS:
         (kind, name), = step.items()
         return (kind, _text(name, f"{where}: trajectory {kind}"))
     raise EvalError(f"{where}: a trajectory step is a name, or a table with exactly one of "
-                    f"{sorted(_STEP_KEYS)} (other keys such as approval are not supported yet): {step!r}")
+                    f"{sorted(_STEP_KEYS)} (or {{tool = 't', approval = true}}): {step!r}")
 
 
 def _output(output: Any, where: str) -> Dict[str, Any]:
@@ -250,9 +259,11 @@ def _output(output: Any, where: str) -> Dict[str, Any]:
             raise EvalError(f"{where}: output.regex: {exc}") from None
     if "exact" in out and not isinstance(out["exact"], str):
         raise EvalError(f"{where}: output.exact must be text")
-    for key in ("rubric", "agent"):
+    for key in ("rubric", "agent", "judge"):
         if key in out:
             _text(out[key], f"{where}: output.{key}")
+    if "judge" in out and "rubric" not in out:
+        raise EvalError(f"{where}: output.judge names the model that scores output.rubric; give a rubric")
     if "schema" in out:
         if not isinstance(out["schema"], dict):
             raise EvalError(f"{where}: output.schema must be a JSON Schema table")
@@ -351,6 +362,16 @@ class Record:
     duration_s: Optional[float]
     replies: Dict[str, str]                  # agent -> its last reply
     variables: Dict[str, Dict[str, Any]]     # agent -> variable -> value, as its last turn left them
+    approved: frozenset = frozenset()        # indexes in ``steps`` of tool calls a person approved
+
+
+def _approved_tool(node: str) -> Optional[str]:
+    """The tool an approval interrupt (``interrupt:approve:<workflow>:<agent>:<tool>:<n>``) is for.  The key is
+    all the record is sure to hold; a tool name with ``:`` in it is cut at its last one."""
+    if not node.startswith("interrupt:approve:"):
+        return None
+    parts = node[len("interrupt:approve:"):].rsplit(":", 2)
+    return parts[1] if len(parts) == 3 and parts[1] else None
 
 
 def read_record(store: Any, run_id: str, prices: Optional[Mapping[str, Mapping[str, float]]] = None) -> Record:
@@ -361,9 +382,14 @@ def read_record(store: Any, run_id: str, prices: Optional[Mapping[str, Mapping[s
     unpriced: List[str] = []
     replies: Dict[str, str] = {}
     variables: Dict[str, Dict[str, Any]] = {}
+    approvals: Dict[str, int] = {}               # tool -> approvals that were not rejected
     for op in store._query("SELECT * FROM ops WHERE run_id=? ORDER BY seq, op_id", (run_id,)):
         if op["kind"] == "service":
-            steps.append(("node", op.get("node_id") or "-"))
+            node = op.get("node_id") or "-"
+            steps.append(("node", node))
+            tool = _approved_tool(node)
+            if tool is not None and not op.get("error_json"):
+                approvals[tool] = approvals.get(tool, 0) + 1
             continue
         agent = op.get("agent_id") or "-"
         steps.append(("agent", agent))
@@ -386,31 +412,39 @@ def read_record(store: Any, run_id: str, prices: Optional[Mapping[str, Mapping[s
         if isinstance(written, dict) and isinstance(written.get("state_variables"), dict):
             variables[agent] = {k: (v.get("value") if isinstance(v, dict) else v)
                                 for k, v in written["state_variables"].items()}
+    approved, left = set(), dict(approvals)          # an approval answers the next call of its tool
+    for index, (kind, name) in enumerate(steps):
+        if kind == "tool" and left.get(name):
+            approved.add(index)
+            left[name] -= 1
     run = (store._query("SELECT started, ended FROM runs WHERE run_id=?", (run_id,)) or [{}])[0]
     duration = (run["ended"] - run["started"]) if run.get("ended") and run.get("started") else None
     return Record(steps=steps, tokens=row["prompt_tokens"] + row["completion_tokens"],
                   cost_usd=round(row["cost_usd"], 8) if row["priced"] else None,
-                  unpriced=sorted(set(unpriced)), duration_s=duration, replies=replies, variables=variables)
+                  unpriced=sorted(set(unpriced)), duration_s=duration, replies=replies, variables=variables,
+                  approved=frozenset(approved))
 
 
 # -- checks ------------------------------------------------------------------------------------
-def _matches(step: Tuple[str, str], want: Tuple[str, str]) -> bool:
+def _matches(step: Tuple[str, str], want: Tuple[str, str], approved: bool = False) -> bool:
     kind, name = want
+    if kind == "approved_tool":
+        return step[0] == "tool" and step[1] == name and approved
     return step[1] == name and (kind == "any" and step[0] in ("agent", "node") or kind == step[0])
 
 
 def check_trajectory(record: Record, want: Sequence[Tuple[str, str]], order: str) -> Check:
-    have = record.steps
-    label = " > ".join(n for _, n in want)
-    seen = " > ".join(n for _, n in have) or "(nothing)"
+    have = [(h, i in record.approved) for i, h in enumerate(record.steps)]
+    label = " > ".join(n + (" (approved)" if k == "approved_tool" else "") for k, n in want)
+    seen = " > ".join(h[1] + (" (approved)" if a else "") for h, a in have) or "(nothing)"
     if order == "exact":
-        ok = len(have) == len(want) and all(_matches(h, w) for h, w in zip(have, want))
+        ok = len(have) == len(want) and all(_matches(h, w, a) for (h, a), w in zip(have, want))
     elif order == "subsequence":
         it = iter(have)
-        ok = all(any(_matches(h, w) for h in it) for w in want)
+        ok = all(any(_matches(h, w, a) for h, a in it) for w in want)
     else:
-        ok = all(any(_matches(h, w) for h in have) for w in want) and \
-            all(any(_matches(h, w) for w in want) for h in have)
+        ok = all(any(_matches(h, w, a) for h, a in have) for w in want) and \
+            all(any(_matches(h, w, a) for w in want) for h, a in have)
     return Check(f"trajectory ({order})", ok, "" if ok else f"expected {label}; the run did {seen}")
 
 
@@ -447,7 +481,7 @@ def check_memory(record: Record, want: Mapping[str, Any]) -> Check:
     return Check("memory", ok, "" if ok else f"{agent}.{variable} is {mine[variable]!r}, expected {want['equals']!r}")
 
 
-Judge = Callable[[str, str], Tuple[float, str, Dict[str, str]]]      # (rubric, text) -> score, reason, record
+Judge = Callable[[str, str], Tuple[float, str, Dict[str, Any]]]      # (rubric, text) -> score, reason, record
 
 
 def check_output(text: str, expect: Mapping[str, Any], redact: Callable[[str], str], mode: str,
@@ -482,7 +516,7 @@ def check_output(text: str, expect: Mapping[str, Any], redact: Callable[[str], s
             except Exception as exc:                           # noqa: BLE001 - the judge is a model call
                 out.append(Check("output rubric", False, f"the judge failed ({type(exc).__name__}: {redact(str(exc))[:200]})"))
             else:
-                judged.append({k: redact(v) for k, v in trace.items()})
+                judged.append({k: redact(v) if isinstance(v, str) else v for k, v in trace.items()})
                 ok = score >= threshold
                 out.append(Check("output rubric", ok, f"score {score:g} (needs {threshold:g}): {redact(reason)[:200]}"
                                  if not ok else ""))
@@ -491,18 +525,40 @@ def check_output(text: str, expect: Mapping[str, Any], redact: Callable[[str], s
 
 def llm_judge(model: str, prices: Optional[Mapping[str, Any]] = None) -> Judge:
     """A judge that asks ``model`` to grade a text against a rubric (an ordinary model call: it costs and needs
-    the model's key in the environment).  The judge's prompt and reply are returned for the case's record."""
-    def judge(rubric: str, text: str) -> Tuple[float, str, Dict[str, str]]:
+    the model's key in the environment).  The judge's model, prompt, reply and what it used (tokens, and the cost
+    when the model has a price) are returned for the case's record, and its cost counts toward ``--max-cost``."""
+    def judge(rubric: str, text: str) -> Tuple[float, str, Dict[str, Any]]:
+        import contextvars
         from motif_ai.core.llm import LLM
+        from motif_ai.core.observability import LLMRequestEnd, bind_call
+        used: List[Any] = []
+
+        class Tally:                                           # what the judge's requests used
+            def on_event(self, event: Any) -> None:
+                if isinstance(event, LLMRequestEnd):
+                    used.append(event)
         prompt = ("You grade an answer against a rubric. Reply with only a JSON object "
                   '{"score": a number from 0 to 1, "reason": one sentence}.\n\n'
                   f"RUBRIC:\n{rubric}\n\nANSWER:\n{text[:20000]}")
-        reply = LLM(model=model).generate(prompt)
+        context = contextvars.copy_context()
+        context.run(bind_call, Tally(), "", "")
+        reply = context.run(LLM(model=model).generate, prompt)
         found = re.search(r"\{.*\}", reply, re.DOTALL)
+        usage: Dict[str, Any] = {"prompt_tokens": sum(e.prompt_tokens for e in used),
+                                 "completion_tokens": sum(e.completion_tokens for e in used)}
+        costs = [e.cost_usd for e in used]
+        if used and all(c is not None for c in costs):
+            usage["cost_usd"] = round(sum(costs), 8)
+        else:
+            from motif_ai.core import pricing
+            price = pricing.lookup(prices or {}, (used[-1].served_model or used[-1].model) if used else model) \
+                or pricing.lookup(prices or {}, model)
+            if price is not None and used:
+                usage["cost_usd"] = pricing.cost_usd(price, usage["prompt_tokens"], usage["completion_tokens"], {})
         try:
             data = json.loads(found.group(0)) if found else {}
             return _number(data["score"], "score", low=0.0, high=1.0), str(data.get("reason", "")), \
-                {"judge_model": model, "prompt": prompt, "reply": reply}
+                {"judge_model": model, "prompt": prompt, "reply": reply, **usage}
         except (ValueError, KeyError, EvalError):
             raise ValueError("the judge's reply was not {\"score\": 0..1, \"reason\": ...}") from None
     return judge
@@ -547,9 +603,16 @@ class Runner:
     def __init__(self, suite: Suite, mode: str, *, prices: Optional[Mapping[str, Any]] = None,
                  judge: Optional[Judge] = None, redact: Optional[Callable[[str], str]] = None,
                  max_cost: Optional[float] = None, env: Optional[Mapping[str, str]] = None,
-                 eval_id: str = "") -> None:
+                 eval_id: str = "", jobs: int = 1,
+                 judge_for: Optional[Callable[[str], Judge]] = None) -> None:
         if mode not in MODES:
             raise EvalError(f"--mode {mode!r}: use recorded or live")
+        if isinstance(jobs, bool) or not isinstance(jobs, int) or not 1 <= jobs <= MAX_JOBS:
+            raise EvalError(f"--jobs {jobs!r}: use a whole number from 1 to {MAX_JOBS}")
+        self.jobs = jobs
+        self._judge_for = judge_for              # a case's own judge model -> a judge (default: a model call)
+        self._judges: Dict[str, Judge] = {}
+        self._lock = threading.Lock()
         self.suite, self.mode = suite, mode
         self.prices = prices or {}
         self.judge = judge
@@ -565,14 +628,30 @@ class Runner:
         missing = sorted(set(only) - {c.name for c in self.suite.cases})
         if missing:
             raise EvalError(f"no case named {', '.join(map(repr, missing))}")
-        results: List[CaseResult] = []
-        for number, case in enumerate(chosen, 1):
-            if self.mode == "live" and self.max_cost is not None and self.spent >= self.max_cost:
-                results.append(CaseResult(case.name, "skipped", self.mode,
-                                          message=f"--max-cost ${self.max_cost:g} reached (${self.spent:.4f} spent)"))
-                continue
-            results.append(self.run_case(case, number))
-        return results
+        if self.jobs == 1 or len(chosen) < 2:
+            return [self._turn(case, number) for number, case in enumerate(chosen, 1)]
+        # Several at once, each in its own process; the results keep the suite's order.  --max-cost is looked at
+        # as each case starts, so up to jobs-1 cases already running may spend past it.
+        with ThreadPoolExecutor(max_workers=min(self.jobs, len(chosen)), thread_name_prefix="motif-eval") as pool:
+            futures = [pool.submit(self._turn, case, number) for number, case in enumerate(chosen, 1)]
+            return [f.result() for f in futures]
+
+    def _turn(self, case: Case, number: int) -> CaseResult:
+        if self.mode == "live" and self.max_cost is not None:
+            with self._lock:
+                spent = self.spent
+            if spent >= self.max_cost:
+                return CaseResult(case.name, "skipped", self.mode,
+                                  message=f"--max-cost ${self.max_cost:g} reached (${spent:.4f} spent)")
+        return self.run_case(case, number)
+
+    def _spend(self, cost: Optional[float], unpriced: Sequence[str] = ()) -> None:
+        with self._lock:
+            if cost is not None:
+                self.spent += cost
+            for name in unpriced:
+                if name not in self.unpriced_spend:
+                    self.unpriced_spend.append(name)
 
     def run_case(self, case: Case, number: int) -> CaseResult:
         started = time.time()
@@ -650,12 +729,34 @@ class Runner:
         if record is not None:
             result.cost_usd = record.cost_usd
             if self.mode == "live":
-                if record.cost_usd is not None:
-                    self.spent += record.cost_usd
-                for name in record.unpriced:
-                    if name not in self.unpriced_spend:
-                        self.unpriced_spend.append(name)
+                self._spend(record.cost_usd, record.unpriced)
         return self._finish(result, case, record, text)
+
+    def _judge_of(self, out_expect: Mapping[str, Any]) -> Optional[Judge]:
+        """The case's own judge model, else the one given for the run (--judge, else the suite's [eval] judge)."""
+        model = out_expect.get("judge")
+        if not model:
+            return self.judge
+        if self.mode != "live":
+            return None
+        with self._lock:
+            if model not in self._judges:
+                self._judges[model] = self._judge_for(model) if self._judge_for else llm_judge(model, self.prices)
+            return self._judges[model]
+
+    def _count_judges(self, result: CaseResult, judged: Sequence[Mapping[str, Any]]) -> None:
+        """What the judge's calls cost is part of the case's cost and of --max-cost.  A call with tokens and no
+        price is named as unpriced, never counted as free."""
+        total, unpriced = None, []
+        for call in judged:
+            if call.get("cost_usd") is not None:
+                total = (total or 0.0) + call["cost_usd"]
+            elif call.get("prompt_tokens") or call.get("completion_tokens"):
+                unpriced.append(str(call.get("judge_model") or "judge"))
+        if total is not None:
+            result.cost_usd = round((result.cost_usd or 0.0) + total, 8)
+        if self.mode == "live":
+            self._spend(total, unpriced)
 
     def _finish(self, result: CaseResult, case: Case, record: Optional[Record], text: str) -> CaseResult:
         expect = case.expect
@@ -678,10 +779,11 @@ class Runner:
                     result.checks.append(Check("output agent", False,
                                                f"the record has no reply of agent {out_expect['agent']!r}"))
             judged: List[Dict[str, Any]] = []
-            result.checks.extend(check_output(subject, out_expect, self.redact, self.mode, self.judge,
-                                              self.suite.threshold, judged))
+            result.checks.extend(check_output(subject, out_expect, self.redact, self.mode,
+                                              self._judge_of(out_expect), self.suite.threshold, judged))
             if judged:
                 result.message = json.dumps({"judge": judged})
+                self._count_judges(result, judged)
         failed = [c for c in result.checks if not c.ok]
         result.status = "failed" if failed else "passed"
         if failed and not result.message:
@@ -709,6 +811,45 @@ def find_tagged_run(key: str, value: str) -> Optional[Tuple[str, str]]:
 
 
 # -- results -----------------------------------------------------------------------------------
+_RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 2}
+
+
+def diff_evals(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Compare the case rows of two eval runs (``eval_cases_of``), by case name.  A *regression* is a case that
+    got worse (passed -> skipped, failed or error; skipped -> failed or error), or a new case that failed or
+    errored; a *fix* is one that got better.  Costs and times are the cases' own (``None`` when unknown)."""
+    def row(case: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            details = json.loads(case.get("details_json") or "{}")
+        except (ValueError, TypeError):
+            details = {}
+        cost = details.get("cost_usd") if isinstance(details, dict) else None
+        return {"status": case.get("status"), "duration_s": case.get("duration_s"), "cost_usd": cost,
+                "run_id": case.get("case_run_id")}
+    a, b = {c["name"]: row(c) for c in before}, {c["name"]: row(c) for c in after}
+    out: Dict[str, Any] = {"regressions": [], "fixes": [], "added": [], "removed": [], "unchanged": 0, "cases": []}
+    for name in sorted(set(a) | set(b)):
+        x, y = a.get(name), b.get(name)
+        entry = {"name": name, "before": x, "after": y}
+        if x is None or y is None:
+            out["added" if x is None else "removed"].append(name)
+            if x is None and _RANK.get(y["status"], 2) >= 2:
+                out["regressions"].append(name)
+        else:
+            rx, ry = _RANK.get(x["status"], 2), _RANK.get(y["status"], 2)
+            if ry > rx:
+                out["regressions"].append(name)
+            elif ry < rx:
+                out["fixes"].append(name)
+            elif x["status"] == y["status"]:
+                out["unchanged"] += 1
+            for key in ("cost_usd", "duration_s"):
+                if x[key] is not None and y[key] is not None:
+                    entry[f"{key}_change"] = round(y[key] - x[key], 6)
+        out["cases"].append(entry)
+    return out
+
+
 def summarize(results: Sequence[CaseResult]) -> Dict[str, int]:
     counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
     for r in results:

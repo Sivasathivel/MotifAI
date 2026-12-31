@@ -223,15 +223,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     evl = sub.add_parser("eval", help="check what an application does: eval cases, recorded or live",
                          usage=f"{PROG} eval SUITE [--mode recorded|live] [--case NAME] [--junit FILE] [--json] "
-                               f"[--max-cost USD] [--judge MODEL]\n       {PROG} eval capture RUN [--op ID] "
-                               f"[--out FILE]\n       {PROG} eval show RUN [--json]",
+                               f"[--max-cost USD] [--judge MODEL] [--jobs N]\n       {PROG} eval capture RUN "
+                               f"[--op ID] [--out FILE]\n       {PROG} eval show RUN [--json]\n       "
+                               f"{PROG} eval diff BEFORE AFTER [--json]",
                          description="A case names how to start a scenario (source: a recorded run; or entry and "
                                      "args: a script) and what to expect (agents and tools in order, output, memory, "
                                      "budgets). Recorded mode replays the source with every op answered from the "
                                      "record (no model or tool call; the code may differ). Live mode runs the script "
                                      "for real and costs what the models cost. Exit 0 when every case passed or was "
-                                     "skipped, 1 when one failed or errored.")
-    evl.add_argument("target", metavar="SUITE|capture|show")
+                                     "skipped, 1 when one failed or errored. `eval diff` compares two stored eval runs case "
+                                     "by case and exits 1 when a case got worse.")
+    evl.add_argument("target", metavar="SUITE|capture|show|diff")
     evl.add_argument("rest", nargs="*", metavar="RUN")
     evl.add_argument("--mode", choices=("recorded", "live"), default="recorded")
     evl.add_argument("--case", action="append", default=[], metavar="NAME", help="only this case (repeatable)")
@@ -239,6 +241,9 @@ def _build_parser() -> argparse.ArgumentParser:
     evl.add_argument("--max-cost", type=float, metavar="USD",
                      help="live: skip the remaining cases once this much is spent (an estimate from recorded costs)")
     evl.add_argument("--judge", metavar="MODEL", help="the model that scores rubrics (live; else [eval] judge)")
+    evl.add_argument("--jobs", type=int, default=1, metavar="N",
+                     help="run N cases at once, each in its own process (1 to 16; default 1). --max-cost is "
+                          "looked at as each case starts, so cases already running may spend past it")
     evl.add_argument("--op", action="append", default=[], metavar="ID", help="capture: only these ops (repeatable)")
     evl.add_argument("--out", metavar="FILE", help="capture: write the case here (never overwrites)")
     evl.add_argument("--json", action="store_true")

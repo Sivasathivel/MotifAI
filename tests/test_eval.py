@@ -55,7 +55,7 @@ def test_loading_is_strict(tmp_path):
         ('[[case]]\nname="a"\n', "source"),
         ('[[case]]\nname="a"\nsource="x"\nbogus=1\n', "unknown key"),
         ('[[case]]\nname="a"\nsource="x"\n[case.expect]\norder="zigzag"\n', "order"),
-        ('[[case]]\nname="a"\nsource="x"\n[case.expect]\ntrajectory=[{tool="t", approval=true}]\n', "approval"),
+        ('[[case]]\nname="a"\nsource="x"\n[case.expect]\ntrajectory=[{tool="t", approval=false}]\n', "approval must be true"),
         ('[[case]]\nname="a"\nsource="x"\n[case.expect]\noutput={regex="("}\n', "regex"),
         ('[[case]]\nname="a"\nsource="x"\n[case.expect]\nbudget={cost="1"}\n', "budget"),
         ('[[case]]\nname="a"\nsource="x"\n[[case]]\nname="a"\nsource="y"\n', "two cases"),
