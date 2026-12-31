@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -272,3 +273,105 @@ def test_a_streamed_turn_is_recorded_with_its_media_and_replayed_as_text_then_wh
     assert again.returncode == 0, again.stderr
     assert "SEEN ['here', ('MediaDelta', 108)] 1" in again.stdout
     assert open(env["CALLS_FILE"]).read().split().count("model") == 1
+
+
+# -- M6c-2d: media that comes after stream() has returned is told, not lost silently ------------------------------
+
+BLOCK = '<motif_state>{"topic": "t", "summary": "s", "state_variables": {}}</motif_state>'
+
+
+class LateMaker:
+    """Text and the state block first (the visible reply is complete), the picture a moment later."""
+    supports_streaming = True
+
+    def __init__(self, delay=0.3, media_first=False):
+        self.delay, self.media_first = delay, media_first
+
+    def stream_events(self, messages, tools=None, **kw):
+        part = _image()
+        if self.media_first:
+            yield MediaDelta(0, part.kind, part.mime_type, part.data)
+        yield TextDelta("Here it is.")
+        yield TextDelta(BLOCK)
+        time.sleep(self.delay)
+        if not self.media_first:
+            yield MediaDelta(0, part.kind, part.mime_type, part.data)
+        yield StreamFinished(Message(role="assistant", content="Here it is." + BLOCK, parts=[part]))
+
+
+def _plain(wf, text="q"):
+    gen = wf.stream("A", text)
+    got = []
+    try:
+        while True:
+            got.append(next(gen))
+    except StopIteration as done:
+        return got, done.value
+
+
+@pytest.fixture
+def events_seen(monkeypatch):
+    from motif_ai.core import workflow as workflow_module
+    seen = []
+    real = workflow_module._events.publish
+    monkeypatch.setattr(workflow_module._events, "publish",
+                        lambda kind, **kw: (seen.append((kind, kw)), real(kind, **kw))[1])
+    return seen
+
+
+def _late(seen):
+    return [kw["data"] for kind, kw in seen if kind == "custom" and kw["data"].get("name") == "stream.late_media"]
+
+
+def test_media_after_the_returned_reply_is_reported_as_an_event_and_a_warning(caplog, events_seen):
+    wf, _ = _agent(LateMaker(), memory=_memory())
+    with caplog.at_level("WARNING", logger="motif_ai.core.workflow"):
+        got, reply = _plain(wf)
+        assert "".join(got) == "Here it is." and not reply.parts           # the reply is out before the picture
+        wf.agent_states["A"].memory.wait_pending()
+        deadline = time.time() + 5
+        while not _late(events_seen) and time.time() < deadline:
+            time.sleep(0.05)
+    assert _late(events_seen) == [{"name": "stream.late_media", "count": 1, "kinds": ["image"]}]
+    warned = [r for r in caplog.records if "after Workflow.stream() had returned" in r.getMessage()]
+    assert len(warned) == 1 and "stream_events" in warned[0].getMessage() and "early_return=False" in warned[0].getMessage()
+    wf.close_sync()
+
+
+def test_the_warning_is_logged_once_per_workflow_but_every_turn_is_an_event(caplog, events_seen):
+    wf, _ = _agent(LateMaker(delay=0.1), memory=_memory())
+    with caplog.at_level("WARNING", logger="motif_ai.core.workflow"):
+        for _ in range(2):
+            _plain(wf)
+            wf.agent_states["A"].memory.wait_pending()
+        deadline = time.time() + 5
+        while len(_late(events_seen)) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+    assert len(_late(events_seen)) == 2
+    assert len([r for r in caplog.records if "after Workflow.stream() had returned" in r.getMessage()]) == 1
+    wf.close_sync()
+
+
+def test_media_that_came_before_the_reply_is_in_it_and_nothing_is_said(caplog, events_seen):
+    wf, _ = _agent(LateMaker(delay=0.1, media_first=True), memory=_memory())
+    with caplog.at_level("WARNING", logger="motif_ai.core.workflow"):
+        _, reply = _plain(wf)
+        wf.agent_states["A"].memory.wait_pending()
+        time.sleep(0.3)
+    assert [p.data for p in reply.parts] == [PNG]
+    assert _late(events_seen) == [] and not [r for r in caplog.records if "had returned" in r.getMessage()]
+    wf.close_sync()
+
+
+def test_stream_events_and_early_return_off_never_lose_media(caplog, events_seen):
+    wf, _ = _agent(LateMaker(delay=0.1), memory=_memory())
+    _, reply = _run(wf)
+    assert [p.data for p in reply.parts] == [PNG]
+    wf.close_sync()
+    off = MemoryConfig(require_vectors=False, early_return=False, maintenance=MaintenanceConfig(enabled=False))
+    wf2, _ = _agent(LateMaker(delay=0.1), memory=off)
+    _, reply2 = _plain(wf2)
+    assert [p.data for p in reply2.parts] == [PNG]
+    time.sleep(0.2)
+    assert _late(events_seen) == [] and not [r for r in caplog.records if "had returned" in r.getMessage()]
+    wf2.close_sync()

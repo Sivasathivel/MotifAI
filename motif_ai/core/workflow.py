@@ -91,7 +91,7 @@ from motif_ai.core.exceptions import (
 )
 from motif_ai.core.provenance_sink import (
     CpuAccount, cpu_timed, current_sink, mark_returned, op_begin, op_end, op_input, op_media, op_prepared,
-    op_state_stored, store_opened)
+    op_state_stored, store_opened, workflow_label)
 from motif_ai.core.observability import (
     bind_call,
     call_context,
@@ -360,6 +360,8 @@ class Workflow:
                 response = self.send("Strategist", analysis.content)
                 return response.content
     """
+
+    _late_media_warned = False       # the first late-media warning of this workflow has been logged
 
     def __init__(
         self,
@@ -1137,8 +1139,16 @@ class Workflow:
         """The visible reply is complete: store what is known, let the reader finish the
         state block in the background, and return the reply."""
         pending = state.memory.begin_early(prepared, visible_text, span_id)
+        guard = threading.Lock()
+        returned: List[Optional[int]] = [None]       # how many media parts the returned reply holds, once it is built
 
         def block_arrived(finished: StreamedReply) -> None:
+            with guard:
+                held = returned[0]
+            if held is not None:                     # the reply is out: media that came after it is not in it
+                late = _made(finished.reply) or []
+                if len(late) > held:
+                    self._late_media(agent_name, span_id, late[held:])
             state.memory.complete_early(pending, finished.raw, finished.error, finished.reply, finished.steps)
             op_state_stored(span_id, pending.usable, bool(prepared.recalls),
                             call.prompt_tokens if call else 0,
@@ -1157,7 +1167,25 @@ class Workflow:
             pending.done.wait()
         if reader.saw_media:                  # a reply with media is returned whole: the media is read to its end
             reader.finished.wait()
-        return Message(role="assistant", content=visible_text.strip(), parts=_made(reader.reply))
+        with guard:                                  # built and counted together, so a late part is told exactly once
+            made = _made(reader.reply)
+            returned[0] = len(made or ())
+        return Message(role="assistant", content=visible_text.strip(), parts=made)
+
+    def _late_media(self, agent_name: str, span_id: str, parts: List[Any]) -> None:
+        """``stream()`` returned before the model sent this media (early return, memory on): the reply it gave
+        does not hold it, nor does the run record.  Said where a developer will see it, and as an event."""
+        kinds = sorted({str(getattr(part, "kind", "media")) for part in parts})
+        _events.publish("custom", op_id=span_id, workflow_id=workflow_label(self), agent_id=agent_name,
+                        data={"name": "stream.late_media", "count": len(parts), "kinds": kinds})
+        if not self._late_media_warned:
+            self._late_media_warned = True
+            logger.warning(
+                "agent %r made %d media part(s) (%s) after Workflow.stream() had returned its reply, so the "
+                "returned message and the run record do not hold them. Read such a turn with "
+                "Workflow.stream_events() (it reads to the end), or set MemoryConfig(early_return=False). "
+                "Further turns are reported as 'stream.late_media' events only.",
+                agent_name, len(parts), ", ".join(kinds))
 
     def _stream_turn(self, state, agent_name, prepared, span_id, parent_span_id, start,
                      call=None) -> Message:
@@ -1217,8 +1245,12 @@ class Workflow:
         refs: Optional[Sequence[Any]] = None,
         parts: Optional[Sequence[Any]] = None,
     ) -> Generator[str, None, Message]:
-        """Like :meth:`send`, but yields the reply as it is written.  ``parts`` as for :meth:`send`
-        (the reply is text only: media a model makes is not streamed).
+        """Like :meth:`send`, but yields the reply as it is written (text only: :meth:`stream_events` also yields
+        the media and the tool events).  ``parts`` as for :meth:`send`.  With memory on and ``early_return``, the
+        reply is returned when its visible text is complete: media the model makes after that is not in the
+        returned message or the run record.  It is told (the log warns once per workflow; every turn emits a
+        ``stream.late_media`` event).  Use :meth:`stream_events`, or ``MemoryConfig(early_return=False)``, for
+        a model that makes media.
 
         The state block is never shown.  The generator's return value (``StopIteration.value``,
         or the result of ``yield from``) is the reply :class:`~motif_ai.core.llm.Message`.
