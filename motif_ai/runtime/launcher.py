@@ -732,6 +732,7 @@ def _run_application(script, args, config_file, overrides, env, hitl, entry=None
     identity = make_identity(config.name, script, root, env)
     code_ref, code_diff = _code_identity(script, config)
     store = RunStore(db_path_for(identity.application_id), best_effort=True)
+    store.use_media_store(config.media_store, check=False)
     ctx = RunContext(identity, config, resources, store, script, root)
 
     log.info("application %s, run %s", identity.application_id, identity.run_id)
@@ -1172,6 +1173,7 @@ def _replay_in(store, source, args, config_file, force, allow_network, keep_fork
     replayer.keep_fork = keep_fork
 
     resources, config = _contracted(config, discover(), env)
+    store.use_media_store(config.media_store, check=False)
     ctx = RunContext(identity, config, resources, store, script, root)
     branches = store._query("SELECT COUNT(*) AS n FROM runs WHERE parent_run_id=? AND "
                             "branch_id IS NOT NULL", (source["run_id"],))[0]["n"]
@@ -1340,6 +1342,7 @@ def _resume_in(store, source, args, config_file, force, from_divergence, retry_e
         raise LaunchError("resuming with parallelism on needs agent_fifo on", 2)
 
     resources, config = _contracted(config, discover(), env)
+    store.use_media_store(config.media_store, check=False)
     ctx = RunContext(identity, config, resources, store, script, root)
     store.begin_run(run_id=identity.run_id, application_id=identity.application_id,
                     argv=redactor.redact_argv([script, *args]), code_hash=code_hash,

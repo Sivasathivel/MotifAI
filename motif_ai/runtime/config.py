@@ -106,6 +106,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "runs.journal": ("enum", ("on", "off"), "MOTIF_AI_RUNS_JOURNAL"),
     "runs.media": ("enum", ("store", "drop"), "MOTIF_AI_RUNS_MEDIA"),
     "runs.media_cap_mb": ("int", 0, "MOTIF_AI_RUNS_MEDIA_CAP_MB"),
+    "runs.media_store": ("str", None, "MOTIF_AI_RUNS_MEDIA_STORE"),
     "runs.fsync": ("enum", ("never", "op"), "MOTIF_AI_RUNS_FSYNC"),
     "runs.nondeterminism_cap": ("int", 1, "MOTIF_AI_RUNS_NONDETERMINISM_CAP"),
     "guardrails.prompt": ("guards", "prompt", None),
@@ -180,6 +181,7 @@ class Config:
     runs_keep: int = 100
     journal: str = "on"                    # on: keep what resuming a run needs (FR-RSM-02)
     media: str = "store"                   # store: keep the bytes of media (exact replay); drop: kind, size and hash only
+    media_store: str = "files"             # where media bytes live: files (beside the store) or a registered MediaStore
     media_cap_mb: int = 256                # media bytes one run may keep; beyond it media is recorded as dropped
     journal_fsync: str = "never"           # never: survives the process; op: survives the machine
     nondeterminism_cap: int = 15000        # recorded clock/random/uuid calls per run (FR-RSM-04)
@@ -264,6 +266,7 @@ class Config:
             "runs": {"keep": self.runs_keep, "keep_source": self.retention_source,
                      "journal": self.journal, "fsync": self.journal_fsync,
                      "media": self.media, "media_cap_mb": self.media_cap_mb,
+                     "media_store": self.media_store,
                      "nondeterminism_cap": self.nondeterminism_cap},
             "guardrails": self.guardrails_spec(),
             "hitl": {"mode": self.hitl_mode, "approve": list(self.hitl_approve),
@@ -295,7 +298,7 @@ _FIELD_OF_KEY = {
     "prices": "prices", "llm.mcp_allowed_hosts": "mcp_allowed_hosts", "llm.mcp_auto_approve": "mcp_auto_approve", "llm.mcp_allowed_connectors": "mcp_allowed_connectors", "deploy.base_image": "deploy_base_image", "deploy.registry": "deploy_registry", "deploy.allow_files": "deploy_allow_files", "deploy.template": "deploy_template", "deploy.sign_command": "deploy_sign_command", "deploy.sign_env": "deploy_sign_env", "deploy.verify_command": "deploy_verify_command", "deploy.require_signature": "deploy_require_signature", "deploy.azure_location": "deploy_azure_location", "deploy.azure_environment_id": "deploy_azure_environment_id", "deploy.azure_key_vault": "deploy_azure_key_vault", "deploy.services": "deploy_services", "observability.events": "events", "observability.otlp_content": "otlp_content", "observability.objective": "objective",
     "observability.tags": "tags",
     "runs.keep": "runs_keep", "runs.journal": "journal", "runs.fsync": "journal_fsync",
-    "runs.media": "media", "runs.media_cap_mb": "media_cap_mb",
+    "runs.media": "media", "runs.media_cap_mb": "media_cap_mb", "runs.media_store": "media_store",
     "runs.nondeterminism_cap": "nondeterminism_cap",
     "guardrails.prompt": "gr_prompt", "guardrails.input_guardrails": "gr_input",
     "guardrails.output_guardrails": "gr_output", "guardrails.tool_guardrails": "gr_tool",

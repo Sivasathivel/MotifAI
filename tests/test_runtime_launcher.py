@@ -209,7 +209,7 @@ def test_agentos_retention_prunes_at_start(tmp_path):
     assert len(runs) == 3          # pruned to 2 before each new run is recorded, plus the new one
     assert runs[0]["config"]["runs"] == {"keep": 2, "keep_source": "agentos",
                                            "journal": "on", "fsync": "never",
-                                           "media": "store", "media_cap_mb": 256,
+                                           "media": "store", "media_cap_mb": 256, "media_store": "files",
                                            "nondeterminism_cap": 15000}
     # prune --keep can lower, never raise, the contract value
     assert "removed 2" in _run(["-m", "motif_ai", "runs", "prune", "--keep", "1"], env=env).stdout

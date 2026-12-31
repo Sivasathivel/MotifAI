@@ -816,7 +816,7 @@ class Replayer:
             data = record.get("data")
             if data is None and record.get("ref"):
                 try:
-                    data = self.store.read_media(record["ref"])
+                    data = self.store.read_media(record["ref"], record.get("sha256"))
                 except OSError as exc:
                     raise self._diverge(f"the recorded media cannot be read ({exc})", workflow_id, agent,
                                         expected={"op_id": op_id}) from None

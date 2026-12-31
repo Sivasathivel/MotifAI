@@ -37,7 +37,7 @@ from motif_ai.core.exceptions import (
     PolicyViolationError, IsolationUnavailableError, ToolOutcomeUnknownError)
 from motif_ai.core.llm import LLM, Message, StreamFinished, ToolCallMessage, ToolSchema
 from motif_ai.core.providers import mcp as _mcp
-from motif_ai.core.providers.base import TextDelta, check_meta
+from motif_ai.core.providers.base import MediaDelta, TextDelta, check_meta
 from motif_ai.core.streaming import STEP_BREAK, FinalReply
 from motif_ai.core.providers.media import MediaPart, parts_digest
 from motif_ai.core.provenance_sink import (
@@ -755,10 +755,17 @@ class AgentNode(BaseNode):
         tool_journal: Any = None,
         steps: bool = False,
         final: bool = False,
+        events: bool = False,
+        previews: bool = False,
         **kwargs: Any,
-    ) -> Iterator[str]:
+    ) -> Iterator[Any]:
         """Like :meth:`execute`, but yields the reply as it is written.  With ``final=True`` the last item is a
         :class:`~motif_ai.core.streaming.FinalReply` with the whole reply (what memory keeps of a turn is in it).
+        A ``final`` stream also holds the media the model makes (:class:`~motif_ai.core.providers.base.MediaDelta`, as
+        ``LLM.stream_events`` yields them); the reader of it decides what to do with those.  With ``events=True``
+        an agent with tools also yields a ``ToolCallStart`` before the tools of a step run and a ``ToolCallEnd``
+        after (names and outcome; ``previews=True`` adds the first 200 characters of arguments and results).
+        Without them the stream is text only, as it always was.
 
         A model without streaming yields the whole reply as one chunk.  An agent with tools (``toolset`` or
         ``hosted_tools``) runs its tool loop: the text of every model call is yielded as it is written, the
@@ -781,14 +788,16 @@ class AgentNode(BaseNode):
         elif context:
             messages.extend(context)
         if self.toolset or self.hosted_tools:
-            return (yield from self._stream_tool_loop(messages, kwargs, tool_journal, steps, final))
+            return (yield from self._stream_tool_loop(messages, kwargs, tool_journal, steps, final, events, previews))
         if _policy.active():
             _policy.gate_model(self.workflow, self.name)
-        events = getattr(self.llm, "stream_events", None) if final else None
-        if events is not None:
-            for event in events(messages, **kwargs):
+        read = getattr(self.llm, "stream_events", None) if final else None
+        if read is not None:
+            for event in read(messages, **kwargs):
                 if isinstance(event, TextDelta):
                     yield event.text
+                elif isinstance(event, MediaDelta):
+                    yield event                                  # whoever reads a ``final`` stream decides what to do with it
                 elif isinstance(event, StreamFinished):
                     yield FinalReply(event.message)
             return
@@ -801,7 +810,8 @@ class AgentNode(BaseNode):
     # -- streaming with tools ------------------------------------------------------------------
 
     def _stream_tool_loop(self, messages: List[Message], kwargs: Dict[str, Any], tool_journal: Any,
-                          steps: bool, final: bool = False) -> Iterator[str]:
+                          steps: bool, final: bool = False, events: bool = False,
+                          previews: bool = False) -> Iterator[Any]:
         """The tool loop of :meth:`execute_async`, with each model call read as a stream."""
         durable = self._durable()
         tools = tool_runtime.run_sync(self._tool_list())
@@ -811,7 +821,7 @@ class AgentNode(BaseNode):
             if _policy.active():
                 _policy.gate_model(self.workflow, self.name)
             spoke = [False]
-            response = yield from self._stream_step(messages, tools, kwargs, step, durable, spoke)
+            response = yield from self._stream_step(messages, tools, kwargs, step, durable, spoke, events or final)
             if (getattr(response, "meta", None) or {}).get("paused"):
                 paused += 1
                 if paused > MAX_PAUSES:
@@ -827,15 +837,43 @@ class AgentNode(BaseNode):
                 return
             if spoke[0]:                                   # what was said before the tools ran is not the reply
                 yield STEP_BREAK if steps else "\n\n"
+            marks = self._tool_marks(response, previews) if events else None
+            if marks:
+                yield from (start for start, _ in marks)
             tool_runtime.run_sync(self._tool_round(response, messages, None, tool_journal, durable))
+            if marks:
+                yield from self._tool_ends(response, messages, marks, previews)
         yield "[Tool-use loop budget exhausted]"
 
+    def _tool_marks(self, response: ToolCallMessage, previews: bool) -> List[Any]:
+        """``(ToolCallStart, span id)`` for each call a reply asks for, made before the tools run."""
+        call = current_call()
+        trace, parent = (call.trace_id, call.span_id) if call is not None else ("", "")
+        marks = []
+        for req in response.tool_calls:
+            span = new_span_id()
+            shown = json.dumps(req.arguments, default=str)[:200] if previews else ""
+            marks.append((ToolCallStart(trace_id=trace, span_id=span, parent_span_id=parent,
+                                        tool_name=self._tool_original.get(req.tool_name, req.tool_name),
+                                        arguments_preview=shown), span))
+        return marks
+
+    def _tool_ends(self, response: ToolCallMessage, messages: List[Message], marks: List[Any],
+                   previews: bool) -> Iterator[Any]:
+        """The ``ToolCallEnd`` of each call of a round, from what was told to the model."""
+        told = {m.tool_call_id: m.content for m in messages[-len(response.tool_calls):] if m.role == "tool"}
+        for req, (start, span) in zip(response.tool_calls, marks):
+            result = told.get(req.tool_call_id) or ""
+            yield ToolCallEnd(trace_id=start.trace_id, span_id=span, parent_span_id=start.parent_span_id,
+                              tool_name=start.tool_name, is_error=result.startswith("Tool error:"),
+                              result_preview=result[:200] if previews else "")
+
     def _stream_step(self, messages: List[Message], tools: Any, kwargs: Dict[str, Any], step: int,
-                     durable: bool, spoke: List[bool]) -> Iterator[str]:
+                     durable: bool, spoke: List[bool], events: bool = False) -> Iterator[Any]:
         """One model call read as a stream; yields its text and returns the reply whole (a paused turn is a
         message with ``meta["paused"]``)."""
         if not durable:
-            return (yield from self._model_events(messages, tools, kwargs, None, spoke))
+            return (yield from self._model_events(messages, tools, kwargs, None, spoke, events))
         # a turn that can suspend records the call as an op of the run (a resume answers it from the record,
         # whole), so the call runs on its own thread and its pieces come back through a queue
         pieces: "queue.Queue[Any]" = queue.Queue()
@@ -843,7 +881,7 @@ class AgentNode(BaseNode):
 
         def work() -> None:
             def ask(payload):
-                gen = self._model_events(messages, tools, kwargs, pieces.put, spoke)
+                gen = self._model_events(messages, tools, kwargs, pieces.put, spoke, events)
                 try:
                     while True:
                         next(gen)
@@ -872,12 +910,16 @@ class AgentNode(BaseNode):
         if not said and reply.content:                     # answered from the record: one piece
             spoke[0] = True
             yield reply.content
+        if not said and events:                            # and its media, whole
+            for index, part in enumerate(getattr(reply, "parts", None) or ()):
+                if part.data is not None:
+                    yield MediaDelta(index, part.kind, part.mime_type or "", part.data)
         return reply
 
     def _model_events(self, messages: List[Message], tools: Any, kwargs: Dict[str, Any], sink: Any,
-                      spoke: List[bool]) -> Iterator[str]:
-        """Read ``stream_events`` of one call: text goes to ``sink`` (or is yielded when there is none);
-        returns the reply whole."""
+                      spoke: List[bool], media: bool = False) -> Iterator[Any]:
+        """Read ``stream_events`` of one call: text goes to ``sink`` (or is yielded when there is none), and so does
+        media when ``media`` asks for it; returns the reply whole."""
         events = getattr(self.llm, "stream_events", None)
         final: Any = None
         try:
@@ -889,6 +931,14 @@ class AgentNode(BaseNode):
                         yield final.content
                     else:
                         sink(final.content)
+                if media:                                  # a model that does not stream: its media, whole
+                    for index, part in enumerate(getattr(final, "parts", None) or ()):
+                        if part.data is not None:
+                            delta = MediaDelta(index, part.kind, part.mime_type or "", part.data)
+                            if sink is None:
+                                yield delta
+                            else:
+                                sink(delta)
                 return final
             for event in events(messages, tools=tools or None, **kwargs):
                 if isinstance(event, TextDelta):
@@ -897,6 +947,12 @@ class AgentNode(BaseNode):
                         yield event.text
                     else:
                         sink(event.text)
+                elif isinstance(event, MediaDelta):
+                    if media:
+                        if sink is None:
+                            yield event
+                        else:
+                            sink(event)
                 elif isinstance(event, StreamFinished):
                     final = event.message
         except IncompleteReplyError as exc:

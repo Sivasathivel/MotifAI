@@ -25,7 +25,7 @@ import apsw
 
 from motif_ai.core import foreground
 from motif_ai.core.datadir import data_dir
-from motif_ai.runtime import procinfo
+from motif_ai.runtime import media_store, procinfo
 
 log = logging.getLogger("motif_ai.runtime.runstore")
 
@@ -158,6 +158,8 @@ class RunStore:
         self.dropped = 0        # records lost: queue full, store failing, or a job that raised
         self.degraded = 0       # records written without their text because the queue was filling
         self.failed_jobs = 0
+        self._warned_media = False
+        self.media_store: Optional[str] = None   # the registered store that keeps media bytes (None: files)
         self._lock = threading.RLock()
         self._queue: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]" = \
             queue.Queue(maxsize=QUEUE_SIZE)
@@ -446,8 +448,11 @@ class RunStore:
             except apsw.SQLError:                  # a store older than schema 9
                 promoted = set()
             doomed = [r[0] for r in rows[keep:] if r[0] not in promoted]
+            external: List[str] = []
             with self._conn:
                 for run_id in doomed:
+                    external.extend(r[0] for r in self._conn.execute(
+                        "SELECT sha256 FROM run_blobs WHERE run_id=? AND sha256 LIKE 'ext:%'", (run_id,)))
                     for table in _RUN_TABLES:
                         self._conn.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
                     self._conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
@@ -457,10 +462,31 @@ class RunStore:
                         except OSError:
                             pass
                     shutil.rmtree(self.answers_path(run_id), ignore_errors=True)
+                still = {r[0] for r in self._conn.execute(
+                    "SELECT DISTINCT sha256 FROM run_blobs WHERE sha256 LIKE 'ext:%'")}
             removed = len(doomed)
+            self._delete_external([ref for ref in dict.fromkeys(external) if ref not in still])
         self._guard("prune", go)
         self._guard("blob cleanup", self._collect_blobs)
         return removed
+
+    def _delete_external(self, refs: List[str]) -> None:
+        """Tell external media stores which references no run uses any more (best effort, after the commit)."""
+        by_store: Dict[str, List[str]] = {}
+        for ref in refs:
+            parts = media_store.split_ref(ref)
+            if parts is not None:
+                by_store.setdefault(parts[0], []).append(parts[1])
+        for name, inner in by_store.items():
+            store = media_store.get_media_store(name)
+            if store is None:
+                log.warning("media store %r is not registered: %d media reference(s) left in it", name, len(inner))
+                continue
+            try:
+                store.delete(inner)
+            except Exception as exc:
+                log.warning("media store %r could not delete %d reference(s) (%s)", name, len(inner),
+                            type(exc).__name__)
 
     # -- queued records ----------------------------------------------------------------------
     def _start_writer(self) -> None:
@@ -634,9 +660,31 @@ class RunStore:
             "INSERT OR IGNORE INTO run_blobs(run_id, sha256) VALUES (?,?)", (run_id, digest)))
         return ref
 
-    def put_media(self, data: bytes) -> str:
-        """Store bytes (a media part) as a file named by their hash (once, whatever its users); returns
-        ``media:sha256:<hash>``.  The caller records that the run uses it (``run_blobs``)."""
+    def use_media_store(self, name: Optional[str], check: bool = True) -> None:
+        """Keep the bytes of media in the registered store ``name`` (``None`` or ``files``: files beside this
+        store).  ``check`` raises ``ValueError`` for a name nobody registered; the launcher does not check,
+        because the application registers its store when its script is imported, after the run began (a store
+        still missing at the first part costs that part's bytes, with a log line)."""
+        if name in (None, "", "files"):
+            self.media_store = None
+            return
+        if check and media_store.get_media_store(name) is None:
+            known = ", ".join(["files"] + media_store.known())
+            raise ValueError(f"no media store named {name!r} is registered (known: {known})")
+        self.media_store = name
+
+    @staticmethod
+    def blob_key(ref: str) -> str:
+        """What ``run_blobs`` holds for a media reference: the hash of a file, the whole reference of an
+        external one."""
+        return ref if ref.startswith(media_store.EXT_PREFIX) else ref.rsplit(":", 1)[1]
+
+    def put_media(self, data: bytes, *, run_id: str = "", kind: str = "", mime: str = "") -> str:
+        """Keep media bytes; returns the reference.  A file named by the hash of the bytes (once, whatever its
+        users): ``media:sha256:<hash>``; or, with an external store, ``ext:<store>:<reference>``.  The caller
+        records that the run uses it (``run_blobs``).  Raises ``OSError`` when the bytes cannot be kept."""
+        if self.media_store is not None:
+            return self._put_external(self.media_store, data, run_id, kind, mime)
         digest = hashlib.sha256(data).hexdigest()
         dest = os.path.join(self.blob_dir, digest)
         if not os.path.exists(dest):
@@ -655,9 +703,40 @@ class RunStore:
                 raise
         return MEDIA_PREFIX + digest
 
-    def read_media(self, ref: str) -> bytes:
-        """The bytes a media reference stands for.  Raises ``OSError`` for a file that is gone or whose
-        content is not what its name says."""
+    def _put_external(self, name: str, data: bytes, run_id: str, kind: str, mime: str) -> str:
+        store = media_store.get_media_store(name)
+        if store is None:
+            if not self._warned_media:
+                self._warned_media = True
+                log.error("runs.media_store is %r but no media store of that name is registered "
+                          "(register_media_store): media bytes are not kept", name)
+            raise OSError(f"media store {name!r} is not registered")
+        try:
+            ref = store.put(data, run_id=run_id, kind=kind, mime=mime)
+        except Exception as exc:             # a store's failure costs the part's bytes, never the turn
+            raise OSError(f"media store {name!r} failed to keep the bytes ({type(exc).__name__})") from None
+        if not isinstance(ref, str) or not ref or len(ref) > media_store.MAX_REF or not ref.isprintable():
+            raise OSError(f"media store {name!r} returned a bad reference")
+        return f"{media_store.EXT_PREFIX}{name}:{ref}"
+
+    def read_media(self, ref: str, sha256: Optional[str] = None) -> bytes:
+        """The bytes a media reference stands for.  Raises ``OSError`` for bytes that are gone or whose
+        content is not what their name (a file's) or ``sha256`` (an external store's: required) says."""
+        parts = media_store.split_ref(ref)
+        if parts is not None:
+            name, inner = parts
+            store = media_store.get_media_store(name)
+            if store is None:
+                raise OSError(f"media store {name!r} is not registered")
+            if not (isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256)):
+                raise OSError("media kept in an external store can only be read with the hash it was recorded with")
+            try:
+                data = store.get(inner)
+            except Exception as exc:
+                raise OSError(f"media store {name!r} failed to give the bytes ({type(exc).__name__})") from None
+            if not isinstance(data, (bytes, bytearray)) or hashlib.sha256(data).hexdigest() != sha256:
+                raise OSError(f"media store {name!r} gave bytes that do not match their hash")
+            return bytes(data)
         digest = ref[len(MEDIA_PREFIX):] if isinstance(ref, str) and ref.startswith(MEDIA_PREFIX) else ""
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise OSError(f"bad media reference {ref!r}")

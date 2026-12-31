@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, List, Optional
 
 from motif_ai.core.exceptions import IncompleteReplyError
+from motif_ai.core.providers.base import MediaDelta
 from motif_ai.core.thread_count import track
 
 logger = logging.getLogger(__name__)
@@ -231,8 +232,10 @@ class StreamedReply:
         detect_recall: bool = True,
         on_text: Optional[Callable[[str], None]] = None,
         on_complete: Optional[Callable[["StreamedReply"], None]] = None,
+        forward_events: bool = False,
     ) -> None:
         self._chunks = chunks
+        self._forward = forward_events
         self._detect_recall = detect_recall
         self._on_text = on_text
         self._on_complete = on_complete
@@ -242,6 +245,7 @@ class StreamedReply:
         self.state_text = ""
         self.reply: Any = None                  # the whole reply, when the chunks end with a ``FinalReply``
         self.steps: Any = None                  # and the tool loop's earlier steps
+        self.saw_media = False                  # a piece of media came by (it is not text: never split or kept in ``raw``)
         self.error: Optional[BaseException] = None
         self.stop = threading.Event()
         self._callbacks_lock = threading.Lock()
@@ -298,6 +302,14 @@ class StreamedReply:
                     parts.clear()
                     shown.clear()
                     splitter = StreamSplitter(self._detect_recall)
+                    continue
+                if not isinstance(chunk, str):        # media and tool events: not text, so not split and not in the reply
+                    self.saw_media = self.saw_media or isinstance(chunk, MediaDelta)
+                    if self._forward and self._on_text is not None:
+                        try:
+                            self._on_text(chunk)
+                        except Exception:
+                            logger.debug("on_text callback failed", exc_info=True)
                     continue
                 parts.append(chunk)
                 emit(splitter.feed(chunk))

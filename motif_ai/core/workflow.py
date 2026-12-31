@@ -70,7 +70,7 @@ from motif_ai.core.agent_memory import (
 from motif_ai.core.context import next_episode_tag
 from motif_ai.core import instances as _instances
 from motif_ai.core.providers import structured as _structured
-from motif_ai.core.providers.base import current_structured, structured_scope as _structured_scope
+from motif_ai.core.providers.base import MediaDelta, current_structured, structured_scope as _structured_scope
 from motif_ai.core.providers.media import marker_suffix, prepare_parts, summaries
 from motif_ai.core.exceptions import StructuredOutputError as _StructuredOutputError
 from motif_ai.core.replay_hook import Live, current_replayer
@@ -78,7 +78,7 @@ from motif_ai.core.datadir import workflow_db_path
 from motif_ai.core.journal import MemoryInUseError
 from motif_ai.core.maintenance import MaintenanceDaemon
 from motif_ai.core.state_protocol import parse_recall_request, strip_control_blocks
-from motif_ai.core.streaming import STATE_OPEN, STEP_BREAK, StreamedReply
+from motif_ai.core.streaming import STATE_OPEN, STEP_BREAK, FinalReply, StreamedReply
 from motif_ai.core.memory import MemoryStore, StateNode
 from motif_ai.core.belief import BeliefState
 from motif_ai.core.nodes import BaseNode, AgentNode, ServiceNode
@@ -238,6 +238,25 @@ async def _execute_async(agent: AgentNode, **kwargs: Any) -> Message:
         return _whole_reply(exc)
 
 
+def _made(reply: Any) -> Optional[List[Any]]:
+    """The media a finished reply holds (``None`` for none, or no reply yet)."""
+    parts = getattr(reply, "parts", None)
+    return list(parts) if parts else None
+
+
+def _media_pieces(message: Any):
+    """A reply's media as stream events, one whole ``MediaDelta`` per part that has bytes (an address has none)."""
+    for index, part in enumerate(getattr(message, "parts", None) or ()):
+        if part.data is not None:
+            yield MediaDelta(index, part.kind, part.mime_type or "", part.data)
+
+
+def _signal(reader: Any, whole: bool):
+    """What tells ``_stream`` that nothing more is coming: the visible reply is complete, or with ``whole`` (a
+    reader of everything: ``stream_events``) the reader has finished."""
+    return reader.when_finished if whole else reader.visible.add_done_callback
+
+
 def _tapped(workflow, agent_name: str, pieces):
     """``pieces`` (a stream's generator), with each piece also reported as a ``token`` event when
     someone subscribed to them; the generator itself when no one did."""
@@ -253,7 +272,8 @@ def _tee(workflow, agent_name: str, pieces):
                 piece = next(pieces)
             except StopIteration as done:
                 return done.value
-            _events.token(workflow, agent_name, piece)
+            if isinstance(piece, str):                      # media and tool events are not tokens
+                _events.token(workflow, agent_name, piece)
             yield piece
     finally:
         pieces.close()
@@ -1101,14 +1121,16 @@ class Workflow:
     # ------------------------------------------------------------------
 
     def _open_reader(self, state: AgentState, prepared: PreparedTurn, detect_recall: bool,
-                     on_text=None) -> StreamedReply:
+                     on_text=None, events: bool = False, previews: bool = False) -> StreamedReply:
         agent = state.agent
         extra: Dict[str, Any] = {"final": True}          # the whole reply too: memory keeps what the provider asks to
+        if events:
+            extra.update(events=True, previews=previews)
         if agent.toolset or agent.hosted_tools:        # the tool loop: what it did is stored as in a send
             extra.update(steps=True, tool_journal=state.memory.tool_journal(prepared) if agent.toolset else None)
         return StreamedReply(
             agent.stream_execute(prepared.context, system_prompt=prepared.system_prompt, **extra),
-            detect_recall=detect_recall, on_text=on_text)
+            detect_recall=detect_recall, on_text=on_text, forward_events=events)
 
     def _hand_over(self, state, agent_name, prepared, visible_text, reader, span_id,
                    parent_span_id, start, call=None) -> Message:
@@ -1133,7 +1155,9 @@ class Workflow:
         reader.when_finished(block_arrived)
         if not state.memory.config.early_return:
             pending.done.wait()
-        return Message(role="assistant", content=visible_text.strip())
+        if reader.saw_media:                  # a reply with media is returned whole: the media is read to its end
+            reader.finished.wait()
+        return Message(role="assistant", content=visible_text.strip(), parts=_made(reader.reply))
 
     def _stream_turn(self, state, agent_name, prepared, span_id, parent_span_id, start,
                      call=None) -> Message:
@@ -1201,6 +1225,32 @@ class Workflow:
         A model that cannot stream yields the whole reply as one piece.  With memory on, the
         state block is read after the visible reply is complete; see ``early_return``.
         """
+        return (yield from self._streaming(agent_name, user_input, _parent_span_id, refs, parts, False, False))
+
+    def stream_events(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
+        parts: Optional[Sequence[Any]] = None,
+        previews: bool = False,
+    ) -> Generator[Any, None, Message]:
+        """Like :meth:`stream`, but yields everything the turn makes, in order: text pieces (``str``, as ``stream``
+        yields them), the media the model makes (:class:`~motif_ai.core.providers.base.MediaDelta`: the chunks of
+        one part, which share an ``index``, join in order into its bytes) and, for an agent with tools, a
+        ``ToolCallStart`` before the tools of a step run and a ``ToolCallEnd`` after
+        (:mod:`motif_ai.core.observability`: the tool's name and outcome; they pair by ``span_id``).
+        ``previews=True`` adds the first 200 characters of arguments and results to them: off by default, because a
+        stream often goes on to a browser, and what a tool was given or found is not for every reader.  The return
+        value is the reply, with ``parts`` holding the whole media.  With memory on the stream is read to its end
+        (not up to the visible reply), so that the media and the reply recorded are whole.  A replayed turn gives
+        its recorded text, then each recorded media part as one ``MediaDelta``."""
+        return (yield from self._streaming(agent_name, user_input, _parent_span_id, refs, parts, True, previews))
+
+    def _streaming(self, agent_name: str, user_input: str, _parent_span_id: str, refs: Optional[Sequence[Any]],
+                   parts: Optional[Sequence[Any]], events: bool, previews: bool) -> Generator[Any, None, Message]:
         media = prepare_parts(parts)
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
@@ -1211,17 +1261,20 @@ class Workflow:
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
+                if events:
+                    yield from _media_pieces(answer)
                 return answer
             user_input = answer.user_input
         if not self._streams(state):
             return (yield from _tapped(self, agent_name, self._stream(
-                agent_name, user_input, _parent_span_id, refs, media)))
+                agent_name, user_input, _parent_span_id, refs, media, events=events, previews=previews)))
         # With the runtime, the agent's turn is held while the caller reads, and given back when
         # the stream ends, is closed, fails, or is dropped.
         turn = acquire_turn(state.fifo)
         try:
             return (yield from _tapped(self, agent_name, self._stream(
-                agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None)))
+                agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None,
+                events=events, previews=previews)))
         finally:
             if turn is not None:
                 turn.release()
@@ -1234,12 +1287,16 @@ class Workflow:
         refs: Optional[Sequence[Any]],
         media: Optional[List[Any]] = None,
         _held: bool = False,
-    ) -> Generator[str, None, Message]:
+        events: bool = False,
+        previews: bool = False,
+    ) -> Generator[Any, None, Message]:
         state = self._get_agent_state(agent_name)
         if not self._streams(state):
             message = self.send(agent_name, user_input, _parent_span_id, refs=refs, parts=media)
             if message.content:
                 yield message.content
+            if events:
+                yield from _media_pieces(message)
             return message
 
         refs = self._expand_refs(refs) if refs else None
@@ -1265,26 +1322,33 @@ class Workflow:
                 state.history.append(Message(role="user", content=user_input, parts=media))
                 op_input(op, user_input)
                 parts: List[str] = []
+                whole: Any = None
                 try:
-                    for piece in _run_in(context, state.agent.stream_execute(state.history.copy(), **_step_kw(state.agent))):
+                    for piece in _run_in(context, state.agent.stream_execute(
+                            state.history.copy(), final=True, events=events, previews=previews, **_step_kw(state.agent))):
+                        if isinstance(piece, FinalReply):
+                            whole = piece.message
+                            continue
                         if piece is STEP_BREAK:           # what was said while the tools ran is not the reply
                             parts.clear()
                             piece = "\n\n"
-                        else:
+                        elif isinstance(piece, str):
                             parts.append(piece)
+                        elif not events:                  # media and tool events are for ``stream_events``
+                            continue
                         yield piece
                 except IncompleteReplyError as exc:
                     exc.partial = "".join(parts)
                     raise
-                response = Message(role="assistant", content="".join(parts))
+                response = Message(role="assistant", content="".join(parts), parts=_made(whole))
             else:
                 prepared = state.memory.prepare(user_input, state.agent.system_prompt, tag, refs, media)
                 op_prepared(op, prepared)
                 pieces: "queue.Queue[Any]" = queue.Queue()
                 reader = context.run(
                     self._open_reader, state, prepared, state.memory.config.protocol.recall,
-                    on_text=pieces.put)
-                reader.visible.add_done_callback(lambda _f: pieces.put(done))
+                    on_text=pieces.put, events=events, previews=previews)
+                _signal(reader, events)(lambda _f: pieces.put(done))
                 while (piece := pieces.get()) is not done:
                     yield piece
                 visible = reader.visible.result()
@@ -1292,8 +1356,9 @@ class Workflow:
                     prepared = state.memory.recall_turn(prepared, visible.recall_query)
                     pieces = queue.Queue()
                     reader = context.run(
-                        self._open_reader, state, prepared, False, on_text=pieces.put)
-                    reader.visible.add_done_callback(lambda _f: pieces.put(done))
+                        self._open_reader, state, prepared, False, on_text=pieces.put,
+                        events=events, previews=previews)
+                    _signal(reader, events)(lambda _f: pieces.put(done))
                     while (piece := pieces.get()) is not done:
                         yield piece
                     visible = reader.visible.result()
@@ -1326,6 +1391,35 @@ class Workflow:
         parts: Optional[Sequence[Any]] = None,
     ) -> AsyncIterator[str]:
         """Async variant of :meth:`stream` (an async generator, so it yields text only)."""
+        inner = self._streaming_async(agent_name, user_input, _parent_span_id, refs, parts, False, False)
+        try:
+            async for piece in inner:
+                yield piece
+        finally:
+            await inner.aclose()                # closing this closes the turn too, not at some later collection
+
+    async def stream_events_async(
+        self,
+        agent_name: str,
+        user_input: str,
+        _parent_span_id: str = "",
+        *,
+        refs: Optional[Sequence[Any]] = None,
+        parts: Optional[Sequence[Any]] = None,
+        previews: bool = False,
+    ) -> AsyncIterator[Any]:
+        """Async variant of :meth:`stream_events`: text, media (``MediaDelta``) and tool events in order.  An async
+        generator cannot return the reply: read it from the memory or the run record, or use :meth:`stream_events`."""
+        inner = self._streaming_async(agent_name, user_input, _parent_span_id, refs, parts, True, previews)
+        try:
+            async for piece in inner:
+                yield piece
+        finally:
+            await inner.aclose()                # closing this closes the turn too, not at some later collection
+
+    async def _streaming_async(self, agent_name: str, user_input: str, _parent_span_id: str,
+                               refs: Optional[Sequence[Any]], parts: Optional[Sequence[Any]], events: bool,
+                               previews: bool) -> AsyncIterator[Any]:
         media = prepare_parts(parts)
         state = self._get_agent_state(agent_name)
         replayer = current_replayer()
@@ -1335,18 +1429,25 @@ class Workflow:
             if not isinstance(answer, Live):
                 if answer.content:
                     yield answer.content
+                if events:
+                    for piece in _media_pieces(answer):
+                        yield piece
                 return
             user_input = answer.user_input
         if not self._streams(state):
-            async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs, media):
-                _events.token(self, agent_name, piece)
+            async for piece in self._stream_async(agent_name, user_input, _parent_span_id, refs, media,
+                                                  events=events, previews=previews):
+                if isinstance(piece, str):
+                    _events.token(self, agent_name, piece)
                 yield piece
             return
         turn = await acquire_turn_async(state.fifo)
         try:
             async for piece in self._stream_async(
-                    agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None):
-                _events.token(self, agent_name, piece)
+                    agent_name, user_input, _parent_span_id, refs, media, _held=turn is not None,
+                    events=events, previews=previews):
+                if isinstance(piece, str):
+                    _events.token(self, agent_name, piece)
                 yield piece
         finally:
             if turn is not None:
@@ -1360,12 +1461,17 @@ class Workflow:
         refs: Optional[Sequence[Any]],
         media: Optional[List[Any]] = None,
         _held: bool = False,
-    ) -> AsyncIterator[str]:
+        events: bool = False,
+        previews: bool = False,
+    ) -> AsyncIterator[Any]:
         state = self._get_agent_state(agent_name)
         if not self._streams(state):
             message = await self.send_async(agent_name, user_input, _parent_span_id, refs=refs, parts=media)
             if message.content:
                 yield message.content
+            if events:
+                for piece in _media_pieces(message):
+                    yield piece
             return
 
         refs = (await offload(self._expand_refs, refs)) if refs else None
@@ -1388,9 +1494,9 @@ class Workflow:
             pieces: "asyncio.Queue[Any]" = asyncio.Queue()
             reader = context.run(
                 self._open_reader, state, prepared, detect_recall,
-                on_text=lambda text: loop.call_soon_threadsafe(pieces.put_nowait, text))
-            reader.visible.add_done_callback(
-                lambda _f: loop.call_soon_threadsafe(pieces.put_nowait, done))
+                on_text=lambda text: loop.call_soon_threadsafe(pieces.put_nowait, text),
+                events=events, previews=previews)
+            _signal(reader, events)(lambda _f: loop.call_soon_threadsafe(pieces.put_nowait, done))
             return reader, pieces
 
         try:
@@ -1403,22 +1509,29 @@ class Workflow:
                 state.history.append(Message(role="user", content=user_input, parts=media))
                 op_input(op, user_input)
                 parts: List[str] = []
-                stream = state.agent.stream_execute(state.history.copy(), **_step_kw(state.agent))
+                whole: Any = None
+                stream = state.agent.stream_execute(
+                    state.history.copy(), final=True, events=events, previews=previews, **_step_kw(state.agent))
                 try:
                     while True:
                         piece = await offload_model(context.run, next, stream, done)
                         if piece is done:
                             break
+                        if isinstance(piece, FinalReply):
+                            whole = piece.message
+                            continue
                         if piece is STEP_BREAK:           # what was said while the tools ran is not the reply
                             parts.clear()
                             piece = "\n\n"
-                        else:
+                        elif isinstance(piece, str):
                             parts.append(piece)
+                        elif not events:                  # media and tool events are for ``stream_events_async``
+                            continue
                         yield piece
                 except IncompleteReplyError as exc:
                     exc.partial = "".join(parts)
                     raise
-                response = Message(role="assistant", content="".join(parts))
+                response = Message(role="assistant", content="".join(parts), parts=_made(whole))
             else:
                 prepared = await offload(
                     state.memory.prepare, user_input, state.agent.system_prompt, tag, refs, media)

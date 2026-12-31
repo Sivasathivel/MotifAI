@@ -780,7 +780,7 @@ def export_media(store: RunStore, run: Dict[str, Any], call: str, out_dir: str) 
             if record.get("ref"):
                 path = os.path.join(out_dir, _file_name(index, direction, record))
                 try:
-                    data = store.read_media(record["ref"])
+                    data = store.read_media(record["ref"], record.get("sha256"))
                     with open(path, "xb") as handle:
                         handle.write(data)
                     entry["file"] = path

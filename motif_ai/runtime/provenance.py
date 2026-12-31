@@ -776,12 +776,13 @@ class ProvenanceRecorder:
                 record["stored"] = "over_cap"
             else:
                 try:
-                    ref = self.store.put_media(part.data)
+                    ref = self.store.put_media(part.data, run_id=self.run_id, kind=part.kind,
+                                                mime=part.mime_type or "")
                 except OSError as exc:
                     self.store.failed_jobs += 1
                     record["stored"] = f"failed: {type(exc).__name__}"
                 else:
-                    rows.append(("run_blobs", {"run_id": self.run_id, "sha256": ref.rsplit(":", 1)[1]}))
+                    rows.append(("run_blobs", {"run_id": self.run_id, "sha256": self.store.blob_key(ref)}))
                     self.media_bytes += len(part.data)
                     record.update(stored=True, ref=ref)
             if record["stored"] is not True:
