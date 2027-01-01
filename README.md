@@ -20,6 +20,7 @@
 - **Observability:** OpenTelemetry traces (OTLP over gRPC or HTTP), token counts, and replay-ready logs
 - **MCP:** serve a workflow as an MCP server, and call MCP tools from agents
 - **Any OpenAI-compatible endpoint**
+- **Runtime & CLI:** run, inspect, replay, evaluate, serve and deploy your workflows with the `motif-ai` command — every model call, tool call and state change recorded
 
 ---
 
@@ -134,9 +135,23 @@ Apple Silicon with macOS 14 or newer; see the compatibility notes in `docs/desig
 
 Everything is installed by default, including OpenTelemetry export and the embedding model used by agent memory. There are no optional extras apart from `dev`.
 
-### Runtime conversion has moved out of this SDK
+### The `motif-ai` runtime and CLI
 
-motif-ai **no longer converts workflows to other runtimes** (LangGraph, CrewAI, AutoGen). The converters, the `motif_ai` command line tool and the framework extras are not part of the SDK; the feature is being moved to its own repository. motif-ai runs your workflows itself. Version 0.3.0 on PyPI still includes the converters.
+Installing the package also installs the **`motif-ai`** command — the runtime that runs, records and replays your workflows:
+
+```bash
+motif-ai run app.py                     # run an application under the runtime
+motif-ai runs list                      # recent runs
+motif-ai inspect RUN --op ID            # what a run recorded of one op or turn
+motif-ai trace RUN                      # timeline of a run
+motif-ai eval suite.py                  # check what an application does
+motif-ai serve app.py --workflow wf     # serve a workflow as an MCP service
+motif-ai deploy plan app.py --ref HEAD  # package a finished run for deployment
+```
+
+Every model call, tool call and state change is recorded, so a run can be inspected, replayed deterministically, evaluated and deployed. Run `motif-ai --help` for the full command set.
+
+**Framework conversion** (LangGraph, CrewAI, AutoGen) has been **removed from this SDK** and will live in a separate repository; motif-ai runs your workflows itself. Version 0.3.0 on PyPI still bundled the old converters.
 
 ---
 
