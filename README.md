@@ -130,8 +130,10 @@ pip install motif-ai
 ```
 
 Requires Python 3.10 or newer (on macOS, Apple's built-in Python 3.9 is too old; use python.org or Homebrew).
-Runs natively on macOS, Linux and Windows without Docker. Vector search needs a recent macOS: tested on
-Apple Silicon with macOS 14 or newer; see the compatibility notes in `docs/design/agent-memory.md`.
+Runs natively on Linux and macOS without Docker; Windows is not a supported target yet. Verified on Linux
+(glibc — not musl/Alpine) in CI and on macOS (Apple Silicon and Intel, macOS 14 or newer). Vector search
+relies on `sqlite-vec` and `onnxruntime`, which publish no musl wheels, so it needs glibc Linux or macOS;
+see the compatibility notes in `docs/design/agent-memory.md`.
 
 Everything is installed by default, including OpenTelemetry export and the embedding model used by agent memory. There are no optional extras apart from `dev`.
 
