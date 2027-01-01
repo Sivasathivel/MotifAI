@@ -33,7 +33,7 @@ jobs:
             image: "archlinux:latest"   # no official arm64 image
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # docker run, because JavaScript actions cannot run inside Alpine on arm64
       - name: Install and test

@@ -29,9 +29,9 @@ jobs:
           - {os: macos-26, python-version: "3.12"}        # Apple Silicon, macOS 26
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 

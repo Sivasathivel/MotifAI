@@ -11,7 +11,26 @@ ignored-modules=motif_ai.agentos.v1.memory_pb2,motif_ai.agentos.v1.embedder_pb2
 generated-members=code
 
 [MESSAGES CONTROL]
+# --- Docstring / size nags ---
 # C0114/5/6, R0903: docstring and size nags.
 # W0718 broad-exception-caught: deliberate where memory, hooks and exporters must never fail a call.
 # C0415 import-outside-toplevel: deliberate for optional dependencies and start-up time.
-disable=C0114,C0115,C0116,R0903,W0718,C0415
+#
+# --- Confirmed false positives (pylint inference limits; each verified by hand) ---
+# E0702 raising-bad-type: re-raising a stored Optional exception attribute guarded by `is not None`
+#   (e.g. runtime/replay.py `raise self.stop`); pylint infers the attribute may be None.
+# E0601 used-before-assignment: `end` is set in the `except StopIteration` that ends a `while True`
+#   generator loop (core/llm.py) and is always assigned before use.
+# E0102 function-redefined: `produce`/`restore` defined in mutually-exclusive branches that each
+#   return (runtime/nondet.py).
+# E1102 not-callable: a callback attribute assigned dynamically (runtime/importhook.py `on_gap`).
+# E1120 no-value-for-parameter: arguments supplied by a click decorator (cli/commands.py).
+# E1101 no-member: enum and platform members pylint cannot see (signal.Signals.name;
+#   os.sched_getaffinity, Linux-only and guarded).
+#
+# --- Deliberate architectural patterns ---
+# R0401 cyclic-import: intra-package cycles resolved at runtime (import-inside-function).
+# R0801 duplicate-code: near-identical request/response shapes across provider adapter modules.
+# W0603 global-statement: module-level runtime singletons (the provenance sink, rt, the pools)
+#   set once at launch and torn down in the run's finally.
+disable=C0114,C0115,C0116,R0903,W0718,C0415,E0702,E0601,E0102,E1102,E1120,E1101,R0401,R0801,W0603

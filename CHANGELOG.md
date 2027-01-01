@@ -5,7 +5,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased] — dev branch
+## [0.4.0] — unreleased
+
+The runtime release: a recorded, replayable, observable execution layer and a
+`motif-ai` CLI around the existing SDK. The SDK's public API is unchanged — a
+plain `python app.py` behaves as before; the runtime is opt-in through
+`motif-ai run` and the library's new surfaces.
+
+### Runtime and CLI
+
+#### Added
+- Runtime CLI `motif-ai`: `run`, `explain`, `runs`, `inspect`, `trace`, `replay`, `resume`, `eval`, `ui`, `serve`, `deploy`, `train`, `profile`, `stats`, `prompts`, `versions`, `events`, `answer`, `resources`, `validate`, `bench`, `ps`, `stop`
+- Deterministic replay and resume: run journal, nondeterminism recording, and divergence / version gating — a recorded replay makes zero live model calls
+- Automatic parallelism: independent agent calls and eligible `for` loops overlap under `motif-ai run` with results identical to plain Python; `explain` reports what was parallelised and why
+- Provider adapters: OpenAI (chat + Responses), Anthropic, Gemini, Vertex AI, Bedrock and Azure OpenAI (chat + Responses), with structured output, provider-hosted tools, hosted MCP, and cloud credential providers
+- Multimodal inputs and outputs, streamed media, and Files API uploads
+- Human-in-the-loop: `interrupt()`, tool approval, guardrails, `--hitl` modes, an answer mailbox, and `motif-ai answer`
+- Observability: per-turn provenance, cost per call, sessions / tags / prompt versions, OTLP export, and a local read-only developer UI
+- Evaluation: `eval` (recorded and live), `eval diff`, and trajectory / output / memory / budget checks
+- Deploy: `motif-ai deploy` — an image and the files to run it, plus compose / Kubernetes / Helm / serverless-container descriptors, a CycloneDX SBOM, image signing and `deploy verify`, with service sizing from a tested run
+- Performance: a process pool for CPU-bound service nodes, adaptive per-provider concurrency limits, and `motif-ai profile`
+- Training / inference integration seam: `TrainingBackend`, `InferenceBinding`, versioned `ModelHandle`s, redacted training-data export (SFT/RL), and `motif-ai train` (contracts, not the training platform itself)
+- CI: a `pip-audit` dependency-vulnerability gate that blocks merges and the PyPI publish
+
+#### Changed
+- Supported platforms narrowed to Linux and macOS (vector search needs glibc Linux or macOS; no musl wheels; Windows is not a supported target yet)
+- PyPI publish now triggers on a version tag (`v*`) with a tag/version consistency check, not on every push to `main`
+- CI actions moved to the Node 24 runtime (`actions/checkout@v5`, `actions/setup-python@v6`)
+
+#### Fixed
+- The customer-ops URL example uses the SDK provider instead of a hand-rolled HTTP client (correct OpenAI Responses parsing; `<motif_state>` blocks stripped from customer-facing replies)
+- Load-sensitive timing tests made tolerant of host load (correctness assertions unchanged)
 
 ### Agent memory and packaging
 
