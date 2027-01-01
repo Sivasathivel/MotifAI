@@ -32,6 +32,7 @@ if str(project_root) not in sys.path:
 
 from motif_ai.core.llm import CustomLLM, Message
 from motif_ai.core.nodes import AgentNode, ServiceNode
+from motif_ai.core.state_protocol import parse_reply
 from motif_ai.core.workflow import Workflow
 
 
@@ -207,7 +208,9 @@ def _call_remote_llm(
             try:
                 response = client.post(config.endpoint, headers=headers, json=payload)
                 response.raise_for_status()
-                return _extract_response_text(response.json())
+                # Strip the <motif_state> block the memory protocol asks the model to append,
+                # as the SDK's own provider does, so it never leaks into the user-facing reply.
+                return parse_reply(_extract_response_text(response.json())).text
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 429 or attempt >= attempts:
                     if exc.response.status_code == 429:
