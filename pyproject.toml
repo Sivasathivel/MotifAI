@@ -43,7 +43,7 @@ dependencies = [
     "apsw>=3.46",
     "sqlite-vec>=0.1.9,<0.2",
     "fastembed>=0.7",
-    "tokenizers>=0.15",
+    "tokenizers>=0.15,<1.0",  # <1.0: tokenizers 1.0 removed Tokenizer.no_truncation() (called by core/embedding.py)
     "motif-ai-model-bge-small>=0.1,<0.2",
     # AgentOS (gRPC); the generated code in motif_ai/agentos/v1 needs these versions
     "grpcio>=1.74",
