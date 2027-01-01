@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motif-ai"
-version = "0.3.1"
+version = "0.4.0"
 description = "Lightweight Python framework for multi-agent LLM workflows — MARL episode loop, LLM pool scheduling, OTEL observability, and graph-based agent memory."
 readme = "README.md"
 requires-python = ">=3.10"

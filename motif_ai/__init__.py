@@ -96,7 +96,7 @@ from motif_ai.core.observability import (
     CompositeHook,
 )
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 __author__ = "Sivasathivel Kandasamy"
 
 __all__ = [
