@@ -43,6 +43,9 @@ def dispatch(ns, app_args: List[str]) -> int:
                "stats": _stats, "prompts": _prompts, "eval": _eval, "ui": _ui, "answer": _answer}.get(ns.command)
     if handler:
         return handler(ns)
+    if ns.command == "train":
+        return {"data": _train_data, "submit": _train_submit, "status": _train_status,
+                "backends": _train_backends}[ns.train_command](ns)
     return {"list": _runs_list, "show": _runs_show, "prune": _runs_prune}[ns.runs_command](ns)
 
 
@@ -1284,4 +1287,105 @@ def _export(ns) -> int:
     where = result["path"] or "standard output"
     print(f"{PROG}: exported run {result['run_id']} to {where}  sha256 {result['sha256']}"
           + (" ; " + "; ".join(notes) if notes else ""), file=sys.stderr)
+    return 0
+
+
+# -- train: the training/inference seam --------------------------------------------------------
+def _train_backend(ns):
+    """The backend named on the command line, or the configured one (training.backend)."""
+    from motif_ai.runtime.training import TrainingError, get_trainer
+    name = getattr(ns, "backend", None) or _configured().training_backend
+    try:
+        return get_trainer(name), name
+    except TrainingError as exc:
+        raise CliError(str(exc)) from None
+
+
+def _train_data(ns) -> int:
+    from motif_ai.runtime.redact import build_redactor
+    from motif_ai.runtime.runstore import open_all
+    from motif_ai.runtime.training import TrainingError, export_training_data
+    redact = build_redactor(_configured().redact_patterns).redact_text
+    wanted = list(ns.run) if ns.run else None
+    out = {"mode": ns.mode, "records": 0, "runs": 0, "rewards_present": None, "path": ns.out}
+    records: List[Dict[str, Any]] = []
+    try:
+        for store in open_all(ns.app):
+            try:
+                part = export_training_data(store, run_ids=wanted, mode=ns.mode, redact=redact,
+                                            agent=ns.agent, out=None)
+            finally:
+                store.close()
+            records.extend(part.get("records_list", []))
+            out["records"] += part["records"]
+            out["runs"] += part["runs"]
+            if part["rewards_present"]:
+                out["rewards_present"] = True
+    except TrainingError as exc:
+        raise CliError(str(exc)) from None
+    if ns.mode == "rl" and out["rewards_present"] is None:
+        out["rewards_present"] = False
+    if ns.out:
+        with open(ns.out, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if ns.json:
+            _emit(out)
+        else:
+            print(f"{PROG}: wrote {out['records']} {ns.mode} record(s) from {out['runs']} run(s) to {ns.out}"
+                  + ("" if ns.mode != "rl" else f" (rewards present: {out['rewards_present']})"), file=sys.stderr)
+        return 0
+    if ns.json:
+        _emit({**out, "records_list": records})
+        return 0
+    for record in records:
+        print(json.dumps(record, ensure_ascii=False))
+    if not records:
+        print(f"{PROG}: no turns to export", file=sys.stderr)
+    return 0
+
+
+def _train_submit(ns) -> int:
+    from motif_ai.runtime.training import JobSpec, TrainingError
+    backend, name = _train_backend(ns)
+    spec = JobSpec(model_id=ns.model_id, base_model=ns.base, dataset=ns.dataset, mode=ns.mode)
+    try:
+        spec.validate()
+        job_id = backend.submit(spec)
+    except TrainingError as exc:
+        raise CliError(str(exc), code=5) from None
+    if ns.json:
+        _emit({"backend": name, "job_id": job_id, "model_id": ns.model_id, "mode": ns.mode})
+    else:
+        print(f"{PROG}: submitted job {job_id} to backend {name!r}", file=sys.stderr)
+    return 0
+
+
+def _train_status(ns) -> int:
+    from motif_ai.runtime.training import TrainingError
+    backend, name = _train_backend(ns)
+    try:
+        status = backend.status(ns.job)
+    except TrainingError as exc:
+        raise CliError(str(exc), code=5) from None
+    if ns.json:
+        _emit({"backend": name, **status.to_dict()})
+        return 0
+    model = status.model.ref() if status.model else "-"
+    print(f"job {status.job_id}  {status.state}  epoch {status.epoch}"
+          + (f"/{status.epochs_total}" if status.epochs_total else "") + f"  model {model}")
+    if status.error:
+        print(f"  error: {status.error}")
+    return 0
+
+
+def _train_backends(ns) -> int:
+    from motif_ai.runtime.training import known_trainers
+    names = known_trainers()
+    configured = _configured().training_backend
+    if ns.json:
+        _emit({"backends": names, "configured": configured})
+        return 0
+    for backend_name in names:
+        print(f"{backend_name}{'  (configured)' if backend_name == configured else ''}")
     return 0

@@ -466,6 +466,33 @@ def _build_parser() -> argparse.ArgumentParser:
     prune.add_argument("--keep", type=int, metavar="N",
                        help="runs to keep per application (default: runs.keep)")
     prune.add_argument("--app", metavar="APPLICATION_ID")
+
+    trn = sub.add_parser("train", help="the training/inference seam: export data, submit and follow jobs",
+                         description="MotifAI does not train models; it is the seam to a trainer and an "
+                                     "inference server (at scale Agent OS drives it). Pick a backend with "
+                                     "training.backend (default none).")
+    parser.set_defaults(train_parser=trn)
+    train_sub = trn.add_subparsers(dest="train_command", metavar="{data,submit,status,backends}")
+    tdat = train_sub.add_parser("data", help="export recorded runs as a redacted training dataset")
+    tdat.add_argument("run", nargs="*", metavar="RUN", help="run ids (default: every finished run)")
+    tdat.add_argument("--app", metavar="APPLICATION_ID")
+    tdat.add_argument("--agent", metavar="A", help="only this agent's turns")
+    tdat.add_argument("--mode", choices=("sft", "rl"), default="sft")
+    tdat.add_argument("--out", metavar="FILE", help="write JSON Lines here (default: stdout)")
+    tdat.add_argument("--json", action="store_true", help="print the summary as JSON")
+    tsub = train_sub.add_parser("submit", help="submit a training job to the configured backend")
+    tsub.add_argument("--model-id", required=True, metavar="ID", help="logical name of the model to produce")
+    tsub.add_argument("--base", required=True, metavar="MODEL", help="base model or a model: handle to fine-tune")
+    tsub.add_argument("--dataset", required=True, metavar="FILE", help="dataset path or reference")
+    tsub.add_argument("--mode", choices=("sft", "rl"), default="sft")
+    tsub.add_argument("--backend", metavar="NAME", help="override training.backend for this call")
+    tsub.add_argument("--json", action="store_true")
+    tst = train_sub.add_parser("status", help="the state of a submitted job")
+    tst.add_argument("job", metavar="JOB")
+    tst.add_argument("--backend", metavar="NAME", help="override training.backend for this call")
+    tst.add_argument("--json", action="store_true")
+    tbk = train_sub.add_parser("backends", help="the registered training backends")
+    tbk.add_argument("--json", action="store_true")
     return parser
 
 
@@ -491,6 +518,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     if ns.command == "runs" and not ns.runs_command:
         ns.runs_parser.print_help(sys.stderr)
+        return 2
+    if ns.command == "train" and not ns.train_command:
+        ns.train_parser.print_help(sys.stderr)
         return 2
     from motif_ai.cli import commands
     try:

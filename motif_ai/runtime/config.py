@@ -126,6 +126,7 @@ _KEYS: Dict[str, Tuple[str, Any, Optional[str]]] = {
     "policy.max_turns": ("int", 1, None),
     "policy.max_tokens": ("int", 1, None),
     "policy.pause_at": ("num", 0, None),
+    "training.backend": ("str", None, "MOTIF_AI_TRAINING_BACKEND"),
 }
 
 
@@ -204,6 +205,7 @@ class Config:
     policy_max_tokens: Optional[int] = None
     policy_pause_at: Optional[float] = None
     retention_source: str = "config"       # "config" or "agentos" (Run Retention Contract)
+    training_backend: str = "none"         # none: no trainer; else a registered TrainingBackend (runtime.training)
     sources: Tuple[str, ...] = ()          # files that contributed
 
     def guardrails_spec(self) -> Dict[str, Any]:
@@ -277,6 +279,7 @@ class Config:
                      "pause_on": list(self.hitl_pause_on), "ui_timeout_s": self.hitl_ui_timeout_s},
             "replay": {"live_effects": self.live_effects},
             "policy": self.policy_spec(),
+            "training": {"backend": self.training_backend},
             "sources": list(self.sources),
         }
 
@@ -310,6 +313,7 @@ _FIELD_OF_KEY = {
     "policy.deny_tools": "policy_deny_tools", "policy.allow_effect_tools": "policy_allow_effect_tools",
     "policy.max_turns": "policy_max_turns", "policy.max_tokens": "policy_max_tokens",
     "policy.pause_at": "policy_pause_at",
+    "training.backend": "training_backend",
 }
 
 
