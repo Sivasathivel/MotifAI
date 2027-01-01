@@ -2,7 +2,8 @@ name: Publish to PyPI
 
 on:
   push:
-    branches: [main]
+    tags: ['v*']          # publish only on a deliberate release tag, never on a merge to main
+                          # (ci.yml still runs the tests on every push to main and dev)
 
 jobs:
   test:
@@ -31,6 +32,16 @@ jobs:
         run: |
           VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Check the release tag matches the package version
+        run: |
+          TAG="${{ github.ref_name }}"
+          EXPECTED="v${{ steps.version.outputs.version }}"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "::error::release tag $TAG does not match pyproject version ($EXPECTED). Tag the release as $EXPECTED."
+            exit 1
+          fi
+          echo "release tag $TAG matches the package version"
 
       - name: Check if version already exists on PyPI
         id: pypi_check
@@ -62,4 +73,4 @@ jobs:
         if: steps.pypi_check.outputs.exists == 'true'
         run: |
           echo "Version ${{ steps.version.outputs.version }} already exists on PyPI — skipping publish."
-          echo "Bump the version in pyproject.toml and motif_ai/__init__.py to trigger a new release."
+          echo "Bump the version in pyproject.toml and motif_ai/__init__.py, then push a new vX.Y.Z tag."
