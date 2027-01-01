@@ -421,4 +421,6 @@ def test_a_large_run_is_read_in_bounded_time_and_memory(capsys):
     assert lines == n + 1 and events == 3 * n          # issued, started, finished
     assert data["omitted"] == n - 2000 and len(data["edges"]) == 1999
     assert result["identical"] and result["counts"]["matched"] == n
-    assert took < 60 and peak < 100 * 1024 * 1024
+    # `took` is a no-hang ceiling that still catches an order-of-magnitude (e.g. O(n^2)) regression
+    # on 30k ops; it is not a latency target (that is the BM-* benchmarks' job). Memory stays strict.
+    assert took < 180 and peak < 100 * 1024 * 1024

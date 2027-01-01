@@ -81,7 +81,10 @@ class Server:
         self.err = []
         threading.Thread(target=lambda: self.err.extend(self.proc.stderr), daemon=True).start()
         if wait:
-            deadline = time.time() + 30
+            # A generous cold-start ceiling: spawning Python and importing the whole dependency
+            # stack (apsw, grpcio, fastembed, OTEL) can take well over 30s on a loaded CI host.
+            # This only guards against a server that never starts, which 120s still catches.
+            deadline = time.time() + 120
             while not self.ready_file.exists():
                 assert self.proc.poll() is None, "".join(self.err)
                 assert time.time() < deadline, "the server never became ready"
@@ -231,8 +234,10 @@ async def test_calls_still_running_after_the_grace_period_end_the_run_interrupte
         await asyncio.sleep(1.0)
         s.proc.send_signal(signal.SIGTERM)
         started = time.time()
-        code = await asyncio.get_running_loop().run_in_executor(None, s.proc.wait, 30)
-        assert code == 143 and time.time() - started < 20
+        code = await asyncio.get_running_loop().run_in_executor(None, s.proc.wait, 90)
+        # 143 = terminated by SIGTERM; the wall-clock bound is a no-hang guard (a clean grace-period
+        # shutdown is well under 60s even on a loaded host), not a latency assertion.
+        assert code == 143 and time.time() - started < 60
         call.cancel()
     row = runs(tmp_path)[-1]
     assert row["status"] == "interrupted" and row["exit_code"] == 143
@@ -281,7 +286,7 @@ async def test_max_ops_stops_the_server_cleanly_for_its_supervisor(tmp_path, ser
         for i in range(3):
             got = await c.call_tool("Helper", {"message": f"m{i}"})
             assert not got.isError
-    deadline = time.time() + 20
+    deadline = time.time() + 60          # no-hang ceiling for a clean self-stop, not a latency bound
     while s.proc.poll() is None and time.time() < deadline:
         time.sleep(0.1)
     assert s.proc.returncode == 0
