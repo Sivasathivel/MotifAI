@@ -39,6 +39,23 @@ jobs:
       - name: Verify package import
         run: python -c "import motif_ai; print('motif-ai', motif_ai.__version__, 'OK')"
 
+      - name: Audit dependencies for known vulnerabilities
+        if: matrix.python-version == '3.12'
+        run: |
+          pip install pip-audit
+          # Audits the resolved environment (runtime + dev + transitive deps). A known
+          # vulnerability fails the job, which blocks merges to main and the PyPI publish
+          # (publish.yml runs this workflow). --skip-editable leaves out the local, unpublished
+          # motif-ai checkout.
+          #
+          # Accepted advisories (no upstream fix; vulnerable path not reachable from motif-ai).
+          # Re-check and drop the ignore when a fix ships:
+          #   GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940) pillow <14: ImageMath divide/modulo on a
+          #     crafted mode-I TIFF crashes the process. pillow is transitive via fastembed and
+          #     fastembed pins it <14.0 (no fixed release yet); motif-ai never calls ImageMath.
+          pip-audit --skip-editable --progress-spinner off \
+            --ignore-vuln GHSA-rr9w-vmjp-9cg9
+
       - name: Run tests
         run: pytest --tb=short -q -m "not differential" tests/
 
