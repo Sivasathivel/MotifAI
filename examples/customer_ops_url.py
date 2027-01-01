@@ -142,6 +142,19 @@ def _extract_response_text(payload: Dict[str, Any]) -> str:
     if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
         return payload["output_text"].strip()
 
+    # Responses API: text lives under output[].content[] items of type "output_text"
+    # (the flattened top-level output_text is not always present).
+    output = payload.get("output")
+    if isinstance(output, list):
+        chunks: List[str] = []
+        for item in output:
+            parts = item.get("content") or [] if isinstance(item, dict) else []
+            for part in parts:
+                if isinstance(part, dict) and part.get("type") == "output_text" and part.get("text"):
+                    chunks.append(str(part["text"]))
+        if chunks:
+            return "\n".join(chunks).strip()
+
     choices = payload.get("choices") or []
     if choices:
         message = choices[0].get("message") or {}
