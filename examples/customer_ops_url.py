@@ -16,23 +16,19 @@ built-in demo handlers (no network calls required).
 
 import os
 import sys
-import time
 from dataclasses import dataclass
 from getpass import getpass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
-
-import httpx
 
 # Ensure local package imports work when run from examples/.
 project_root = Path(__file__).resolve().parents[1]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from motif_ai.core.llm import CustomLLM, Message
+from motif_ai.core.llm import CustomLLM, LLM, Message
 from motif_ai.core.nodes import AgentNode, ServiceNode
-from motif_ai.core.state_protocol import parse_reply
 from motif_ai.core.workflow import Workflow
 
 
@@ -109,133 +105,29 @@ def _normalize_endpoint(raw_url: str):
 # Remote LLM helpers
 # ---------------------------------------------------------------------------
 
-def _serialize_messages(
-    system_prompt: str,
-    prompt: str,
-    context: Optional[List[Message]] = None,
-) -> List[Dict[str, str]]:
-    messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
-    if context:
-        for message in context:
-            if message.role in {"user", "assistant", "system"} and message.content:
-                messages.append({"role": message.role, "content": message.content})
-        return messages
-    messages.append({"role": "user", "content": prompt})
-    return messages
+def _sdk_llm(config: RemoteLLMConfig) -> LLM:
+    """Build an SDK ``LLM`` from the remote config.
 
-
-def _serialize_responses_input(
-    system_prompt: str,
-    prompt: str,
-    context: Optional[List[Message]] = None,
-) -> str:
-    lines: List[str] = [f"system: {system_prompt}"]
-    if context:
-        for message in context:
-            if message.role in {"user", "assistant", "system"} and message.content:
-                lines.append(f"{message.role}: {message.content}")
-    else:
-        lines.append(f"user: {prompt}")
-    return "\n".join(lines)
-
-
-def _extract_response_text(payload: Dict[str, Any]) -> str:
-    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
-        return payload["output_text"].strip()
-
-    # Responses API: text lives under output[].content[] items of type "output_text"
-    # (the flattened top-level output_text is not always present).
-    output = payload.get("output")
-    if isinstance(output, list):
-        chunks: List[str] = []
-        for item in output:
-            parts = item.get("content") or [] if isinstance(item, dict) else []
-            for part in parts:
-                if isinstance(part, dict) and part.get("type") == "output_text" and part.get("text"):
-                    chunks.append(str(part["text"]))
-        if chunks:
-            return "\n".join(chunks).strip()
-
-    choices = payload.get("choices") or []
-    if choices:
-        message = choices[0].get("message") or {}
-        content = message.get("content")
-        if isinstance(content, str) and content.strip():
-            return content.strip()
-        if isinstance(content, list):
-            chunks: List[str] = []
-            for item in content:
-                if isinstance(item, dict) and item.get("text"):
-                    chunks.append(str(item["text"]))
-            if chunks:
-                return "\n".join(chunks).strip()
-
-        text = choices[0].get("text")
-        if isinstance(text, str) and text.strip():
-            return text.strip()
-
-    raise ValueError(f"Unexpected LLM response payload: {payload}")
-
-
-def _call_remote_llm(
-    config: RemoteLLMConfig,
-    system_prompt: str,
-    prompt: str,
-    context: Optional[List[Message]] = None,
-    **kwargs: Any,
-) -> str:
-    model = kwargs.get("model", config.model)
-    temperature = kwargs.get("temperature", 0.2)
-    if config.api_style == "chat_completions":
-        payload = {
-            "model": model,
-            "messages": _serialize_messages(system_prompt, prompt, context=context),
-            "temperature": temperature,
-        }
-    else:
-        payload = {
-            "model": model,
-            "input": _serialize_responses_input(system_prompt, prompt, context=context),
-            "temperature": temperature,
-        }
-    headers = {
-        "Authorization": f"Bearer {config.api_token}",
-        "Content-Type": "application/json",
-    }
-    with httpx.Client(timeout=kwargs.get("timeout", config.timeout)) as client:
-        attempts = max(0, config.max_retries) + 1
-        for attempt in range(1, attempts + 1):
-            try:
-                response = client.post(config.endpoint, headers=headers, json=payload)
-                response.raise_for_status()
-                # Strip the <motif_state> block the memory protocol asks the model to append,
-                # as the SDK's own provider does, so it never leaks into the user-facing reply.
-                return parse_reply(_extract_response_text(response.json())).text
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 429 or attempt >= attempts:
-                    if exc.response.status_code == 429:
-                        raise RuntimeError(
-                            "LLM API rate limit hit (429 Too Many Requests). "
-                            "Wait a bit, reduce request frequency, or switch to a key/model "
-                            "with higher limits."
-                        ) from exc
-                    raise
-
-                retry_after_raw = exc.response.headers.get("retry-after")
-                if retry_after_raw is not None:
-                    try:
-                        delay = max(float(retry_after_raw), 0.0)
-                    except ValueError:
-                        delay = config.retry_base_delay * (2 ** (attempt - 1))
-                else:
-                    delay = config.retry_base_delay * (2 ** (attempt - 1))
-                time.sleep(delay)
-            except httpx.ConnectError as exc:
-                raise RuntimeError(
-                    "Could not connect to LLM endpoint. "
-                    f"Tried URL: {config.endpoint}. "
-                    "Check hostname, internet/VPN, and proxy/firewall settings."
-                ) from exc
+    The SDK provider handles the Responses/Chat request shape, response parsing, the
+    ``<motif_state>`` round-trip and multi-turn context correctly, so this example no longer
+    hand-rolls any of that.  ``config.endpoint`` is the full API URL (``.../v1/responses`` or
+    ``.../v1/chat/completions``); the provider appends that path, so strip it to the base.
+    """
+    base = config.endpoint
+    for suffix in ("/v1/responses", "/responses", "/v1/chat/completions", "/chat/completions", "/v1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    base = base.rstrip("/") or base
+    provider = "openai" if config.api_style == "chat_completions" else "openai-responses"
+    return LLM(
+        api_key=config.api_token,
+        endpoint=base,
+        model=config.model,
+        provider=provider,
+        max_retries=config.max_retries,
+        retry_base_delay=config.retry_base_delay,
+    )
 
 
 def _latest_user_text(prompt: str, context: Optional[List[Message]] = None) -> str:
@@ -322,19 +214,14 @@ _DEMO_HANDLERS = {
 
 def build_agent_llm(
     agent_name: str,
-    system_prompt: str,
     client_config: Optional[RemoteLLMConfig] = None,
     demo_mode: bool = False,
-) -> CustomLLM:
+) -> Union[CustomLLM, LLM]:
     if demo_mode:
         return CustomLLM(_DEMO_HANDLERS[agent_name])
     if client_config is None:
         raise ValueError("client_config is required when demo_mode is False")
-
-    def _generate(prompt: str, context=None, **kwargs) -> str:
-        return _call_remote_llm(client_config, system_prompt, prompt, context=context, **kwargs)
-
-    return CustomLLM(_generate)
+    return _sdk_llm(client_config)
 
 
 # ---------------------------------------------------------------------------
@@ -435,50 +322,50 @@ class CustomerOpsWorkflow(Workflow):
             self,
             "Router",
             role="customer operations triage router",
-            llm=build_agent_llm("Router", SYSTEM_PROMPTS["Router"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["Router"],
+            llm=build_agent_llm("Router", client_config=client_config, demo_mode=demo_mode),
         )
         self.billing_desk = AgentNode(
             self,
             "BillingDesk",
             role="billing operations specialist",
-            llm=build_agent_llm("BillingDesk", SYSTEM_PROMPTS["BillingDesk"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["BillingDesk"],
+            llm=build_agent_llm("BillingDesk", client_config=client_config, demo_mode=demo_mode),
         )
         self.technical_desk = AgentNode(
             self,
             "TechnicalDesk",
             role="technical operations specialist",
-            llm=build_agent_llm("TechnicalDesk", SYSTEM_PROMPTS["TechnicalDesk"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["TechnicalDesk"],
+            llm=build_agent_llm("TechnicalDesk", client_config=client_config, demo_mode=demo_mode),
         )
         self.logistics_desk = AgentNode(
             self,
             "LogisticsDesk",
             role="logistics operations specialist",
-            llm=build_agent_llm("LogisticsDesk", SYSTEM_PROMPTS["LogisticsDesk"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["LogisticsDesk"],
+            llm=build_agent_llm("LogisticsDesk", client_config=client_config, demo_mode=demo_mode),
         )
         self.retention_desk = AgentNode(
             self,
             "RetentionDesk",
             role="retention specialist",
-            llm=build_agent_llm("RetentionDesk", SYSTEM_PROMPTS["RetentionDesk"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["RetentionDesk"],
+            llm=build_agent_llm("RetentionDesk", client_config=client_config, demo_mode=demo_mode),
         )
         self.risk_lead = AgentNode(
             self,
             "RiskLead",
             role="risk escalation lead",
-            llm=build_agent_llm("RiskLead", SYSTEM_PROMPTS["RiskLead"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["RiskLead"],
+            llm=build_agent_llm("RiskLead", client_config=client_config, demo_mode=demo_mode),
         )
         self.qa_reviewer = AgentNode(
             self,
             "QAReviewer",
             role="quality reviewer",
-            llm=build_agent_llm("QAReviewer", SYSTEM_PROMPTS["QAReviewer"],
-                                client_config=client_config, demo_mode=demo_mode),
+            system_prompt=SYSTEM_PROMPTS["QAReviewer"],
+            llm=build_agent_llm("QAReviewer", client_config=client_config, demo_mode=demo_mode),
         )
 
         # Service nodes (pure-function transforms, no LLM)
