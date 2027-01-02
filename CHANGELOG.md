@@ -35,7 +35,9 @@ plain `python app.py` behaves as before; the runtime is opt-in through
 
 #### Fixed
 - The customer-ops URL example uses the SDK provider instead of a hand-rolled HTTP client (correct OpenAI Responses parsing; `<motif_state>` blocks stripped from customer-facing replies)
-- Load-sensitive timing tests made tolerant of host load (correctness assertions unchanged)
+- A fresh install keeps vector search working: `tokenizers` is pinned `<1.0` (1.0 removed `Tokenizer.no_truncation()`, which the embedder uses, so a new install resolved an incompatible `fastembed` / `tokenizers` pair and vector search could not start)
+- Deploy SBOMs and the `org.opencontainers.image.created` label no longer drop the commit timestamp on Python 3.10: git writes UTC commit times with a trailing `Z`, which `datetime.fromisoformat` rejected before 3.11
+- Tests are deterministic across CI runners: the container-engine and early-return-latency checks no longer depend on whether a host happens to have `docker` on `PATH`, or on shared-runner scheduling jitter (correctness assertions unchanged)
 
 ### Agent memory and packaging
 
