@@ -78,7 +78,8 @@ def commit_time(root: str, commit: str) -> str:
     from datetime import datetime, timezone
     raw = _git(root, "show", "-s", "--format=%cI", commit)
     try:
-        return datetime.fromisoformat(raw).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # git writes strict ISO with a trailing "Z" for UTC commits; datetime.fromisoformat rejects "Z" before 3.11.
+        return datetime.fromisoformat((raw or "").replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (TypeError, ValueError):
         return ""
 
