@@ -1193,7 +1193,7 @@ def test_a_failed_signer_leaves_the_push_and_the_record_and_says_so(repo, tmp_pa
                                                        registry="registry.example.com/team", push=True, sign=True)))
     assert code == 1 and "pushed but not signed" in text and "SIGNING.md" in text
     assert stored()[0]["status"] == "pushed" and stored()[0]["signed"] == 0
-    monkeypatch.setenv("PATH", str(tmp_path / "none") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+    monkeypatch.setattr(service.engine, "find", lambda preferred=None: None)   # neither docker nor podman on PATH (CI ships a real docker)
     shutil.rmtree(tmp_path / "o")
     code, text = code_of(lambda: service.build(request(repo, make_run(repo), out=str(tmp_path / "o"), runtime="docker",
                                                        registry="registry.example.com/team", push=True, sign=True)))
